@@ -258,3 +258,20 @@ def test_bento_tracker_bot_clean_labels_and_scan_status_export(
     assert app.var_restore_index.get() == str(exported_file)
 
     app._on_close()
+
+
+def test_pipeline_log_panel_is_capped(tmp_path: Path) -> None:
+    from disbott.gui import _MAX_LOG_LINES
+
+    app = DisbottApp(base_dir=tmp_path)
+    app.withdraw()
+    app.setup_and_unlock("BentoPass!2026")
+    for i in range(_MAX_LOG_LINES + 500):
+        app._append_log(app.telemetry_log, f"line {i}")
+    _pump(app)
+
+    panel_lines = int(app.telemetry_log.index("end-1c").split(".")[0])
+    assert panel_lines <= _MAX_LOG_LINES
+    assert f"line {_MAX_LOG_LINES + 499}" in app.telemetry_log.get("end-2l", "end")
+    assert len(app._log_entries) <= _MAX_LOG_LINES + 200
+    app._on_close()
