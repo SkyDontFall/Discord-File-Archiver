@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Callable
+from typing import Any, Callable
 
 import discord
 from discord import app_commands
@@ -63,6 +63,38 @@ class DisbottTrackerBot(discord.Client):
                 self.on_ready_cb(msg)
             except Exception:
                 pass
+        await self._check_configured_channel_permissions()
+
+    async def _check_configured_channel_permissions(self) -> None:
+        """Warn immediately on startup if the bot role lacks required channel permissions."""
+        raw_cid = str(self.config.discord_channel_id or "").strip()
+        if not raw_cid or not raw_cid.isdigit():
+            return
+        cid = int(raw_cid)
+        channel: Any = self.get_channel(cid)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(cid)
+            except Exception as exc:
+                _LOG.warning(
+                    "Cannot access configured channel ID %s (%s). Verify 'View Channel' permission.",
+                    raw_cid,
+                    exc,
+                )
+                return
+        guild = getattr(channel, "guild", None)
+        me = getattr(guild, "me", None) if guild is not None else None
+        if me is None and guild is not None and self.user is not None:
+            me = guild.get_member(self.user.id)
+        missing = _missing_channel_permissions(channel, me)
+        if missing:
+            ch_name = getattr(channel, "name", raw_cid)
+            _LOG.warning(
+                "Missing Discord permission(s) in #%s: %s. Update the bot role in Server Settings -> Roles "
+                "or re-invite using 'Copy / Open Bot Invite Link' in Settings.",
+                ch_name,
+                ", ".join(missing),
+            )
 
     def _channel_matches(
         self,
@@ -189,34 +221,82 @@ class DisbottTrackerBot(discord.Client):
             return
 
         embed = _build_status_embed(entry, ev)
+        plain_text = _build_status_text(entry, ev)
+        guild = getattr(channel, "guild", None)
+        me = getattr(guild, "me", None) if guild is not None else None
+        missing_perms = _missing_channel_permissions(channel, me)
+        can_embed = "Embed Links" not in missing_perms
 
         # Try updating existing live status message in the channel if we have one
         updated = False
         if entry.status_message_id and hasattr(channel, "fetch_message"):
             try:
                 old_msg = await channel.fetch_message(int(entry.status_message_id))
-                await old_msg.edit(embed=embed)
+                if can_embed:
+                    try:
+                        await old_msg.edit(embed=embed)
+                    except discord.Forbidden:
+                        can_embed = False
+                        await old_msg.edit(content=plain_text, embed=None)
+                else:
+                    await old_msg.edit(content=plain_text, embed=None)
                 updated = True
             except Exception:
                 updated = False
 
         if not updated:
-            sent = await channel.send(embed=embed)
-            entry.status_message_id = str(sent.id)
-            self.store.save()
+            sent = None
+            if can_embed:
+                try:
+                    sent = await channel.send(embed=embed)
+                except discord.Forbidden as exc:
+                    can_embed = False
+                    _LOG.warning(
+                        "Cannot send status embed for '%s' (%s) — missing 'Embed Links' permission. "
+                        "Falling back to plain-text status; grant 'Embed Links' to the bot role.",
+                        archive_name,
+                        exc,
+                    )
+            else:
+                _LOG.warning(
+                    "Missing permission(s) [%s] for '%s' — falling back to plain-text status.",
+                    ", ".join(missing_perms),
+                    archive_name,
+                )
+
+            if sent is None:
+                try:
+                    sent = await channel.send(content=plain_text)
+                except discord.Forbidden as exc:
+                    _LOG.warning(
+                        "Cannot post status message for '%s' (%s). Verify 'Send Messages in Threads' / 'Send Messages'.",
+                        archive_name,
+                        exc,
+                    )
+            if sent is not None:
+                entry.status_message_id = str(sent.id)
+                self.store.save()
 
         if ev.is_complete and not entry.auto_exported:
             index_path = self.store.export_index_file(archive_name, self.indexes_dir)
             if index_path is not None:
                 entry.auto_exported = True
                 self.store.save()
-                await channel.send(
-                    content=(
-                        f"🎉 All **{ev.expected_total}** segments for `{entry.archive_filename}` are uploaded "
-                        f"and verified! Import the attached index file into Disbott to manage or restore."
-                    ),
-                    file=discord.File(str(index_path), filename=index_path.name),
-                )
+                try:
+                    await channel.send(
+                        content=(
+                            f"🎉 All **{ev.expected_total}** segments for `{entry.archive_filename}` are uploaded "
+                            f"and verified! Import the attached index file into Disbott to manage or restore."
+                        ),
+                        file=discord.File(str(index_path), filename=index_path.name),
+                    )
+                except discord.Forbidden as exc:
+                    _LOG.warning(
+                        "Exported index locally to %s, but could not attach it in Discord (%s). "
+                        "Grant 'Attach Files' and 'Send Messages in Threads' permissions.",
+                        index_path,
+                        exc,
+                    )
 
     def _register_commands(self) -> None:
         @self.tree.command(name="track", description="Register expected chunk count for an archive.")
@@ -414,6 +494,42 @@ def _build_status_embed(entry: TrackedArchive, ev: ArchiveEvaluation) -> discord
         )
 
     return embed
+
+
+def _missing_channel_permissions(channel: Any, member: Any) -> list[str]:
+    """Return human-readable names of required Disbott bot permissions missing on `channel`."""
+    if channel is None or member is None or not hasattr(channel, "permissions_for"):
+        return []
+    try:
+        perms = channel.permissions_for(member)
+    except Exception:
+        return []
+    is_forum_or_thread = (
+        getattr(channel, "parent_id", None) is not None
+        or hasattr(channel, "threads")
+        or str(getattr(channel, "type", "")).endswith(("forum", "thread"))
+    )
+    checks = [
+        ("view_channel", "View Channel"),
+        ("read_message_history", "Read Message History"),
+        ("send_messages_in_threads" if is_forum_or_thread else "send_messages", "Send Messages in Threads" if is_forum_or_thread else "Send Messages"),
+        ("embed_links", "Embed Links"),
+        ("attach_files", "Attach Files"),
+    ]
+    return [label for attr, label in checks if not bool(getattr(perms, attr, True))]
+
+
+def _build_status_text(entry: TrackedArchive, ev: ArchiveEvaluation) -> str:
+    """Plain-text status fallback used when the bot lacks Embed Links permission."""
+    lines = [ev.format_summary_text()]
+    recent = [
+        f"• `{entry.recorded_chunks[str(idx)]['filename']}` → {entry.recorded_chunks[str(idx)]['message_url']}"
+        for idx in ev.uploaded_indices[-5:]
+        if str(idx) in entry.recorded_chunks
+    ]
+    if recent:
+        lines.append("**Recent Locations:**\n" + "\n".join(recent))
+    return "\n\n".join(lines)[:1950]
 
 
 def run_bot(config: AppConfig) -> None:

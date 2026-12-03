@@ -30,8 +30,18 @@ function createFakeDom(testMode) {
   let lastPasteAt = 0;
 
   // Forum-post mode state: starts on Forum overview (no chatBox until New Post clicked)
-  let forumState = testMode === 'forum_post' ? 'overview' : 'thread';
+  // Forum-split-view mode: old thread box + Forum search mount BEFORE New Post button mounts!
+  let forumState = testMode === 'forum_post'
+    ? 'overview'
+    : testMode === 'forum_split_view'
+      ? 'split_loading'
+      : 'thread';
+  let newBtnMounted = testMode !== 'forum_split_view';
+  if (testMode === 'forum_split_view') {
+    setTimeout(() => { newBtnMounted = true; }, 350);
+  }
   let forumTitle = '';
+  const forumSearchInput = { tagName: 'TEXTAREA', placeholder: 'Search or create a post...', closest: () => null };
   const newPostBtn = {
     innerText: 'New Post',
     textContent: 'New Post',
@@ -41,10 +51,11 @@ function createFakeDom(testMode) {
       forumState = 'composing';
     },
   };
+  let newPostFormEl = null;
   const titleInputEl = {
-    tagName: 'INPUT',
+    tagName: 'TEXTAREA',
     value: '',
-    closest: () => null,
+    closest: (sel) => (testMode === 'forum_split_view' && sel === 'form' ? newPostFormEl : null),
     dispatchEvent(evt) {
       if (evt && (evt.type === 'input' || evt.type === 'change')) {
         forumTitle = this.value;
@@ -59,8 +70,9 @@ function createFakeDom(testMode) {
     click() {
       assert.ok(forumTitle.trim().length > 0, 'Forum post title must be filled before clicking Post');
       // Simulate submitting the first message + transitioning into the newly created thread!
-      forumState = 'thread';
-      chatBox.dispatchEvent(new FakeKeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13 }));
+      const starter = testMode === 'forum_split_view' ? forumStarterBox : chatBox;
+      forumState = testMode === 'forum_split_view' ? 'new_thread' : 'thread';
+      starter.dispatchEvent(new FakeKeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13 }));
     },
   };
 
@@ -88,6 +100,7 @@ function createFakeDom(testMode) {
       this.key = init.key;
       this.code = init.code;
       this.keyCode = init.keyCode;
+      this.ctrlKey = Boolean(init.ctrlKey);
     }
   }
 
@@ -128,70 +141,116 @@ function createFakeDom(testMode) {
     return el;
   }
 
-  const chatBox = {
-    focused: false,
-    focus() { this.focused = true; },
-    dispatchEvent(evt) {
-      if (evt.type === 'paste') {
-        const files = evt.clipboardData?.files || [];
-        assert.equal(files.length, 1, 'Each Discord message must paste strictly one file');
-        const file = files[0];
-        assert.ok(file, 'ClipboardEvent paste must carry a File in DataTransfer.items');
-        lastPasteAt = Date.now();
-        if (testMode === 'error_modal') {
-          dialogErrorEl = {
-            innerText: 'Your files are too powerful! Max file size exceeded.',
-            closest: () => null,
+  function makeChatBox({ failOnEvent = false, isThreadClosest = false } = {}) {
+    return {
+      focused: false,
+      isConnected: true,
+      closest(sel) {
+        if (isThreadClosest && sel.includes('thread')) return { className: 'threadSidebar' };
+        return null;
+      },
+      focus() { this.focused = true; },
+      dispatchEvent(evt) {
+        if (failOnEvent && (evt.type === 'paste' || evt.type === 'keydown' || evt.type === 'keypress')) {
+          assert.fail(`Must not dispatch ${evt.type} to pre-existing Split View thread box!`);
+        }
+        if (evt.type === 'paste') {
+          const files = evt.clipboardData?.files || [];
+          assert.equal(files.length, 1, 'Each Discord message must paste strictly one file');
+          const file = files[0];
+          assert.ok(file, 'ClipboardEvent paste must carry a File in DataTransfer.items');
+          lastPasteAt = Date.now();
+          if (testMode === 'error_modal') {
+            dialogErrorEl = {
+              innerText: 'Your files are too powerful! Max file size exceeded.',
+              closest: () => null,
+            };
+            return true;
+          }
+          composerAttachmentEl = {
+            innerText: file.name,
+            textContent: file.name,
+            querySelector: () => null,
           };
           return true;
         }
-        composerAttachmentEl = {
-          innerText: file.name,
-          textContent: file.name,
-          querySelector: () => null,
-        };
-        return true;
-      }
-      if (evt.type === 'keydown' && evt.key === 'Enter') {
-        if (!composerAttachmentEl) return true;
-        const fname = composerAttachmentEl.innerText;
-        // Discord clears composer immediately while chat message shows an active upload progressbar!
-        composerAttachmentEl = null;
-        const msgId = `chat-messages-new${msgSeq++}`;
-        const progressEl = { role: 'progressbar' };
-        const msgNode = {
-          id: msgId,
-          innerText: `${fname} Uploading...`,
-          textContent: `${fname} Uploading...`,
-          _uploading: true,
-          querySelector(sel) {
-            if (sel.includes('progressbar') && this._uploading) return progressEl;
-            if (sel.includes('a[href*') && !this._uploading) return { href: `https://cdn.discordapp.com/${fname}` };
-            return null;
-          },
-        };
-        messages.push(msgNode);
+        const submitTrigger = testMode === 'keypress_submit'
+          ? (evt.type === 'keypress' && evt.key === 'Enter')
+          : testMode === 'ctrl_enter_submit'
+            ? (evt.type === 'keydown' && evt.key === 'Enter' && evt.ctrlKey)
+            : (evt.type === 'keydown' && evt.key === 'Enter');
+        if (submitTrigger) {
+          if (!composerAttachmentEl) return true;
+          const fname = composerAttachmentEl.innerText;
+          // Discord clears composer immediately while chat message shows an active upload progressbar!
+          composerAttachmentEl = null;
+          const msgId = `chat-messages-new${msgSeq++}`;
+          const progressEl = { role: 'progressbar' };
+          const msgNode = {
+            id: msgId,
+            innerText: `${fname} Uploading...`,
+            textContent: `${fname} Uploading...`,
+            _uploading: true,
+            querySelector(sel) {
+              if (sel.includes('progressbar') && this._uploading) return progressEl;
+              if (sel.includes('a[href*') && !this._uploading) return { href: `https://cdn.discordapp.com/${fname}` };
+              return null;
+            },
+          };
+          messages.push(msgNode);
 
-        if (testMode === 'hud_stop') {
-          setTimeout(() => {
-            const stopBtn = hudEl?.querySelector('#disbott-stop');
-            if (stopBtn && typeof stopBtn.onclick === 'function') {
-              stopBtn.onclick();
-            }
-          }, 80);
-        } else {
-          // Keep message in Uploading state for 220ms before completing!
-          setTimeout(() => {
-            msgNode._uploading = false;
-            msgNode.innerText = `${fname}`;
-            msgNode.textContent = `${fname}`;
-            uploadTimings.push({ fname, elapsedMs: Date.now() - lastPasteAt });
-          }, 220);
+          if (testMode === 'hud_stop') {
+            setTimeout(() => {
+              const stopBtn = hudEl?.querySelector('#disbott-stop');
+              if (stopBtn && typeof stopBtn.onclick === 'function') {
+                stopBtn.onclick();
+              }
+            }, 80);
+          } else {
+            // Keep message in Uploading state for 220ms before completing!
+            setTimeout(() => {
+              msgNode._uploading = false;
+              msgNode.innerText = `${fname}`;
+              msgNode.textContent = `${fname}`;
+              uploadTimings.push({ fname, elapsedMs: Date.now() - lastPasteAt });
+            }, 220);
+          }
+          return true;
         }
         return true;
-      }
-      return true;
+      },
+    };
+  }
+
+  const chatBox = makeChatBox();
+  const oldSplitThreadBox = makeChatBox({ failOnEvent: true, isThreadClosest: true });
+  const forumStarterBox = makeChatBox();
+  const newThreadBox = makeChatBox({ isThreadClosest: true });
+  newPostFormEl = {
+    querySelectorAll(sel) {
+      if (sel.includes('data-slate-editor="true"')) return forumState === 'composing' ? [forumStarterBox] : [];
+      if (sel.startsWith('button[type="submit"], button')) return forumState === 'composing' ? [postSubmitBtn] : [];
+      return [];
     },
+  };
+
+  function currentBoxes() {
+    if (testMode === 'forum_split_view') {
+      if (forumState === 'split_loading') return [oldSplitThreadBox];
+      if (forumState === 'composing') return [forumStarterBox, oldSplitThreadBox];
+      if (forumState === 'new_thread') return [oldSplitThreadBox, newThreadBox];
+      return [];
+    }
+    return forumState === 'overview' ? [] : [chatBox];
+  }
+
+  // Always-present Discord uploadArea wrapper that must NOT cause false-positive attachment detection
+  const persistentUploadArea = {
+    className: 'uploadArea_z_gUBg',
+    innerText: '',
+    textContent: '',
+    querySelector: () => null,
+    closest: () => null,
   };
 
   const document = {
@@ -205,15 +264,22 @@ function createFakeDom(testMode) {
       return makeElement(tag);
     },
     querySelector(sel) {
-      if (sel.includes('data-slate-editor="true"')) return forumState === 'overview' ? null : chatBox;
+      if (sel.includes('data-slate-editor="true"')) return currentBoxes()[0] || null;
+      if (sel.includes('uploadArea')) return persistentUploadArea;
       if (sel.includes('channelAttachmentArea')) return composerAttachmentEl;
       return null;
     },
     querySelectorAll(sel) {
-      if (sel.includes('data-slate-editor="true"')) return forumState === 'overview' ? [] : [chatBox];
-      if (sel === 'button, [role="button"]') return forumState === 'overview' ? [newPostBtn] : [];
+      if (sel.includes('data-slate-editor="true"')) return currentBoxes();
+      if (sel.includes('uploadArea')) return [persistentUploadArea];
+      if (sel.includes('channelAttachmentArea')) return composerAttachmentEl ? [composerAttachmentEl] : [];
+      if (sel === 'button, [role="button"]') {
+        if (testMode === 'forum_split_view') return (newBtnMounted && forumState === 'split_loading') ? [newPostBtn] : [];
+        return forumState === 'overview' ? [newPostBtn] : [];
+      }
+      if (sel.includes('Search or create a post')) return testMode === 'forum_split_view' ? [forumSearchInput] : [];
       if (sel.includes('placeholder*="title"')) return forumState === 'composing' ? [titleInputEl] : [];
-      if (sel === 'button[type="submit"], button') return forumState === 'composing' ? [postSubmitBtn] : [];
+      if (sel.startsWith('button[type="submit"], button')) return forumState === 'composing' ? [postSubmitBtn] : [];
       if (sel === '[id^="chat-messages-"]') return messages;
       if (sel.includes('[role="dialog"]')) return dialogErrorEl ? [dialogErrorEl] : [];
       return [];

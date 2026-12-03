@@ -172,6 +172,7 @@ def _cmd_stage(config: AppConfig, args: argparse.Namespace) -> int:
             f"[bold green]Staging Ready![/bold green]\n"
             f"Folder: [cyan]{manifest.staging_dir}[/cyan]\n"
             f"Staging Manifest: [cyan]{manifest_path.name}[/cyan]\n"
+            f"Bitwarden Entry Name: [yellow]{manifest.bitwarden_item_name}[/yellow]\n"
             f"Bitwarden Entry Username: [yellow]{manifest.archive_filename}[/yellow]\n\n"
             f"Next Steps:\n"
             f"1. Run [bold]disbott upload \"{manifest_path}\"[/bold] (or click 'Auto-Upload via Discord Paste' in the GUI) "

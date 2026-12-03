@@ -71,10 +71,13 @@ def test_generate_discord_paste_script_contains_owo_paste_and_real_upload_checks
     assert "new DataTransfer()" in script
     assert "new ClipboardEvent('paste'" in script
     assert "new KeyboardEvent('keydown'" in script
+    assert "new KeyboardEvent('keypress'" in script
+    assert "uploadArea" not in script
     assert "isMessageStillUploading" in script
     assert "detectDiscordError" in script
     assert "showDirectoryPicker" in script
     assert "/bot-confirm" in script
+    assert "Local network access" in script
 
 
 def test_local_upload_server_manifest_skip_uploaded_and_bot_confirm(tmp_path: Path) -> None:
@@ -246,6 +249,32 @@ def test_js_paste_script_creates_forum_post_and_uploads_inside_thread(tmp_path: 
         out = json.loads(proc.stdout.strip().splitlines()[-1])
         assert out["ok"] is True
         assert out["forumTitle"] == "source.bin"
+        assert len(out["uploadTimings"]) == 3
+        assert server.done_event.wait(timeout=2)
+        assert server.error_message is None
+    finally:
+        server.stop()
+
+
+@pytest.mark.skipif(_NODE is None, reason="Node.js is not installed")
+@pytest.mark.parametrize("dom_mode", ["keypress_submit", "ctrl_enter_submit", "forum_split_view"])
+def test_js_paste_script_submits_via_keypress_and_ctrl_enter_fallback(tmp_path: Path, dom_mode: str) -> None:
+    manifest, manifest_path = _create_sample_staging(tmp_path)
+    server = LocalUploadServer(manifest, manifest_path, skip_uploaded=False)
+    server.start()
+    try:
+        js_file = tmp_path / f"paste_{dom_mode}.js"
+        js_file.write_text(server.build_paste_script(delay_ms=50), encoding="utf-8")
+
+        proc = subprocess.run(
+            [_NODE, str(_JS_HARNESS), str(js_file), dom_mode],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"Node harness ({dom_mode}) failed: {proc.stderr}\n{proc.stdout}"
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert out["ok"] is True
         assert len(out["uploadTimings"]) == 3
         assert server.done_event.wait(timeout=2)
         assert server.error_message is None

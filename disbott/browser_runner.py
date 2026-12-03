@@ -11,9 +11,11 @@ from urllib.parse import urlparse
 
 from .discord_api import validate_discord_channel_url
 from .exceptions import BrowserUploadError, MissingDependencyError
+from .logging_utils import scrub_text
 from .uploader import LocalUploadServer
 
 _LOG = logging.getLogger("disbott.browser_runner")
+_DISCORD_ORIGIN = "https://discord.com"
 
 _AUTH_MARKERS_JS = """() => {
   const href = String(window.location.href || '');
@@ -121,6 +123,13 @@ class BrowserUploadRunner:
                 "--no-default-browser-check",
             ],
         )
+
+        # Chromium 142+ requires Local Network Access permission for https://discord.com -> http://127.0.0.1:*
+        if hasattr(context, "grant_permissions"):
+            try:
+                context.grant_permissions(["local-network-access"], origin=_DISCORD_ORIGIN)
+            except Exception as exc:
+                _LOG.warning("Could not pre-grant local-network-access for %s: %s", _DISCORD_ORIGIN, exc)
 
         # Block unexpected popups/tabs opened by third-party scripts
         def _close_popup(new_page: Any) -> None:
@@ -281,11 +290,54 @@ class BrowserUploadRunner:
                         _verify_page_origin(str(getattr(page, "url", "") or nav_url))
 
                     emit("Browser: Injecting sequential paste uploader into Discord Web...")
+                    fatal_console_err: str | None = None
+                    fatal_seen_at: float | None = None
+                    seen_console: set[str] = set()
+
+                    def _on_console(msg: Any) -> None:
+                        nonlocal fatal_console_err, fatal_seen_at
+                        try:
+                            msg_type = str(getattr(msg, "type", "") or "").lower()
+                            raw_text = str(getattr(msg, "text", "") or "")
+                        except Exception:
+                            return
+                        lower = raw_text.lower()
+                        if not (
+                            "[disbott]" in lower
+                            or "loopback" in lower
+                            or "local-network" in lower
+                            or "127.0.0.1" in lower
+                        ):
+                            return
+                        cleaned = scrub_text(raw_text).replace(server.token, "***REDACTED***")
+                        if cleaned not in seen_console:
+                            seen_console.add(cleaned)
+                            emit(f"Browser console ({msg_type or 'log'}): {cleaned}")
+                        if msg_type == "error" and (
+                            "[disbott] manifest fetch failed:" in lower
+                            or "loopback" in lower
+                            or "local-network" in lower
+                        ):
+                            if fatal_console_err is None:
+                                fatal_console_err = cleaned
+                                fatal_seen_at = time.monotonic()
+
+                    if hasattr(page, "on"):
+                        try:
+                            page.on("console", _on_console)
+                        except Exception:
+                            pass
+
                     script = server.build_paste_script(delay_ms=delay_ms)
                     # Run the self-contained IIFE asynchronously without blocking Playwright's thread indefinitely
                     page.evaluate("src => { setTimeout(() => (0, eval)(src), 0); }", script)
 
                     while not server.done_event.is_set():
+                        if fatal_seen_at is not None and (time.monotonic() - fatal_seen_at) >= 1.5:
+                            if not server.error_message:
+                                server.error_message = fatal_console_err or "Browser blocked connection to local upload server."
+                            server.done_event.set()
+                            break
                         if self._stop_event.is_set():
                             try:
                                 page.evaluate("() => { if (window.__disbottUploadCleanup) window.__disbottUploadCleanup(); }")

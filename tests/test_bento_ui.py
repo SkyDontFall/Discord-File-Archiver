@@ -45,6 +45,9 @@ def test_bento_mode_toggle_persistence_and_settings_parity(tmp_path: Path) -> No
         "var_staging_dir",
         "var_restore_dir",
         "var_chunk_mb",
+        "var_password_length",
+        "var_bw_item_format",
+        "var_bw_format_preview",
         "var_channel_url",
         "var_guild_id",
         "var_channel_id",
@@ -293,15 +296,22 @@ def test_settings_auto_save_chunk_size_password_length_and_upload_guard(tmp_path
     # Nothing staged -> Start Automated Upload is disabled
     assert str(app.btn_auto_upload.cget("state")) == "disabled"
 
-    # Change chunk size & password length in Settings, then switch tabs -> auto-persisted & propagated
+    # Change chunk size, password length & Bitwarden entry format in Settings, then switch tabs -> auto-persisted
     app.notebook.select(app.tab_settings)
     app.var_chunk_mb.set("450")
     app.var_password_length.set("48")
+    assert "{datetime}" in app.var_bw_format_preview.get()
+    assert "{original_name}" in app.var_bw_format_preview.get()
+    assert "{encrypted_name}" in app.var_bw_format_preview.get()
+    app.var_bw_item_format.set("Backup - {date} - {original_name}")
+    app._update_bw_format_preview()
+    assert "Preview: Backup - " in app.var_bw_format_preview.get()
     app.notebook.select(app.tab_stage)
     _pump(app)
 
     assert app.config_obj.chunk_size_mb == 450
     assert app.config_obj.password_length == 48
+    assert app.config_obj.bitwarden_item_format == "Backup - {date} - {original_name}"
     assert "450 MB chunks" in app.var_src_info.get()
     assert "-v450m" in app.var_backup_adv_flags.get()
     app._on_close()
@@ -309,3 +319,4 @@ def test_settings_auto_save_chunk_size_password_length_and_upload_guard(tmp_path
     reloaded = AppConfig.load(tmp_path)
     assert reloaded.chunk_size_mb == 450
     assert reloaded.password_length == 48
+    assert reloaded.bitwarden_item_format == "Backup - {date} - {original_name}"

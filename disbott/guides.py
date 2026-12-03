@@ -56,6 +56,8 @@ Steps:
       allow pasting
    and press Enter.
 5. Press Ctrl + V and press Enter.
+   • If your browser prompts to allow discord.com to access your local network (127.0.0.1), click "Allow"
+     so the script can fetch staged chunks from Disbott.
 6. If you are on a Forum channel, Disbott automatically clicks "New Post", titles the post
    with your archive name, posts the first file, and uploads all remaining chunks inside that thread.
    A floating Disbott HUD appears in Discord Web with Pause, Stop, and Pick Folder (zero-copy disk fallback).

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+from datetime import datetime
 import json
 import logging
 import os
@@ -12,12 +13,56 @@ import re
 import subprocess
 from typing import Any
 
+from .config import DEFAULT_BITWARDEN_ITEM_FORMAT
 from .exceptions import BitwardenAuthError, BitwardenError, BitwardenSyncError, MissingDependencyError
 from .logging_utils import register_secret, scrub_text
+from .hashing import format_bytes
 from .retry import RetryPolicy, execute_with_retry
 
 _LOG = logging.getLogger("disbott.bitwarden")
 _ITEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,127}$")
+
+BITWARDEN_FORMAT_PLACEHOLDERS: tuple[tuple[str, str], ...] = (
+    ("{datetime}", "Local date and time (YYYY-MM-DD HH:MM:SS)"),
+    ("{date}", "Local date (YYYY-MM-DD)"),
+    ("{time}", "Local time (HH:MM:SS)"),
+    ("{original_name}", "Original source file or folder name"),
+    ("{encrypted_name}", "Encrypted .7z archive filename"),
+    ("{archive_name}", "Archive base name without .7z"),
+    ("{size}", "Human-readable source size (e.g. 950.00 MiB)"),
+)
+
+
+def format_bitwarden_item_name(
+    template: str | None,
+    *,
+    original_name: str,
+    encrypted_name: str,
+    archive_name: str = "",
+    size_bytes: int | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Format a Bitwarden Login item name from a user-configurable template."""
+    fmt = (template or "").strip() or DEFAULT_BITWARDEN_ITEM_FORMAT
+    dt = now or datetime.now().astimezone()
+    base_archive = archive_name or (
+        encrypted_name[:-3] if encrypted_name.lower().endswith(".7z") else encrypted_name
+    )
+    values: dict[str, str] = {
+        "datetime": dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "date": dt.strftime("%Y-%m-%d"),
+        "time": dt.strftime("%H:%M:%S"),
+        "original_name": original_name,
+        "encrypted_name": encrypted_name,
+        "archive_name": base_archive,
+        "size": format_bytes(size_bytes) if size_bytes is not None else "",
+    }
+    rendered = re.sub(
+        r"\{([a-zA-Z0-9_]+)\}",
+        lambda m: values.get(m.group(1), m.group(0)),
+        fmt,
+    ).strip()
+    return rendered or encrypted_name
 
 
 def _validate_bw_item_id(item_id: str) -> str:
