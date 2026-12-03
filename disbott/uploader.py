@@ -123,7 +123,7 @@ def generate_discord_paste_script(
   const TOKEN = {json.dumps(token)};
   const DELAY_MS = {int(delay_ms)};
   const SKIP_UPLOADED = {skip_flag};
-  const BOX_SELECTOR = '[data-slate-editor="true"][data-slate-node="value"][role="textbox"]:not([aria-label*="Search" i])';
+  const BOX_SELECTOR = '[data-slate-editor="true"][role="textbox"]:not([aria-label*="Search" i])';
   const COMPOSER_ATTACH_SELECTOR = '[class*="channelAttachmentArea"], [class*="uploadArea"], [class*="upload_"], [aria-label*="Remove Attachment"]';
   const MSG_SELECTOR = '[id^="chat-messages-"]';
 
@@ -189,8 +189,17 @@ def generate_discord_paste_script(
     return btns.find((el) => {{
       if (el.closest('#disbott-hud')) return false;
       const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
-      return /^new post$/i.test(txt);
+      return /^(new|create)\\s+post$/i.test(txt);
     }}) || null;
+  }}
+
+  async function waitForForumOrComposer(timeoutMs = 15000) {{
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs && !stopped) {{
+      if (getBox() || findForumNewPostButton() || findForumTitleInput()) return true;
+      await sleep(200);
+    }}
+    return Boolean(getBox() || findForumNewPostButton() || findForumTitleInput());
   }}
 
   function findForumTitleInput() {{
@@ -317,7 +326,7 @@ def generate_discord_paste_script(
   const hud = document.createElement('div');
   hud.id = 'disbott-hud';
   hud.style.cssText = [
-    'position:fixed', 'top:64px', 'right:20px', 'z-index:100000',
+    'position:fixed', 'bottom:20px', 'right:20px', 'z-index:100000',
     'width:330px', 'background:#16181d', 'color:#e5e7eb',
     'border:1px solid rgba(255,255,255,0.12)', 'border-radius:12px',
     'box-shadow:0 16px 40px rgba(0,0,0,0.65)', 'padding:12px',
@@ -386,7 +395,51 @@ def generate_discord_paste_script(
     }} catch (_e) {{}}
   }};
 
+  const dragHandle = hud.querySelector('#disbott-drag');
+  let dragMoveHandler = null;
+  let dragUpHandler = null;
+  if (dragHandle && typeof document.addEventListener === 'function') {{
+    let dragging = false;
+    let offsetX = 0;
+    let offsetY = 0;
+    dragHandle.onmousedown = (ev) => {{
+      if (ev && typeof ev.button === 'number' && ev.button !== 0) return;
+      const rect = typeof hud.getBoundingClientRect === 'function'
+        ? hud.getBoundingClientRect()
+        : {{ left: 20, top: 20, width: 330, height: 180 }};
+      dragging = true;
+      offsetX = (ev?.clientX || 0) - rect.left;
+      offsetY = (ev?.clientY || 0) - rect.top;
+      hud.style.left = `${{Math.max(8, rect.left)}}px`;
+      hud.style.top = `${{Math.max(8, rect.top)}}px`;
+      hud.style.right = 'auto';
+      hud.style.bottom = 'auto';
+      dragHandle.style.cursor = 'grabbing';
+      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+    }};
+    dragMoveHandler = (ev) => {{
+      if (!dragging) return;
+      const maxX = Math.max(8, (window.innerWidth || 1280) - (hud.offsetWidth || 330) - 8);
+      const maxY = Math.max(8, (window.innerHeight || 720) - (hud.offsetHeight || 160) - 8);
+      const nextX = Math.min(maxX, Math.max(8, (ev?.clientX || 0) - offsetX));
+      const nextY = Math.min(maxY, Math.max(8, (ev?.clientY || 0) - offsetY));
+      hud.style.left = `${{nextX}}px`;
+      hud.style.top = `${{nextY}}px`;
+    }};
+    dragUpHandler = () => {{
+      if (!dragging) return;
+      dragging = false;
+      dragHandle.style.cursor = 'grab';
+    }};
+    document.addEventListener('mousemove', dragMoveHandler);
+    document.addEventListener('mouseup', dragUpHandler);
+  }}
+
   function cleanup() {{
+    if (typeof document.removeEventListener === 'function') {{
+      if (dragMoveHandler) document.removeEventListener('mousemove', dragMoveHandler);
+      if (dragUpHandler) document.removeEventListener('mouseup', dragUpHandler);
+    }}
     try {{ hud.remove(); }} catch (_e) {{}}
     window.__disbottUploadCleanup = null;
   }}
@@ -396,7 +449,9 @@ def generate_discord_paste_script(
     cleanup();
   }};
 
-  if (!getBox() && !findForumNewPostButton()) {{
+  setHud('0 / 0', 'Checking Discord UI...', 'Waiting for Forum or thread composer...');
+  const composerReady = await waitForForumOrComposer(15000);
+  if (!composerReady) {{
     setHud('0 / 0', 'Error', 'Discord forum/thread composer not found. Open your backup Forum channel first.');
     await report({{ event: 'error', message: 'Discord forum/thread composer not found in active tab.' }});
     return;

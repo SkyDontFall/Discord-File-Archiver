@@ -683,6 +683,12 @@ class DisbottApp(tk.Tk):
 
     def _select_tab(self, tab_frame: tk.Widget) -> None:
         t = DARK_THEME
+        if (
+            self._active_tab is getattr(self, "tab_settings", None)
+            and tab_frame is not self._active_tab
+            and self._unlocked
+        ):
+            self._save_settings(silent=True)
         if self._active_tab is not None:
             self._active_tab.pack_forget()
         self._active_tab = tab_frame
@@ -1030,6 +1036,8 @@ class DisbottApp(tk.Tk):
             command=self._toggle_auto_upload,
             style="Success.TButton",
         )
+        attach_tooltip(self.btn_auto_upload, "Requires a staged archive in staging/ (run Encrypt & Stage first).")
+        self._refresh_upload_button_state()
         self.btn_copy_script = ttk.Button(
             actions,
             text="Copy Console JS (Fallback)",
@@ -1339,6 +1347,7 @@ class DisbottApp(tk.Tk):
         self.var_staging_dir = tk.StringVar(value=self.config_obj.staging_dir)
         self.var_restore_dir = tk.StringVar(value=self.config_obj.restore_dir)
         self.var_chunk_mb = tk.StringVar(value=str(self.config_obj.chunk_size_mb))
+        self.var_password_length = tk.StringVar(value=str(self.config_obj.password_length))
         self.var_channel_url = tk.StringVar(value=self.config_obj.resolved_discord_url())
         self.var_link_status = tk.StringVar(value="")
         self.var_guild_id = tk.StringVar(value=self.config_obj.discord_guild_id)
@@ -1369,6 +1378,7 @@ class DisbottApp(tk.Tk):
             ("Staging Directory:", self.var_staging_dir, False, "browse_dir_staging"),
             ("Restore Directory:", self.var_restore_dir, False, "browse_dir_restore"),
             ("Chunk Size (MB):", self.var_chunk_mb, False, "safe_chunk"),
+            ("Password Length:", self.var_password_length, False, "pw_len_hint"),
             ("Discord Guild ID:", self.var_guild_id, False, None),
             ("Discord Channel ID:", self.var_channel_id, False, "paste_url"),
             ("Discord Bot Token:", self.var_bot_token, True, None),
@@ -1377,7 +1387,10 @@ class DisbottApp(tk.Tk):
             row = tk.Frame(cfg_box, bg=t["bg_input"])
             row.pack(fill="x", pady=3)
             ttk.Label(row, text=label, width=22, style="SubCard.TLabel").pack(side="left")
-            ttk.Entry(row, textvariable=var, show="•" if secret else "").pack(side="left", fill="x", expand=True)
+            entry = ttk.Entry(row, textvariable=var, show="•" if secret else "")
+            entry.pack(side="left", fill="x", expand=True)
+            entry.bind("<FocusOut>", lambda _e: self._save_settings(silent=True))
+            entry.bind("<Return>", lambda _e: self._save_settings(silent=True))
             if helper_kind == "browse_7z":
                 ttk.Button(row, text="Browse...", command=lambda: self._browse_exe(self.var_7z, "7z.exe")).pack(side="left", padx=(6, 0))
             elif helper_kind == "browse_bw":
@@ -1387,7 +1400,15 @@ class DisbottApp(tk.Tk):
             elif helper_kind == "browse_dir_restore":
                 ttk.Button(row, text="Browse...", command=lambda: self._browse_folder(self.var_restore_dir)).pack(side="left", padx=(6, 0))
             elif helper_kind == "safe_chunk":
-                ttk.Button(row, text="950 MB Safe", command=lambda: self.var_chunk_mb.set("950")).pack(side="left", padx=(6, 0))
+                reset_btn = ttk.Button(
+                    row,
+                    text="Reset to 950 MB",
+                    command=lambda: (self.var_chunk_mb.set("950"), self._save_settings(silent=True)),
+                )
+                reset_btn.pack(side="left", padx=(6, 0))
+                attach_tooltip(reset_btn, "Reset chunk size to 950 MiB (~996 MB), safely under Discord Nitro's 1 GB limit.")
+            elif helper_kind == "pw_len_hint":
+                attach_tooltip(entry, "Generated Bitwarden archive password length (12-128 characters, default 32).")
             elif helper_kind == "paste_url":
                 ttk.Button(row, text="Paste Channel Link...", command=self._paste_channel_link_ui).pack(side="left", padx=(6, 0))
 
@@ -1408,7 +1429,11 @@ class DisbottApp(tk.Tk):
 
         helpers = WrapButtonBar(cfg_box, bg=t["bg_input"], hgap=6, vgap=6)
         helpers.pack(fill="x", pady=(10, 0))
-        ttk.Button(helpers, text="Discover Servers & Channels", command=self._discover_discord_ui)
+        self.btn_discover_discord = ttk.Button(
+            helpers,
+            text="Discover Servers & Channels",
+            command=self._discover_discord_ui,
+        )
         ttk.Button(helpers, text="Copy / Open Bot Invite Link", command=self._generate_bot_invite_ui)
         ttk.Button(helpers, text="Bot & IDs Setup Guide", command=self._show_bot_setup_guide)
 
@@ -1635,6 +1660,12 @@ class DisbottApp(tk.Tk):
 
     # ------------------------------------------------------------------ Quick Actions
     def _open_discord_web_ui(self) -> None:
+        if self.browser_runner.is_running:
+            messagebox.showinfo(
+                "Browser Already Open",
+                "The Playwright Discord Web window is already open.",
+            )
+            return
         configured = self.config_obj.resolved_discord_url()
         target = "https://discord.com/app"
         if configured:
@@ -1642,12 +1673,28 @@ class DisbottApp(tk.Tk):
                 target = validate_discord_channel_url(configured)
             except DisbottError:
                 target = "https://discord.com/app"
-        webbrowser.open(target)
         self._append_log(
             self.telemetry_log,
-            "Opened Discord Web in browser.",
-            verbose_msg=f"Opened Discord Web URL: {target}",
+            "Opening Discord Web in Playwright browser window...",
+            verbose_msg=f"Opening Playwright Discord Web URL: {target}",
         )
+
+        def _worker() -> None:
+            try:
+                self.browser_runner.open_interactive_session(
+                    target,
+                    status_cb=lambda m: self._append_log(self.telemetry_log, m),
+                )
+            except DisbottError as exc:
+                code, report = exc.code, exc.format_report()
+                self._append_log(self.telemetry_log, report)
+                self._safe_after(lambda c=code, r=report: messagebox.showerror(c, r))
+            except Exception as exc:
+                msg = str(exc)
+                self._append_log(self.telemetry_log, f"Failed to open Discord Web window: {msg}")
+                self._safe_after(lambda m=msg: messagebox.showerror("Browser Error", m))
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _quick_bw_action_ui(self) -> None:
         if self._is_bw_session_active():
@@ -1836,6 +1883,8 @@ class DisbottApp(tk.Tk):
         if src is None or not src.exists():
             messagebox.showwarning("Missing Source", "Please choose an existing file or folder first.")
             return
+        if not self._save_settings(silent=False):
+            return
         try:
             bw = self._ensure_bw_unlocked_ui()
         except DisbottError as exc:
@@ -1876,6 +1925,7 @@ class DisbottApp(tk.Tk):
                     self.last_staging_manifest = m
                     self.last_staging_manifest_path = mp
                     self._populate_stage_tree(m)
+                    self._refresh_upload_button_state()
                     self._set_stage_progress(100)
                     self.var_backup_progress_title.set(f"Staged: {m.archive_filename} ({m.total_chunks} chunk(s))")
                     self.var_backup_progress_detail.set(
@@ -2495,20 +2545,31 @@ class DisbottApp(tk.Tk):
         ttk.Button(bar, text="Update Password", command=_apply, style="Accent.TButton").pack(side="right")
         ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right", padx=(0, 8))
 
-    def _save_settings(self) -> None:
+    def _save_settings(self, *, silent: bool = False) -> bool:
         try:
             chunk_mb = int(self.var_chunk_mb.get().strip() or "950")
             if chunk_mb < 1 or chunk_mb > 1000:
                 raise ValueError("Chunk size must be between 1 and 1000 MB.")
         except ValueError as exc:
-            messagebox.showerror("Invalid Chunk Size", str(exc))
-            return
+            if not silent:
+                messagebox.showerror("Invalid Chunk Size", str(exc))
+            return False
+
+        try:
+            pw_len = int(self.var_password_length.get().strip() or "32")
+            if pw_len < 12 or pw_len > 128:
+                raise ValueError("Password length must be between 12 and 128 characters.")
+        except ValueError as exc:
+            if not silent:
+                messagebox.showerror("Invalid Password Length", str(exc))
+            return False
 
         try:
             idle_mins = max(1, int(self.var_idle_minutes.get().strip() or "15"))
         except ValueError:
-            messagebox.showerror("Invalid Idle Timeout", "Idle Auto-Lock (min) must be a positive integer.")
-            return
+            if not silent:
+                messagebox.showerror("Invalid Idle Timeout", "Idle Auto-Lock (min) must be a positive integer.")
+            return False
 
         self._on_channel_url_changed(save=False)
         self.config_obj.sevenzip_path = self.var_7z.get().strip()
@@ -2516,6 +2577,7 @@ class DisbottApp(tk.Tk):
         self.config_obj.staging_dir = self.var_staging_dir.get().strip() or "staging"
         self.config_obj.restore_dir = self.var_restore_dir.get().strip() or "restore"
         self.config_obj.chunk_size_mb = chunk_mb
+        self.config_obj.password_length = pw_len
         self.config_obj.discord_channel_url = self.var_channel_url.get().strip()
         self.config_obj.discord_guild_id = self.var_guild_id.get().strip()
         self.config_obj.discord_channel_id = self.var_channel_id.get().strip()
@@ -2535,18 +2597,25 @@ class DisbottApp(tk.Tk):
             self.auth_manager.save_record(rec)
 
         saved = self.config_obj.save()
+        if hasattr(self, "var_src_info") and not self.var_src_path.get().strip():
+            self.var_src_info.set(
+                f"Select a file or folder up to 40 GB to encrypt & split into {chunk_mb} MB chunks."
+            )
         self._refresh_telemetry_health()
         self._refresh_bot_kpis()
-        self._append_log(
-            self.telemetry_log,
-            "Saved settings.",
-            verbose_msg=f"Saved settings to {saved} (Bot token DPAPI-protected).",
-        )
-        if chunk_mb > 950:
+        self._refresh_upload_button_state()
+        if not silent:
             self._append_log(
                 self.telemetry_log,
-                f"Note: {chunk_mb} MiB exceeds 1,000,000,000 decimal bytes. Lower to 950 MiB if Discord rejects uploads.",
+                "Saved settings.",
+                verbose_msg=f"Saved settings to {saved} (Bot token DPAPI-protected).",
             )
+            if chunk_mb > 950:
+                self._append_log(
+                    self.telemetry_log,
+                    f"Note: {chunk_mb} MiB exceeds 1,000,000,000 decimal bytes. Lower to 950 MiB if Discord rejects uploads.",
+                )
+        return True
 
     def _run_preflight_ui(self) -> None:
         self._save_settings()
@@ -2675,7 +2744,17 @@ class DisbottApp(tk.Tk):
                 "Enter your Discord Bot Token first (or click 'Bot & IDs Setup Guide' for instructions).",
             )
             return
+        if hasattr(self, "btn_discover_discord") and self.btn_discover_discord.winfo_exists():
+            self.btn_discover_discord.configure(state="disabled", text="Discovering...")
         self._append_log(self.telemetry_log, "Discovering Discord servers and Forum channels...")
+
+        def _restore_btn() -> None:
+            if hasattr(self, "btn_discover_discord"):
+                try:
+                    if self.btn_discover_discord.winfo_exists():
+                        self.btn_discover_discord.configure(state="normal", text="Discover Servers & Channels")
+                except tk.TclError:
+                    pass
 
         def _worker() -> None:
             try:
@@ -2686,6 +2765,12 @@ class DisbottApp(tk.Tk):
                 code, report = exc.code, exc.format_report()
                 self._append_log(self.telemetry_log, report)
                 self._safe_after(lambda c=code, r=report: messagebox.showerror(c, r))
+            except Exception as exc:
+                msg = str(exc)
+                self._append_log(self.telemetry_log, f"Discord discovery failed: {msg}")
+                self._safe_after(lambda m=msg: messagebox.showerror("Discovery Failed", m))
+            finally:
+                self._safe_after(_restore_btn)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2955,6 +3040,23 @@ class DisbottApp(tk.Tk):
             self._append_log(self.telemetry_log, exc.format_report())
             messagebox.showerror(exc.code, exc.format_report())
 
+    def _has_staged_archive(self) -> bool:
+        if self.last_staging_manifest is not None and self.last_staging_manifest_path is not None:
+            if self.last_staging_manifest_path.is_file():
+                return True
+        return bool(discover_staging_manifests(self.config_obj.resolved_staging_dir()))
+
+    def _refresh_upload_button_state(self) -> None:
+        if not hasattr(self, "btn_auto_upload"):
+            return
+        try:
+            if not self.btn_auto_upload.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        active = self.upload_server is not None or self.browser_runner.is_running
+        self.btn_auto_upload.configure(state="normal" if (active or self._has_staged_archive()) else "disabled")
+
     def _stop_upload_server(self) -> None:
         self.browser_runner.stop()
         if self.upload_server is not None:
@@ -2967,6 +3069,7 @@ class DisbottApp(tk.Tk):
                     self.btn_auto_upload.configure(text="Start Automated Upload", style="Success.TButton")
             except tk.TclError:
                 pass
+        self._refresh_upload_button_state()
         self._refresh_telemetry_health()
 
     def _resolve_upload_manifest_ui(self) -> tuple[StagingManifest | None, Path | None]:
@@ -3024,6 +3127,14 @@ class DisbottApp(tk.Tk):
         if self.upload_server is not None or self.browser_runner.is_running:
             self._stop_upload_server()
             self._append_log(self.telemetry_log, "Stopped automated Discord upload.")
+            return
+
+        if not self._has_staged_archive():
+            messagebox.showwarning(
+                "Nothing Staged",
+                "No staged archive found. Run 'Encrypt & Stage (with Bitwarden)' first.",
+            )
+            self._refresh_upload_button_state()
             return
 
         target_url = self.config_obj.resolved_discord_url()
@@ -3113,6 +3224,11 @@ class DisbottApp(tk.Tk):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_close(self) -> None:
+        if self._unlocked:
+            try:
+                self._save_settings(silent=True)
+            except Exception:
+                pass
         self._closing = True
         for aid in (self._pump_after_id, self._sec_after_id, self._clip_after_id):
             if aid is not None:

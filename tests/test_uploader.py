@@ -65,7 +65,9 @@ def test_resolve_and_discover_staging_manifests(tmp_path: Path) -> None:
 
 def test_generate_discord_paste_script_contains_owo_paste_and_real_upload_checks() -> None:
     script = generate_discord_paste_script(port=45678, token="tok_abc", delay_ms=1200)
-    assert '[data-slate-editor="true"][data-slate-node="value"][role="textbox"]:not([aria-label*="Search" i])' in script
+    assert '[data-slate-editor="true"][role="textbox"]:not([aria-label*="Search" i])' in script
+    assert "bottom:20px" in script
+    assert "waitForForumOrComposer" in script
     assert "new DataTransfer()" in script
     assert "new ClipboardEvent('paste'" in script
     assert "new KeyboardEvent('keydown'" in script
