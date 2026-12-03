@@ -36,7 +36,8 @@ BOT_SETUP_GUIDE = """=== How to Set Up the Disbott Tracker Bot & Find Your IDs =
 5. Bitwarden CLI Setup (First Time Only)
    • Install via PowerShell: `winget install Bitwarden.CLI`
    • Log in once: `bw login`
-   • Use "Unlock Bitwarden Vault" in Disbott when encrypting or restoring archives.
+   • Unlock via CLI when needed (`bw unlock --raw`) and paste the BW_SESSION key when prompted
+     (Disbott never asks for or stores your Bitwarden master password).
 """
 
 CONSOLE_PASTE_GUIDE = """=== How to Run the Auto-Upload Script in Discord Web ===
