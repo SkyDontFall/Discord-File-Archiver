@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime
 import json
 from pathlib import Path
 import subprocess
@@ -10,10 +11,11 @@ from typing import Any
 
 import pytest
 
-from disbott.bitwarden import BitwardenClient
+from disbott.bitwarden import BITWARDEN_FORMAT_PLACEHOLDERS, BitwardenClient, format_bitwarden_item_name
 from disbott.cli import _unlock_bw_interactively
-from disbott.config import AppConfig
+from disbott.config import AppConfig, DEFAULT_BITWARDEN_ITEM_FORMAT
 from disbott.exceptions import BitwardenAuthError, BitwardenError
+from disbott.models import StagingManifest
 
 
 def test_bitwarden_session_key_generate_create_and_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -119,3 +121,62 @@ def test_cli_prompts_for_bw_session_not_master_password(tmp_path: Path, monkeypa
     assert len(prompts) == 1
     assert "BW_SESSION" in prompts[0]
     assert "master password" not in prompts[0].lower()
+
+
+def test_format_bitwarden_item_name_and_config_persistence(tmp_path: Path) -> None:
+    fixed_dt = datetime(2026, 12, 4, 4, 38, 33)
+    default_name = format_bitwarden_item_name(
+        None,
+        original_name="Secret Report.pdf",
+        encrypted_name="Secret_Report.7z",
+        size_bytes=1024 * 1024,
+        now=fixed_dt,
+    )
+    assert default_name == "DissBot - 2026-12-04 04:38:33 - Secret Report.pdf - Secret_Report.7z"
+
+    custom_name = format_bitwarden_item_name(
+        "[{date} {time}] {archive_name} ({size}) {unknown_tok}",
+        original_name="Photos",
+        encrypted_name="Photos_2026-12-04.7z",
+        archive_name="Photos_2026-12-04",
+        size_bytes=2 * 1024 * 1024,
+        now=fixed_dt,
+    )
+    assert custom_name == "[2026-12-04 04:38:33] Photos_2026-12-04 (2.00 MiB) {unknown_tok}"
+
+    # All documented placeholders must be substituted
+    for token, _desc in BITWARDEN_FORMAT_PLACEHOLDERS:
+        out = format_bitwarden_item_name(
+            token,
+            original_name="doc.txt",
+            encrypted_name="doc.7z",
+            archive_name="doc",
+            size_bytes=512,
+            now=fixed_dt,
+        )
+        assert token not in out
+
+    cfg = AppConfig(base_dir=tmp_path)
+    assert cfg.bitwarden_item_format == DEFAULT_BITWARDEN_ITEM_FORMAT
+    cfg.bitwarden_item_format = "Custom - {date} - {original_name}"
+    cfg.save()
+    loaded = AppConfig.load(tmp_path)
+    assert loaded.bitwarden_item_format == "Custom - {date} - {original_name}"
+
+    # Private Title Mode must not leak original_name in uploaded .staging.json
+    manifest = StagingManifest(
+        archive_name="vault_abc123",
+        archive_filename="vault_abc123.7z",
+        original_name="vault_abc123",
+        original_size=100,
+        original_sha256=None,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=1,
+        bitwarden_item_name=default_name,
+        bitwarden_item_id="bw-id-1",
+        private_title=True,
+    )
+    stripped = manifest.to_dict(strip_local_paths=True)
+    assert stripped["bitwarden_item_name"] == "vault_abc123.7z"
+    assert "Secret Report.pdf" not in stripped["bitwarden_item_name"]

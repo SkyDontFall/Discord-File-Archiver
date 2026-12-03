@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .bot.tracker import ArchiveTrackerStore, parse_chunk_filename
 from .exceptions import BrowserUploadError, DisbottError
+from .logging_utils import register_secret
 from .models import StagingManifest, validate_safe_filename
 
 _LOG = logging.getLogger("disbott.uploader")
@@ -124,7 +125,7 @@ def generate_discord_paste_script(
   const DELAY_MS = {int(delay_ms)};
   const SKIP_UPLOADED = {skip_flag};
   const BOX_SELECTOR = '[data-slate-editor="true"][role="textbox"]:not([aria-label*="Search" i])';
-  const COMPOSER_ATTACH_SELECTOR = '[class*="channelAttachmentArea"], [class*="uploadArea"], [class*="upload_"], [aria-label*="Remove Attachment"]';
+  const COMPOSER_ATTACH_SELECTOR = '[class*="channelAttachmentArea"], [class*="upload_"], [class*="uploadContainer_"], [aria-label*="Remove Attachment" i]';
   const MSG_SELECTOR = '[id^="chat-messages-"]';
 
   if (window.__disbottUploadCleanup) {{
@@ -160,8 +161,34 @@ def generate_discord_paste_script(
     return true;
   }}
 
-  function getBox() {{
-    const boxes = Array.from(document.querySelectorAll(BOX_SELECTOR)).filter(isBoxReady);
+  function findForumFormBox(titleInput) {{
+    if (!titleInput) return null;
+    const form = typeof titleInput.closest === 'function' ? titleInput.closest('form') : null;
+    if (form && typeof form.querySelectorAll === 'function') {{
+      const formBoxes = Array.from(form.querySelectorAll(BOX_SELECTOR)).filter(isBoxReady);
+      if (formBoxes.length > 0) return formBoxes[0];
+    }}
+    let node = titleInput.parentElement;
+    for (let depth = 0; depth < 6 && node; depth += 1) {{
+      if (typeof node.querySelectorAll === 'function') {{
+        const candidates = Array.from(node.querySelectorAll(BOX_SELECTOR)).filter(isBoxReady);
+        if (candidates.length > 0) return candidates[0];
+      }}
+      node = node.parentElement;
+    }}
+    return null;
+  }}
+
+  function getBox(preferForumForm = false, excludeBoxes = null) {{
+    if (preferForumForm) {{
+      const formBox = findForumFormBox(findForumTitleInput());
+      if (formBox) return formBox;
+    }}
+    let boxes = Array.from(document.querySelectorAll(BOX_SELECTOR)).filter(isBoxReady);
+    if (excludeBoxes && excludeBoxes.size > 0) {{
+      const fresh = boxes.filter((el) => !excludeBoxes.has(el));
+      if (fresh.length > 0) boxes = fresh;
+    }}
     if (boxes.length <= 1) return boxes[0] || null;
     const threadBox = boxes.find((el) =>
       el.closest('[class*="thread" i], [aria-label*="Thread" i], [class*="chatTarget" i]')
@@ -169,19 +196,25 @@ def generate_discord_paste_script(
     return threadBox || boxes[boxes.length - 1];
   }}
 
-  async function waitForThreadComposerReady(timeoutMs = 15000) {{
+  async function waitForThreadComposerReady(timeoutMs = 15000, excludeBoxes = null) {{
     const start = Date.now();
     while (Date.now() - start < timeoutMs && !stopped) {{
       if (!findForumTitleInput()) {{
-        const box = getBox();
-        if (box && isBoxReady(box)) {{
-          try {{ box.focus(); }} catch (_e) {{}}
-          return box;
+        const boxes = Array.from(document.querySelectorAll(BOX_SELECTOR)).filter(isBoxReady);
+        const fresh = (excludeBoxes && excludeBoxes.size > 0)
+          ? boxes.filter((el) => !excludeBoxes.has(el))
+          : boxes;
+        if (fresh.length > 0) {{
+          const box = getBox(false, excludeBoxes);
+          if (box && isBoxReady(box)) {{
+            try {{ box.focus(); }} catch (_e) {{}}
+            return box;
+          }}
         }}
       }}
       await sleep(150);
     }}
-    return getBox();
+    return getBox(false, excludeBoxes);
   }}
 
   function findForumNewPostButton() {{
@@ -193,10 +226,19 @@ def generate_discord_paste_script(
     }}) || null;
   }}
 
+  function findForumSearchInput() {{
+    const inputs = Array.from(document.querySelectorAll(
+      'input[placeholder*="Search or create a post" i], textarea[placeholder*="Search or create a post" i], input[aria-label*="Search or create a post" i], textarea[aria-label*="Search or create a post" i]'
+    ));
+    return inputs.find((el) => !el.closest('#disbott-hud')) || null;
+  }}
+
   async function waitForForumOrComposer(timeoutMs = 15000) {{
     const start = Date.now();
     while (Date.now() - start < timeoutMs && !stopped) {{
-      if (getBox() || findForumNewPostButton() || findForumTitleInput()) return true;
+      if (findForumNewPostButton() || findForumTitleInput()) return true;
+      const box = getBox();
+      if (box && !findForumSearchInput()) return true;
       await sleep(200);
     }}
     return Boolean(getBox() || findForumNewPostButton() || findForumTitleInput());
@@ -209,13 +251,23 @@ def generate_discord_paste_script(
     return inputs.find((el) => !el.closest('#disbott-hud')) || null;
   }}
 
-  function findForumPostSubmitButton() {{
-    const btns = Array.from(document.querySelectorAll('button[type="submit"], button'));
-    return btns.find((el) => {{
+  function findForumPostSubmitButton(titleInput = null) {{
+    const form = titleInput && typeof titleInput.closest === 'function' ? titleInput.closest('form') : null;
+    const root = (form && typeof form.querySelectorAll === 'function') ? form : document;
+    const btns = Array.from(root.querySelectorAll('button[type="submit"], button, [role="button"]'));
+    const match = btns.find((el) => {{
       if (el.closest('#disbott-hud')) return false;
-      const txt = (el.innerText || el.textContent || '').trim();
+      const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
       return /^(post|create post)$/i.test(txt);
-    }}) || null;
+    }});
+    if (match) return match;
+    if (root !== document) return findForumPostSubmitButton(null);
+    return null;
+  }}
+
+  function isButtonDisabled(btn) {{
+    if (!btn) return true;
+    return Boolean(btn.disabled) || Boolean(btn.getAttribute && btn.getAttribute('aria-disabled') === 'true');
   }}
 
   function setReactInputValue(el, value) {{
@@ -254,11 +306,22 @@ def generate_discord_paste_script(
     );
   }}
 
+  function getComposerAttachmentNodes() {{
+    return Array.from(document.querySelectorAll(COMPOSER_ATTACH_SELECTOR)).filter(
+      (el) => !el.closest || !el.closest('#disbott-hud')
+    );
+  }}
+
   function hasComposerAttachment(filename) {{
-    const area = document.querySelector(COMPOSER_ATTACH_SELECTOR);
-    if (!area) return false;
+    const areas = getComposerAttachmentNodes();
+    if (areas.length === 0) return false;
     if (!filename) return true;
-    return elementMatchesFilename(area, filename);
+    return areas.some((area) => elementMatchesFilename(area, filename));
+  }}
+
+  function hasNewMessageForFile(filename, beforeIds) {{
+    const allMsgs = Array.from(document.querySelectorAll(MSG_SELECTOR));
+    return allMsgs.some((el) => !beforeIds.has(el.id) && elementMatchesFilename(el, filename));
   }}
 
   function detectDiscordError() {{
@@ -309,11 +372,21 @@ def generate_discord_paste_script(
     return false;
   }}
 
-  function dispatchEnter(box) {{
+  function dispatchEnter(box, ctrlKey = false) {{
     box.focus();
-    box.dispatchEvent(new KeyboardEvent('keydown', {{
-      key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
-    }}));
+    const evtInit = {{
+      key: 'Enter',
+      code: 'Enter',
+      keyCode: 13,
+      which: 13,
+      charCode: 13,
+      ctrlKey: Boolean(ctrlKey),
+      bubbles: true,
+      cancelable: true,
+    }};
+    box.dispatchEvent(new KeyboardEvent('keydown', evtInit));
+    box.dispatchEvent(new KeyboardEvent('keypress', evtInit));
+    box.dispatchEvent(new KeyboardEvent('keyup', evtInit));
   }}
 
   async function waitWhilePaused() {{
@@ -463,8 +536,16 @@ def generate_discord_paste_script(
     if (!res.ok) throw new Error(`HTTP ${{res.status}}`);
     manifest = await res.json();
   }} catch (err) {{
-    setHud('0 / 0', 'Connection Failed', String(err));
-    await report({{ event: 'error', message: `Manifest fetch failed: ${{err}}` }});
+    const errText = String(err);
+    const isNetworkErr = /Failed to fetch|NetworkError|Load failed/i.test(errText);
+    const detail = isNetworkErr
+      ? `${{errText}} — Allow "Local network access" for discord.com (or verify Disbott is still running)`
+      : errText;
+    setHud('0 / 0', 'Connection Failed', detail);
+    if (typeof console !== 'undefined' && typeof console.error === 'function') {{
+      console.error('[Disbott] Manifest fetch failed:', detail);
+    }}
+    await report({{ event: 'error', message: `Manifest fetch failed: ${{detail}}` }});
     return;
   }}
 
@@ -487,16 +568,30 @@ def generate_discord_paste_script(
   }}
 
   let creatingForumPost = false;
-  if (!getBox()) {{
-    const newPostBtn = findForumNewPostButton();
-    if (newPostBtn) {{
-      setHud('0 / ' + queue.length, manifest.original_name || manifest.archive_filename, 'Opening new forum post...');
-      newPostBtn.click();
-      const openStart = Date.now();
-      while (Date.now() - openStart < 5000 && !stopped) {{
-        if (getBox()) break;
-        await sleep(100);
-      }}
+  const isFirstStaging = Boolean(queue[0] && /\\.staging\\.json$/i.test(queue[0].name));
+  // If Split View mounted an existing thread box milliseconds before the Forum header/New Post button,
+  // wait briefly for New Post or the Forum post title input before falling back to an existing box.
+  if (!manifest.thread_id && isFirstStaging && !findForumNewPostButton() && !findForumTitleInput()) {{
+    const btnWaitStart = Date.now();
+    const maxForumWaitMs = () => (
+      findForumSearchInput() || document.querySelector('[class*="threadSidebar" i], [class*="forum" i]')
+    ) ? 5000 : 2000;
+    while (Date.now() - btnWaitStart < maxForumWaitMs() && !stopped) {{
+      if (findForumNewPostButton() || findForumTitleInput()) break;
+      await sleep(150);
+    }}
+  }}
+  const preExistingBoxes = new Set(Array.from(document.querySelectorAll(BOX_SELECTOR)));
+  const newPostBtn = findForumNewPostButton();
+  const shouldOpenForumPost = Boolean(newPostBtn) && (!getBox() || (!manifest.thread_id && isFirstStaging && !findForumTitleInput()));
+  if (shouldOpenForumPost && newPostBtn) {{
+    setHud('0 / ' + queue.length, manifest.original_name || manifest.archive_filename, 'Opening new forum post...');
+    newPostBtn.click();
+    const openStart = Date.now();
+    while (Date.now() - openStart < 5000 && !stopped) {{
+      const tIn = findForumTitleInput();
+      if (tIn && (findForumFormBox(tIn) || getBox(true))) break;
+      await sleep(100);
     }}
   }}
   const titleInput = findForumTitleInput();
@@ -507,7 +602,7 @@ def generate_discord_paste_script(
       setReactInputValue(titleInput, desiredTitle);
     }}
   }}
-  if (!getBox()) {{
+  if (!getBox(creatingForumPost)) {{
     setHud('0 / 0', 'Error', 'Discord chat box not found after opening post.');
     await report({{ event: 'error', message: 'Discord chat box not found in active tab.' }});
     return;
@@ -520,7 +615,7 @@ def generate_discord_paste_script(
 
     const meta = queue[i];
     const isStagingFile = /\\.staging\\.json$/i.test(meta.name);
-    const activeBox = getBox();
+    const activeBox = getBox(creatingForumPost, creatingForumPost ? null : preExistingBoxes);
     if (!activeBox) {{
       await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: 'Chat box disappeared.' }});
       setHud(null, meta.name, 'Error: Chat box disappeared.');
@@ -557,6 +652,7 @@ def generate_discord_paste_script(
     }}
 
     // Paste strictly one file per message into Discord's Slate editor (owo-helper-pro.js pattern)
+    const beforeAttachCount = getComposerAttachmentNodes().length;
     setHud(null, meta.name, 'Pasting into Discord composer...');
     activeBox.focus();
     const dt = new DataTransfer();
@@ -578,10 +674,14 @@ def generate_discord_paste_script(
         pastedVisible = true;
         break;
       }}
+      if (Date.now() - pasteStart >= 1500 && getComposerAttachmentNodes().length > beforeAttachCount) {{
+        pastedVisible = true;
+        break;
+      }}
       await sleep(150);
     }}
     if (stopped) return;
-    if (!pastedVisible && !hasComposerAttachment(null)) {{
+    if (!pastedVisible && getComposerAttachmentNodes().length <= beforeAttachCount) {{
       const msg = `Attachment preview did not appear for ${{meta.name}} after paste.`;
       setHud(null, meta.name, msg);
       await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: msg }});
@@ -594,41 +694,47 @@ def generate_discord_paste_script(
     const beforeIds = snapshotMessageIds();
     const isForumStarter = creatingForumPost && (i === 0 || isStagingFile);
     if (isForumStarter) {{
-      const postBtn = findForumPostSubmitButton();
+      const postBtn = findForumPostSubmitButton(findForumTitleInput());
       if (postBtn) {{
         const tagWaitStart = Date.now();
-        while (postBtn.disabled && Date.now() - tagWaitStart < 30000 && !stopped) {{
+        while (isButtonDisabled(postBtn) && Date.now() - tagWaitStart < 30000 && !stopped) {{
           setHud(null, meta.name, 'Select required forum tags to enable Post...');
           await sleep(300);
         }}
-        if (!postBtn.disabled) {{
+        if (!isButtonDisabled(postBtn)) {{
           postBtn.click();
         }} else {{
           await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: 'Forum Post button stayed disabled (required tags not selected).' }});
           return;
         }}
       }} else {{
-        dispatchEnter(activeBox);
+        dispatchEnter(activeBox, false);
+        dispatchEnter(activeBox, true);
       }}
     }} else {{
-      dispatchEnter(activeBox);
+      dispatchEnter(activeBox, false);
     }}
 
-    // Wait up to 8s for composer preview to clear into chat stream (retry Enter once if stuck)
+    // Wait up to 8s for composer preview to clear into chat stream (retry Ctrl+Enter / Enter / Post if stuck)
     let submitted = false;
     const subStart = Date.now();
+    let lastRetryAt = subStart;
     while (Date.now() - subStart < 8000 && !stopped) {{
-      if (!hasComposerAttachment(null) || (isForumStarter && !findForumTitleInput())) {{
+      const attachCleared = !hasComposerAttachment(meta.name) && getComposerAttachmentNodes().length <= beforeAttachCount;
+      const forumClosed = isForumStarter && !findForumTitleInput();
+      if (attachCleared || forumClosed || hasNewMessageForFile(meta.name, beforeIds)) {{
         submitted = true;
         break;
       }}
-      if (Date.now() - subStart > 2500 && hasComposerAttachment(null)) {{
+      if (Date.now() - subStart > 2200 && Date.now() - lastRetryAt >= 1200) {{
+        lastRetryAt = Date.now();
         if (isForumStarter) {{
-          const retryPostBtn = findForumPostSubmitButton();
-          if (retryPostBtn && !retryPostBtn.disabled) retryPostBtn.click();
-          else dispatchEnter(activeBox);
+          const retryPostBtn = findForumPostSubmitButton(findForumTitleInput());
+          if (retryPostBtn && !isButtonDisabled(retryPostBtn)) retryPostBtn.click();
+          else dispatchEnter(activeBox, true);
         }} else {{
-          dispatchEnter(activeBox);
+          dispatchEnter(activeBox, true);
+          dispatchEnter(activeBox, false);
         }}
       }}
       await sleep(200);
@@ -699,7 +805,7 @@ def generate_discord_paste_script(
       creatingForumPost = false;
       if (i < queue.length - 1) {{
         setHud(null, meta.name, 'Waiting for new thread composer...');
-        const threadBox = await waitForThreadComposerReady(15000);
+        const threadBox = await waitForThreadComposerReady(15000, preExistingBoxes);
         if (!threadBox) {{
           const msg = 'New thread composer did not mount after creating Forum post.';
           setHud(null, meta.name, msg);
@@ -750,6 +856,7 @@ class LocalUploadServer:
         self.files = collect_upload_files(manifest, manifest_path)
         self._file_map: dict[str, Path] = {p.name: p for p in self.files}
         self.token = secrets.token_urlsafe(16)
+        register_secret(self.token)
         self.status_cb = status_cb
         self.progress_cb = progress_cb
         self.done_event = threading.Event()

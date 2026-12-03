@@ -85,6 +85,9 @@ def find_bitwarden(explicit_path: str | None = None, base_dir: Path | None = Non
     return find_executable("bw", explicit_path, tuple(candidates))
 
 
+DEFAULT_BITWARDEN_ITEM_FORMAT = "DissBot - {datetime} - {original_name} - {encrypted_name}"
+
+
 @dataclass
 class AppConfig:
     """Persistent configuration for local staging, Bitwarden, Discord bot, and retrieval."""
@@ -99,6 +102,7 @@ class AppConfig:
     chunk_size_mb: int = 950
     compression_level: int = 5
     password_length: int = 32
+    bitwarden_item_format: str = DEFAULT_BITWARDEN_ITEM_FORMAT
     discord_guild_id: str = ""
     discord_channel_id: str = ""
     discord_channel_url: str = ""
@@ -180,6 +184,8 @@ class AppConfig:
         cfg.chunk_size_mb = max(1, min(1000, int(raw.get("chunk_size_mb", 950))))
         cfg.compression_level = int(raw.get("compression_level", 5))
         cfg.password_length = max(12, min(128, int(raw.get("password_length", 32))))
+        raw_bw_fmt = str(raw.get("bitwarden_item_format", DEFAULT_BITWARDEN_ITEM_FORMAT)).strip()
+        cfg.bitwarden_item_format = raw_bw_fmt or DEFAULT_BITWARDEN_ITEM_FORMAT
         cfg.discord_guild_id = str(raw.get("discord_guild_id", ""))
         cfg.discord_channel_id = str(raw.get("discord_channel_id", ""))
         cfg.discord_channel_url = str(raw.get("discord_channel_url", ""))

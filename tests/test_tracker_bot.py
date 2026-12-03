@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from typing import Any
 
-from disbott.bot.discord_bot import DisbottTrackerBot
+import discord
+
+from disbott.bot.discord_bot import DisbottTrackerBot, _missing_channel_permissions
 from disbott.bot.tracker import ArchiveTrackerStore, parse_chunk_filename
 from disbott.config import AppConfig
 from disbott.models import IndexManifest, StagingChunk, StagingManifest
@@ -122,4 +126,73 @@ def test_discord_bot_matches_forum_and_thread_parent_id(tmp_path: Path) -> None:
     # Unrelated channel or guild
     assert bot._channel_matches(999888, guild_id=111, parent_id=333) is False
     assert bot._channel_matches(222, guild_id=444) is False
+
+
+def test_publish_status_update_falls_back_to_plain_text_and_exports_on_403(tmp_path: Path) -> None:
+    cfg = AppConfig(base_dir=tmp_path, discord_guild_id="111", discord_channel_id="222")
+    bot = DisbottTrackerBot(cfg)
+    staging = StagingManifest(
+        archive_name="DemoPerm",
+        archive_filename="DemoPerm.7z",
+        original_name="demo.bin",
+        original_size=10,
+        original_sha256=None,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=1,
+        bitwarden_item_name="DemoPerm.7z",
+        bitwarden_item_id="bw-1",
+        staging_dir=".",
+        chunks=[StagingChunk(1, "DemoPerm.7z.001", 10, "a" * 64)],
+    )
+    bot.store.register_staging_manifest(staging, guild_id="111", channel_id="222")
+    bot.store.record_uploaded_attachment(
+        filename="DemoPerm.7z.001",
+        size=10,
+        message_id="9001",
+        channel_id="222",
+        guild_id="111",
+        attachment_url="https://cdn.example/1",
+    )
+
+    class _FakeResp:
+        status = 403
+        reason = "Forbidden"
+
+    class _FakeChannel:
+        id = 222
+        parent_id = 111
+        guild = None
+
+        def __init__(self) -> None:
+            self.sent: list[dict[str, Any]] = []
+
+        def permissions_for(self, _member: Any) -> discord.Permissions:
+            return discord.Permissions(
+                view_channel=True,
+                read_message_history=True,
+                send_messages_in_threads=True,
+                embed_links=False,
+                attach_files=True,
+            )
+
+        async def send(self, content: str | None = None, *, embed: Any = None, file: Any = None) -> Any:
+            if embed is not None:
+                raise discord.Forbidden(_FakeResp(), {"code": 50013, "message": "Missing Permissions"})
+            self.sent.append({"content": content, "file": getattr(file, "filename", None)})
+
+            class _Msg:
+                id = 777
+
+            return _Msg()
+
+    fake_ch = _FakeChannel()
+    assert _missing_channel_permissions(fake_ch, object()) == ["Embed Links"]
+
+    asyncio.run(bot._publish_status_update(fake_ch, "DemoPerm"))  # type: ignore[arg-type]
+
+    # Plain-text status was sent and .index.json was exported locally + attached
+    assert any(m["content"] and "DemoPerm.7z" in m["content"] for m in fake_ch.sent)
+    assert any(m["file"] == "DemoPerm.index.json" for m in fake_ch.sent)
+    assert (bot.indexes_dir / "DemoPerm.index.json").is_file()
 

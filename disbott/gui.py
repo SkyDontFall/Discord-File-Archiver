@@ -17,11 +17,15 @@ from typing import Callable
 import webbrowser
 
 from .auth import AppAuthManager
-from .bitwarden import BitwardenClient
+from .bitwarden import (
+    BITWARDEN_FORMAT_PLACEHOLDERS,
+    BitwardenClient,
+    format_bitwarden_item_name,
+)
 from .bot.runner import BotRunner
 from .bot.tracker import ArchiveTrackerStore, parse_chunk_filename
 from .browser_runner import BrowserUploadRunner
-from .config import AppConfig
+from .config import AppConfig, DEFAULT_BITWARDEN_ITEM_FORMAT
 from .discord_api import (
     DiscordRestClient,
     parse_discord_channel_url,
@@ -1348,6 +1352,8 @@ class DisbottApp(tk.Tk):
         self.var_restore_dir = tk.StringVar(value=self.config_obj.restore_dir)
         self.var_chunk_mb = tk.StringVar(value=str(self.config_obj.chunk_size_mb))
         self.var_password_length = tk.StringVar(value=str(self.config_obj.password_length))
+        self.var_bw_item_format = tk.StringVar(value=self.config_obj.bitwarden_item_format)
+        self.var_bw_format_preview = tk.StringVar(value="")
         self.var_channel_url = tk.StringVar(value=self.config_obj.resolved_discord_url())
         self.var_link_status = tk.StringVar(value="")
         self.var_guild_id = tk.StringVar(value=self.config_obj.discord_guild_id)
@@ -1379,6 +1385,7 @@ class DisbottApp(tk.Tk):
             ("Restore Directory:", self.var_restore_dir, False, "browse_dir_restore"),
             ("Chunk Size (MB):", self.var_chunk_mb, False, "safe_chunk"),
             ("Password Length:", self.var_password_length, False, "pw_len_hint"),
+            ("Bitwarden Entry Format:", self.var_bw_item_format, False, "bw_format"),
             ("Discord Guild ID:", self.var_guild_id, False, None),
             ("Discord Channel ID:", self.var_channel_id, False, "paste_url"),
             ("Discord Bot Token:", self.var_bot_token, True, None),
@@ -1409,6 +1416,33 @@ class DisbottApp(tk.Tk):
                 attach_tooltip(reset_btn, "Reset chunk size to 950 MiB (~996 MB), safely under Discord Nitro's 1 GB limit.")
             elif helper_kind == "pw_len_hint":
                 attach_tooltip(entry, "Generated Bitwarden archive password length (12-128 characters, default 32).")
+            elif helper_kind == "bw_format":
+                reset_fmt_btn = ttk.Button(
+                    row,
+                    text="Reset Default",
+                    command=lambda: (
+                        self.var_bw_item_format.set(DEFAULT_BITWARDEN_ITEM_FORMAT),
+                        self._update_bw_format_preview(),
+                        self._save_settings(silent=True),
+                    ),
+                )
+                reset_fmt_btn.pack(side="left", padx=(6, 0))
+                attach_tooltip(
+                    reset_fmt_btn,
+                    f"Reset Bitwarden entry name format to: {DEFAULT_BITWARDEN_ITEM_FORMAT}",
+                )
+                entry.bind("<KeyRelease>", lambda _e: self._update_bw_format_preview())
+                placeholders_summary = ", ".join(f"{tok} ({desc})" for tok, desc in BITWARDEN_FORMAT_PLACEHOLDERS)
+                attach_tooltip(entry, f"Available placeholders: {placeholders_summary}")
+
+                fmt_info = ttk.Label(
+                    cfg_box,
+                    textvariable=self.var_bw_format_preview,
+                    style="SubCardMuted.TLabel",
+                )
+                fmt_info.pack(fill="x", pady=(0, 4))
+                bind_auto_wrap(fmt_info, cfg_box, pad=28)
+                self._update_bw_format_preview()
             elif helper_kind == "paste_url":
                 ttk.Button(row, text="Paste Channel Link...", command=self._paste_channel_link_ui).pack(side="left", padx=(6, 0))
 
@@ -2545,6 +2579,21 @@ class DisbottApp(tk.Tk):
         ttk.Button(bar, text="Update Password", command=_apply, style="Accent.TButton").pack(side="right")
         ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right", padx=(0, 8))
 
+    def _update_bw_format_preview(self) -> None:
+        if not hasattr(self, "var_bw_format_preview"):
+            return
+        preview = format_bitwarden_item_name(
+            self.var_bw_item_format.get(),
+            original_name="example.pdf",
+            encrypted_name="example.7z",
+            archive_name="example",
+            size_bytes=125 * 1024 * 1024,
+        )
+        tokens = ", ".join(tok for tok, _desc in BITWARDEN_FORMAT_PLACEHOLDERS)
+        self.var_bw_format_preview.set(
+            f"Placeholders: {tokens}\nPreview: {preview}"
+        )
+
     def _save_settings(self, *, silent: bool = False) -> bool:
         try:
             chunk_mb = int(self.var_chunk_mb.get().strip() or "950")
@@ -2578,6 +2627,10 @@ class DisbottApp(tk.Tk):
         self.config_obj.restore_dir = self.var_restore_dir.get().strip() or "restore"
         self.config_obj.chunk_size_mb = chunk_mb
         self.config_obj.password_length = pw_len
+        bw_fmt = self.var_bw_item_format.get().strip() or DEFAULT_BITWARDEN_ITEM_FORMAT
+        self.var_bw_item_format.set(bw_fmt)
+        self.config_obj.bitwarden_item_format = bw_fmt
+        self._update_bw_format_preview()
         self.config_obj.discord_channel_url = self.var_channel_url.get().strip()
         self.config_obj.discord_guild_id = self.var_guild_id.get().strip()
         self.config_obj.discord_channel_id = self.var_channel_id.get().strip()

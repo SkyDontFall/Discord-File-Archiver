@@ -12,7 +12,7 @@ import shutil
 import sys
 from typing import Callable
 
-from .bitwarden import BitwardenClient
+from .bitwarden import BitwardenClient, format_bitwarden_item_name
 from .config import AppConfig
 from .dpapi import protect_secret, unprotect_secret
 from .exceptions import ArchiveIntegrityError, DisbottError, SevenZipError
@@ -166,6 +166,13 @@ def prepare_and_stage(
 
     emit("Bitwarden: Generating encryption secret and creating vault entry...")
     password = bw.generate_password(length=config.password_length)
+    bw_item_name = format_bitwarden_item_name(
+        config.bitwarden_item_format,
+        original_name=source_path.name,
+        encrypted_name=archive_filename,
+        archive_name=base_name,
+        size_bytes=source_size,
+    )
     initial_notes = (
         f"Disbott Encrypted Archive\n"
         f"Archive File: {archive_filename}\n"
@@ -178,7 +185,7 @@ def prepare_and_stage(
         archive_filename=archive_filename,
         password=password,
         notes=initial_notes,
-        item_name=archive_filename,
+        item_name=bw_item_name,
     )
     bw_item_id = str(bw_item.get("id", ""))
 
@@ -251,7 +258,7 @@ def prepare_and_stage(
         is_directory=is_dir,
         chunk_size_mb=config.chunk_size_mb,
         total_chunks=len(staging_chunks),
-        bitwarden_item_name=archive_filename,
+        bitwarden_item_name=bw_item_name,
         bitwarden_item_id=bw_item_id or None,
         staging_dir=str(job_staging_dir),
         private_title=use_private_title,

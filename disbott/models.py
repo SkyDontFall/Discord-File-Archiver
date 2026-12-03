@@ -133,6 +133,9 @@ class StagingManifest:
         if strip_local_paths:
             # Never leak local Windows user paths (C:\Users\...) in uploaded .staging.json
             payload["staging_dir"] = "."
+            if self.private_title:
+                # Never leak original filename in uploaded .staging.json when Private Title Mode is active
+                payload["bitwarden_item_name"] = self.archive_filename
         return payload
 
     @classmethod
