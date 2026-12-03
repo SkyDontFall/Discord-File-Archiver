@@ -6,6 +6,7 @@ import ctypes
 import sys
 import tkinter as tk
 from tkinter import ttk
+from typing import Callable
 
 DARK_THEME: dict[str, str] = {
     "bg_app": "#0f1117",
@@ -82,15 +83,19 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
     style.configure("TFrame", background=t["bg_app"])
     style.configure("Sidebar.TFrame", background=t["bg_sidebar"])
     style.configure("Card.TFrame", background=t["bg_card"])
+    style.configure("SubCard.TFrame", background=t["bg_input"])
 
     style.configure("TLabel", background=t["bg_app"], foreground=t["fg_primary"], font=("Segoe UI", 9))
     style.configure("Card.TLabel", background=t["bg_card"], foreground=t["fg_primary"], font=("Segoe UI", 9))
     style.configure("CardMuted.TLabel", background=t["bg_card"], foreground=t["fg_secondary"], font=("Segoe UI", 9))
     style.configure("CardAccent.TLabel", background=t["bg_card"], foreground=t["fg_accent"], font=("Segoe UI", 9, "bold"))
+    style.configure("SubCard.TLabel", background=t["bg_input"], foreground=t["fg_primary"], font=("Segoe UI", 9))
+    style.configure("SubCardMuted.TLabel", background=t["bg_input"], foreground=t["fg_secondary"], font=("Segoe UI", 9))
+    style.configure("SubCardAccent.TLabel", background=t["bg_input"], foreground=t["fg_accent"], font=("Segoe UI", 9, "bold"))
     style.configure("PageTitle.TLabel", background=t["bg_app"], foreground=t["fg_primary"], font=("Segoe UI", 15, "bold"))
     style.configure("PageSub.TLabel", background=t["bg_app"], foreground=t["fg_secondary"], font=("Segoe UI", 9))
     style.configure("CardTitle.TLabel", background=t["bg_card"], foreground=t["fg_primary"], font=("Segoe UI", 10, "bold"))
-    style.configure("Banner.TLabel", background=t["bg_card"], foreground=t["fg_accent"], font=("Segoe UI", 9, "bold"))
+    style.configure("Banner.TLabel", background=t["bg_input"], foreground=t["fg_accent"], font=("Segoe UI", 9, "bold"))
 
     # Entries
     style.configure(
@@ -128,6 +133,22 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         indicatorforeground=[("selected", "#ffffff")],
     )
 
+    style.configure(
+        "SubCard.TCheckbutton",
+        background=t["bg_input"],
+        foreground=t["fg_primary"],
+        indicatorbackground=t["bg_card"],
+        indicatorforeground=t["accent"],
+        focuscolor=t["bg_input"],
+        font=("Segoe UI", 9),
+    )
+    style.map(
+        "SubCard.TCheckbutton",
+        background=[("active", t["bg_input"])],
+        indicatorbackground=[("selected", t["accent"]), ("!selected", t["bg_card"])],
+        indicatorforeground=[("selected", "#ffffff")],
+    )
+
     # Buttons (Secondary default)
     style.configure(
         "TButton",
@@ -145,6 +166,25 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
     style.map(
         "TButton",
         background=[("disabled", t["bg_sidebar"]), ("pressed", t["bg_active_nav"]), ("active", "#323950")],
+        foreground=[("disabled", t["fg_muted"])],
+    )
+
+    style.configure(
+        "Compact.TButton",
+        background=t["bg_card"],
+        foreground=t["fg_primary"],
+        bordercolor=t["border"],
+        lightcolor=t["bg_card"],
+        darkcolor=t["bg_card"],
+        focuscolor=t["border_focus"],
+        borderwidth=1,
+        relief="flat",
+        padding=(8, 2),
+        font=("Consolas", 8),
+    )
+    style.map(
+        "Compact.TButton",
+        background=[("disabled", t["bg_sidebar"]), ("pressed", t["bg_active_nav"]), ("active", t["bg_hover"])],
         foreground=[("disabled", t["fg_muted"])],
     )
 
@@ -268,14 +308,16 @@ def make_card(
     title: str | None = None,
     subtitle: str | None = None,
     *,
-    padx: int = 14,
-    pady: int = 12,
+    padx: int = 16,
+    pady: int = 14,
+    bg: str | None = None,
 ) -> tk.Frame:
     """Create a dark elevated card container with a subtle 1px border."""
     t = DARK_THEME
+    card_bg = bg or t["bg_card"]
     card = tk.Frame(
         parent,
-        bg=t["bg_card"],
+        bg=card_bg,
         highlightbackground=t["border"],
         highlightthickness=1,
         bd=0,
@@ -283,12 +325,12 @@ def make_card(
         pady=pady,
     )
     if title:
-        hdr = tk.Frame(card, bg=t["bg_card"])
+        hdr = tk.Frame(card, bg=card_bg)
         hdr.pack(fill="x", pady=(0, 8))
         tk.Label(
             hdr,
             text=title,
-            bg=t["bg_card"],
+            bg=card_bg,
             fg=t["fg_primary"],
             font=("Segoe UI", 10, "bold"),
             anchor="w",
@@ -297,7 +339,7 @@ def make_card(
             tk.Label(
                 hdr,
                 text=subtitle,
-                bg=t["bg_card"],
+                bg=card_bg,
                 fg=t["fg_secondary"],
                 font=("Segoe UI", 8),
                 anchor="e",
@@ -305,7 +347,125 @@ def make_card(
     return card
 
 
-def make_log_console(parent: tk.Misc, height: int = 7) -> tk.Text:
+class Tooltip:
+    """Hover tooltip popup for Tkinter widgets with automatic cleanup and screen clamping."""
+
+    def __init__(
+        self,
+        widget: tk.Misc,
+        text: str | Callable[[], str],
+        *,
+        delay_ms: int = 350,
+    ) -> None:
+        self.widget = widget
+        self._text = text
+        self._delay_ms = delay_ms
+        self._after_id: str | None = None
+        self._tip_win: tk.Toplevel | None = None
+
+        widget.bind("<Enter>", self._on_enter, add="+")
+        widget.bind("<Leave>", self._on_leave, add="+")
+        widget.bind("<ButtonPress>", self._on_leave, add="+")
+        widget.bind("<Destroy>", self._on_destroy, add="+")
+
+    def get_text(self) -> str:
+        return self._text() if callable(self._text) else self._text
+
+    def set_text(self, text: str | Callable[[], str]) -> None:
+        self._text = text
+
+    def _on_enter(self, _event: tk.Event[tk.Misc] | None = None) -> None:
+        self._cancel()
+        try:
+            self._after_id = self.widget.after(self._delay_ms, self.show)
+        except tk.TclError:
+            self._after_id = None
+
+    def _on_leave(self, _event: tk.Event[tk.Misc] | None = None) -> None:
+        self._cancel()
+        self.hide()
+
+    def _on_destroy(self, _event: tk.Event[tk.Misc] | None = None) -> None:
+        self._cancel()
+        self.hide()
+
+    def _cancel(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+
+    def show(self) -> None:
+        """Display the tooltip near the target widget if mapped."""
+        if self._tip_win is not None:
+            return
+        msg = self.get_text().strip()
+        if not msg:
+            return
+        try:
+            if not self.widget.winfo_exists() or not self.widget.winfo_ismapped():
+                return
+            t = DARK_THEME
+            win = tk.Toplevel(self.widget)
+            win.wm_overrideredirect(True)
+            try:
+                win.wm_attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            frame = tk.Frame(
+                win,
+                bg=t["bg_header"],
+                highlightbackground=t["border_focus"],
+                highlightthickness=1,
+                padx=8,
+                pady=5,
+            )
+            frame.pack()
+            tk.Label(
+                frame,
+                text=msg,
+                bg=t["bg_header"],
+                fg=t["fg_primary"],
+                font=("Segoe UI", 8),
+                justify="left",
+                wraplength=300,
+            ).pack()
+
+            win.update_idletasks()
+            req_w = win.winfo_reqwidth()
+            req_h = win.winfo_reqheight()
+            screen_w = self.widget.winfo_screenwidth()
+            screen_h = self.widget.winfo_screenheight()
+            x = self.widget.winfo_rootx()
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+            if x + req_w > screen_w - 8:
+                x = max(8, screen_w - req_w - 8)
+            if y + req_h > screen_h - 8:
+                y = max(8, self.widget.winfo_rooty() - req_h - 6)
+            win.wm_geometry(f"+{x}+{y}")
+            self._tip_win = win
+        except tk.TclError:
+            self._tip_win = None
+
+    def hide(self) -> None:
+        if self._tip_win is not None:
+            try:
+                self._tip_win.destroy()
+            except tk.TclError:
+                pass
+            self._tip_win = None
+
+
+def attach_tooltip(widget: tk.Misc, text: str | Callable[[], str], *, delay_ms: int = 350) -> Tooltip:
+    """Attach a dark-themed hover tooltip to a Tkinter widget and return the Tooltip handle."""
+    tip = Tooltip(widget, text, delay_ms=delay_ms)
+    setattr(widget, "_disbott_tooltip", tip)
+    return tip
+
+
+def make_log_console(parent: tk.Misc, height: int = 7, *, pady: int = 8) -> tk.Text:
     """Create a dark terminal-style log console with scrollbar and semantic tags."""
     t = DARK_THEME
     wrap = tk.Frame(
@@ -330,7 +490,7 @@ def make_log_console(parent: tk.Misc, height: int = 7) -> tk.Text:
         relief="flat",
         bd=0,
         padx=10,
-        pady=8,
+        pady=pady,
         font=("Consolas", 9),
     )
     sb = ttk.Scrollbar(wrap, orient="vertical", command=txt.yview)
@@ -443,7 +603,7 @@ class ScrollableFrame(tk.Frame):
         bg_color = bg or t["bg_app"]
         super().__init__(parent, bg=bg_color, bd=0, highlightthickness=0)
 
-        self.canvas = tk.Canvas(self, bg=bg_color, bd=0, highlightthickness=0)
+        self.canvas = tk.Canvas(self, bg=bg_color, bd=0, highlightthickness=0, width=10, height=10)
         self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
 

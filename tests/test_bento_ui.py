@@ -1,0 +1,260 @@
+"""Tests for the Disbott Bento Dashboard UI specification (layout, modes, actions, telemetry, tooltips)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from tkinter import messagebox
+from typing import Any
+import webbrowser
+
+import pytest
+
+from disbott.bot.tracker import ArchiveTrackerStore
+from disbott.config import AppConfig
+from disbott.gui import DisbottApp
+
+
+def _pump(app: DisbottApp) -> None:
+    app.update_idletasks()
+    app.update()
+
+
+def test_bento_mode_toggle_persistence_and_settings_parity(tmp_path: Path) -> None:
+    app = DisbottApp(base_dir=tmp_path)
+    app.geometry("1200x780")
+    app.setup_and_unlock("BentoPass!2026")
+    _pump(app)
+
+    assert app.ui_mode == "simplified"
+    assert app._lbl_logs_title.cget("text") == "Pipeline Logs"
+    assert not app._backup_adv_strip.winfo_ismapped()
+
+    # Toggle to Advanced and verify persistence to config.json
+    app._set_ui_mode("advanced", persist=True)
+    _pump(app)
+    assert app.ui_mode == "advanced"
+    assert app._lbl_logs_title.cget("text") == "Pipeline Logs (Verbose)"
+    assert app._backup_adv_strip.winfo_ismapped()
+    assert "-t7z -mhe=on" in app.var_backup_adv_flags.get()
+    assert AppConfig.load(tmp_path).ui_mode == "advanced"
+
+    # Both modes expose all the same settings variables/controls
+    for attr in (
+        "var_7z",
+        "var_bw",
+        "var_staging_dir",
+        "var_restore_dir",
+        "var_chunk_mb",
+        "var_channel_url",
+        "var_guild_id",
+        "var_channel_id",
+        "var_bot_token",
+        "var_private_title",
+        "var_idle_minutes",
+        "var_lock_minimize",
+        "var_lock_session",
+    ):
+        assert hasattr(app, attr)
+
+    app._on_close()
+
+    # Re-launch and confirm persisted Advanced mode is restored
+    app2 = DisbottApp(base_dir=tmp_path)
+    app2.withdraw()
+    assert app2.unlock_with_password("BentoPass!2026") is True
+    assert app2.ui_mode == "advanced"
+    assert app2._lbl_logs_title.cget("text") == "Pipeline Logs (Verbose)"
+    app2._on_close()
+
+
+def test_bento_responsive_grid_locked_heights_and_zero_tab_jump(tmp_path: Path) -> None:
+    app = DisbottApp(base_dir=tmp_path)
+    app.geometry("1200x780")
+    _pump(app)
+    app.setup_and_unlock("BentoPass!2026")
+    _pump(app)
+
+    assert app.minsize() == (640, 480)
+
+    # Wide layout (>= 1024px): 2/3 left, 1/3 right side-by-side
+    left_w = app._left_col.winfo_width()
+    tel_w = app._telemetry_panel.winfo_width()
+    assert left_w > tel_w * 1.7
+    assert abs(app._left_col.winfo_y() - app._telemetry_panel.winfo_y()) <= 2
+
+    # Switch across all 4 tabs; workspace and telemetry heights must not jump
+    wide_heights: list[tuple[int, int]] = []
+    for tab in (app.tab_stage, app.tab_restore, app.tab_index, app.tab_settings):
+        app._select_tab(tab)
+        _pump(app)
+        wide_heights.append((app._workspace_card.winfo_height(), app._telemetry_panel.winfo_height()))
+    assert len(set(wide_heights)) == 1
+
+    # Narrow / Stacked (< 1024px): 1fr top, 268px fixed bottom Live Telemetry
+    app.geometry("860x760")
+    _pump(app)
+    assert app._telemetry_panel.winfo_y() > app._left_col.winfo_y()
+    stacked_heights: list[tuple[int, int]] = []
+    for tab in (app.tab_stage, app.tab_restore, app.tab_index, app.tab_settings):
+        app._select_tab(tab)
+        _pump(app)
+        stacked_heights.append((app._workspace_card.winfo_height(), app._telemetry_panel.winfo_height()))
+    assert len(set(stacked_heights)) == 1
+    assert stacked_heights[0][1] == 268
+
+    # At least 3 log lines visible in Pipeline Logs box
+    assert app._logs_box.winfo_height() >= 110
+    assert int(app.telemetry_log.cget("height")) >= 3
+
+    # Minimum 640x480 window still keeps >= 3 log lines visible and zero tab jump
+    app.geometry("640x480")
+    _pump(app)
+    min_heights: list[tuple[int, int]] = []
+    for tab in (app.tab_stage, app.tab_restore, app.tab_index, app.tab_settings):
+        app._select_tab(tab)
+        _pump(app)
+        min_heights.append((app._workspace_card.winfo_height(), app._telemetry_panel.winfo_height()))
+    assert len(set(min_heights)) == 1
+    assert app.telemetry_log.winfo_height() >= 48
+
+    app._on_close()
+
+
+def test_bento_expand_logs_quick_actions_and_tooltips(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = AppConfig(
+        base_dir=tmp_path,
+        discord_guild_id="111222333",
+        discord_channel_id="444555666",
+        discord_channel_url="https://discord.com/channels/111222333/444555666",
+    )
+    cfg.save()
+
+    app = DisbottApp(base_dir=tmp_path)
+    app.geometry("1160x780")
+    _pump(app)
+    app.setup_and_unlock("BentoPass!2026")
+    _pump(app)
+
+    # Expand Logs fills #bento-grid (window-level, NOT OS fullscreen)
+    assert app.btn_expand_logs.cget("text") == "⛶ Expand Logs"
+    app._toggle_expand_logs()
+    _pump(app)
+    assert app.btn_expand_logs.cget("text") == "✕ Back to Dashboard"
+    assert not bool(app.attributes("-fullscreen"))
+    assert abs(app._logs_box.winfo_width() - app._bento_grid.winfo_width()) <= 2
+    assert abs(app._logs_box.winfo_height() - app._bento_grid.winfo_height()) <= 2
+
+    # Back to Dashboard restores Logs inside Telemetry slot
+    app._toggle_expand_logs()
+    _pump(app)
+    assert app.btn_expand_logs.cget("text") == "⛶ Expand Logs"
+    assert app._logs_box.winfo_width() <= app._telemetry_panel.winfo_width()
+
+    # Quick Action: Open Discord Web opens allowlisted URL
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda u: opened.append(u) or True)
+    app.btn_qa_discord.invoke()
+    assert opened == ["https://discord.com/channels/111222333/444555666"]
+
+    # Tooltips attached and show/hide cleanly
+    for w in (
+        app.btn_mode_simple,
+        app.btn_mode_adv,
+        app.btn_qa_discord,
+        app.btn_qa_bw,
+        app.btn_qa_lock,
+        app.btn_expand_logs,
+        app.btn_bot_scan,
+        app.btn_bot_status,
+        app.btn_bot_export,
+    ):
+        tip = getattr(w, "_disbott_tooltip", None)
+        assert tip is not None and tip.get_text()
+        tip.show()
+        tip.hide()
+
+    # Quick Action: Lock App gates the dashboard
+    app.btn_qa_lock.invoke()
+    assert app._unlocked is False
+    assert not hasattr(app, "notebook")
+    app._on_close()
+
+
+def test_bento_tracker_bot_clean_labels_and_scan_status_export(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = AppConfig(
+        base_dir=tmp_path,
+        discord_bot_token="FakeBotToken_ABCDEF123456",
+        discord_guild_id="111",
+        discord_channel_id="222",
+        discord_channel_url="https://discord.com/channels/111/222",
+    )
+    cfg.save()
+
+    app = DisbottApp(base_dir=tmp_path)
+    app.withdraw()
+    app.setup_and_unlock("BentoPass!2026")
+
+    # Clean labels without leading slashes
+    assert app.btn_bot_scan.cget("text") == "Scan"
+    assert app.btn_bot_status.cget("text") == "Status"
+    assert app.btn_bot_export.cget("text") == "Export Index"
+
+    # Mock REST client for Scan
+    monkeypatch.setattr(
+        "disbott.gui.DiscordRestClient.verify_channel_access",
+        lambda _self, cid: {"id": cid, "type": 15, "guild_id": "111"},
+    )
+    monkeypatch.setattr(
+        "disbott.gui.DiscordRestClient.list_forum_threads",
+        lambda _self, _gid, _fid: [{"id": "333"}],
+    )
+    monkeypatch.setattr(
+        "disbott.gui.DiscordRestClient.list_channel_messages",
+        lambda _self, _cid, limit=100: [
+            {
+                "id": "9001",
+                "timestamp": "2026-12-03T12:00:00Z",
+                "attachments": [
+                    {
+                        "filename": "Alpha.7z.001",
+                        "size": 2048,
+                        "url": "https://cdn.discordapp.com/attachments/333/9001/Alpha.7z.001",
+                    }
+                ],
+            }
+        ],
+    )
+    monkeypatch.setattr(messagebox, "showinfo", lambda *_a, **_kw: None)
+
+    app._scan_discord_channel_ui()
+    import time
+
+    deadline = time.time() + 3.0
+    while len(app.index_tree.get_children()) == 0 and time.time() < deadline:
+        _pump(app)
+        time.sleep(0.02)
+
+    assert len(app.index_tree.get_children()) == 1
+    assert app._lbl_kpi_tracked.cget("text") == "1"
+
+    # Register total_chunks=1 so Export Index exports a complete index
+    store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
+    store.register_total_chunks("Alpha", 1, guild_id="111", channel_id="333")
+
+    app._status_tracker_ui()
+    _pump(app)
+    assert app._lbl_kpi_gaps.cget("text") == "0"
+
+    app._export_tracker_index_ui()
+    _pump(app)
+    exported_file = cfg.resolved_bot_data_dir() / "indexes" / "Alpha.index.json"
+    assert exported_file.is_file()
+    assert app.var_restore_index.get() == str(exported_file)
+
+    app._on_close()

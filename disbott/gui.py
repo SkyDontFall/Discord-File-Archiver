@@ -1,8 +1,9 @@
-"""Windows Desktop GUI for Disbott using modern dark-mode tkinter/ttk."""
+"""Windows Desktop GUI for Disbott using a modern dark-mode Bento Dashboard in tkinter/ttk."""
 
 from __future__ import annotations
 
 import ctypes
+from datetime import datetime
 import os
 from pathlib import Path
 import queue
@@ -17,7 +18,7 @@ import webbrowser
 from .auth import AppAuthManager
 from .bitwarden import BitwardenClient
 from .bot.runner import BotRunner
-from .bot.tracker import ArchiveTrackerStore
+from .bot.tracker import ArchiveTrackerStore, parse_chunk_filename
 from .browser_runner import BrowserUploadRunner
 from .config import AppConfig
 from .discord_api import (
@@ -39,6 +40,7 @@ from .theme import (
     ScrollableFrame,
     WrapButtonBar,
     apply_dark_titlebar,
+    attach_tooltip,
     attach_treeview,
     bind_auto_wrap,
     configure_dark_styles,
@@ -74,8 +76,23 @@ def _is_windows_workstation_locked() -> bool:
         return False
 
 
+def _reflow_wrap_bars(root_widget: tk.Misc) -> None:
+    """Recursively reflow all WrapButtonBar descendants after layout/tab switches."""
+    try:
+        if not root_widget.winfo_exists():
+            return
+        for child in root_widget.winfo_children():
+            if isinstance(child, WrapButtonBar):
+                child._last_width = 0
+                child.reflow()
+            else:
+                _reflow_wrap_bars(child)
+    except tk.TclError:
+        pass
+
+
 class DisbottApp(tk.Tk):
-    """Main Tkinter desktop window coordinating auth gate, staging, tracking, retrieval, and upload."""
+    """Main Tkinter desktop window coordinating auth gate, Bento dashboard, staging, tracking, and retrieval."""
 
     def __init__(self, base_dir: Path | None = None) -> None:
         enable_high_dpi()
@@ -93,6 +110,7 @@ class DisbottApp(tk.Tk):
         self.last_staging_manifest: StagingManifest | None = None
         self.last_staging_manifest_path: Path | None = None
         self.upload_server: LocalUploadServer | None = None
+        self._upload_port: int | None = None
         self._last_auto_arc_name: str = ""
         self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._main_thread_id = threading.get_ident()
@@ -103,15 +121,19 @@ class DisbottApp(tk.Tk):
         self._clip_after_id: str | None = None
         self._last_copied_script: str = ""
         self._last_activity_ts = time.monotonic()
+
         self._auth_frame: tk.Frame | None = None
         self._dashboard_shell: tk.Frame | None = None
-        self._nav_items: dict[tk.Widget, tuple[tk.Frame, tk.Frame, tk.Label, tk.Label]] = {}
+        self._nav_items: dict[tk.Widget, tk.Label] = {}
         self._active_tab: tk.Widget | None = None
+        self.ui_mode: str = "simplified"
+        self._layout_mode: str = ""
+        self._logs_expanded: bool = False
+        self._log_entries: list[tuple[str, tuple[str, ...], str, bool]] = []
 
         self.title("Disbott — 7-Zip + Bitwarden + Discord Archive Manager")
-        self.geometry("1100x760")
+        self.geometry("1160x780")
         self.minsize(640, 480)
-        self._sidebar_collapsed = False
 
         configure_dark_styles(self)
         apply_dark_titlebar(self)
@@ -156,6 +178,7 @@ class DisbottApp(tk.Tk):
                 self.lock_app("Locked automatically on Windows session lock.")
         self._schedule_security_tick()
 
+    # ------------------------------------------------------------------ Auth Gate
     def _build_auth_screen(self, notice: str = "") -> None:
         t = DARK_THEME
         if self._auth_frame is not None:
@@ -175,10 +198,17 @@ class DisbottApp(tk.Tk):
             if not self.auth_manager.is_configured()
             else "Disbott Locked",
             "Argon2id + Windows DPAPI App Gate",
-            padx=26,
-            pady=22,
+            padx=24,
+            pady=20,
         )
-        card.place(relx=0.5, rely=0.5, anchor="center", relwidth=0.52)
+        card.place(relx=0.5, rely=0.5, anchor="center", width=500)
+
+        def _resize_auth_card(event: tk.Event[tk.Misc]) -> None:
+            if event.width > 1:
+                target_w = max(360, min(520, event.width - 48))
+                card.place_configure(width=target_w)
+
+        host.bind("<Configure>", _resize_auth_card, add="+")
 
         is_setup = not self.auth_manager.is_configured()
         var_pw = tk.StringVar()
@@ -187,25 +217,29 @@ class DisbottApp(tk.Tk):
         var_status = tk.StringVar(value=notice)
 
         if is_setup:
-            ttk.Label(
+            desc_lbl = ttk.Label(
                 card,
                 text=(
                     "Create a local app password (>= 10 chars, mixing letters with digits or symbols). "
                     "Your dashboard, credentials, and automations stay locked until unlocked."
                 ),
                 style="CardMuted.TLabel",
-                wraplength=460,
-            ).pack(fill="x", pady=(0, 12))
+                wraplength=440,
+            )
+            desc_lbl.pack(fill="x", pady=(0, 12))
+            bind_auto_wrap(desc_lbl, card, pad=48)
         else:
             rem = self.auth_manager.remaining_lockout_seconds()
             if rem > 0 and not notice:
                 var_status.set(f"Too many failed attempts. Try again in {rem}s.")
-            ttk.Label(
+            desc_lbl = ttk.Label(
                 card,
-                text="Enter your Disbott app password to unlock the vault dashboard.",
+                text="Enter your Disbott app password to unlock the Bento vault dashboard.",
                 style="CardMuted.TLabel",
-                wraplength=460,
-            ).pack(fill="x", pady=(0, 12))
+                wraplength=440,
+            )
+            desc_lbl.pack(fill="x", pady=(0, 12))
+            bind_auto_wrap(desc_lbl, card, pad=48)
 
         r1 = tk.Frame(card, bg=t["bg_card"])
         r1.pack(fill="x", pady=4)
@@ -234,7 +268,7 @@ class DisbottApp(tk.Tk):
             fg=t["danger"],
             font=("Segoe UI", 9, "bold"),
             anchor="w",
-            wraplength=460,
+            wraplength=440,
             justify="left",
         )
         status_lbl.pack(fill="x", pady=(8, 4))
@@ -311,6 +345,7 @@ class DisbottApp(tk.Tk):
             self._auth_frame = None
 
         self.config_obj = AppConfig.load(self.base_dir)
+        self.ui_mode = "advanced" if self.config_obj.ui_mode == "advanced" else "simplified"
         rec = self.auth_manager.load_record()
         if rec is not None:
             self.config_obj.idle_lock_minutes = rec.idle_lock_minutes
@@ -328,7 +363,6 @@ class DisbottApp(tk.Tk):
         self._unlocked = False
         self._stop_upload_server()
 
-        # Clear any pending clipboard console script
         if self._last_copied_script:
             try:
                 if self.clipboard_get() == self._last_copied_script:
@@ -352,314 +386,656 @@ class DisbottApp(tk.Tk):
             except tk.TclError:
                 pass
             self._dashboard_shell = None
+        for attr in ("notebook", "stage_tree", "index_tree", "restore_tree"):
+            if hasattr(self, attr):
+                delattr(self, attr)
         self._nav_items.clear()
         self._active_tab = None
+        self._layout_mode = ""
+        self._logs_expanded = False
         self._build_auth_screen(notice=reason)
 
+    # ------------------------------------------------------------------ Bento Dashboard UI
     def _build_ui(self) -> None:
         t = DARK_THEME
-        shell = tk.Frame(self, bg=t["bg_app"])
+        self._log_entries.clear()
+        self._logs_expanded = False
+        self._layout_mode = ""
+
+        shell = tk.Frame(self, bg=t["bg_app"], padx=16, pady=12)
         shell.pack(fill="both", expand=True)
         self._dashboard_shell = shell
 
-        # ---- Left Sidebar ----
-        sidebar = tk.Frame(shell, bg=t["bg_sidebar"], width=220)
-        sidebar.pack(side="left", fill="y")
-        sidebar.pack_propagate(False)
-        self._sidebar = sidebar
+        # 1. Top Header Bar
+        header_wrap = tk.Frame(shell, bg=t["bg_app"])
+        header_wrap.pack(fill="x")
+        header = tk.Frame(header_wrap, bg=t["bg_app"])
+        header.pack(fill="x", pady=(0, 10))
 
-        # Subtle vertical divider on the right of sidebar
-        tk.Frame(shell, bg=t["border"], width=1).pack(side="left", fill="y")
-
-        # Brand Header
-        brand = tk.Frame(sidebar, bg=t["bg_sidebar"], padx=16, pady=18)
-        brand.pack(fill="x")
-        title_row = tk.Frame(brand, bg=t["bg_sidebar"])
-        title_row.pack(fill="x")
+        brand_left = tk.Frame(header, bg=t["bg_app"])
+        brand_left.pack(side="left")
         tk.Label(
-            title_row,
-            text="◆",
-            bg=t["bg_sidebar"],
-            fg=t["accent"],
-            font=("Segoe UI", 15, "bold"),
-        ).pack(side="left", padx=(0, 8))
-        self._brand_title = tk.Label(
-            title_row,
-            text="DISBOTT",
-            bg=t["bg_sidebar"],
+            brand_left,
+            text="◆ Disbott",
+            bg=t["bg_app"],
             fg=t["fg_primary"],
-            font=("Segoe UI", 14, "bold"),
+            font=("Segoe UI", 13, "bold"),
+        ).pack(side="left")
+        badge = tk.Label(
+            brand_left,
+            text="Bento",
+            bg="#1d2442",
+            fg=t["fg_accent"],
+            font=("Consolas", 8, "bold"),
+            padx=8,
+            pady=2,
         )
-        self._brand_title.pack(side="left")
-        self._brand_sub = tk.Label(
-            brand,
-            text="Zero-Trust Discord Vault",
-            bg=t["bg_sidebar"],
-            fg=t["fg_secondary"],
-            font=("Segoe UI", 8),
-            anchor="w",
-        )
-        self._brand_sub.pack(fill="x", pady=(3, 0))
+        badge.pack(side="left", padx=(8, 0))
+        attach_tooltip(badge, "Disbott Bento Dashboard — Zero-Trust 7-Zip + Bitwarden + Discord Vault")
 
-        tk.Frame(sidebar, bg=t["border"], height=1).pack(fill="x", padx=16, pady=(0, 12))
-
-        # Content Stage (vertically scrollable so shrinking never clips controls)
-        self._content_host = ScrollableFrame(shell, bg=t["bg_app"])
-        self._content_host.pack(side="left", fill="both", expand=True, padx=(18, 10), pady=16)
-
-        self.tab_stage = ttk.Frame(self._content_host.body)
-        self.tab_index = ttk.Frame(self._content_host.body)
-        self.tab_restore = ttk.Frame(self._content_host.body)
-        self.tab_settings = ttk.Frame(self._content_host.body)
-
-        nav_specs = [
-            (self.tab_stage, "1", "Encrypt & Stage"),
-            (self.tab_index, "2", "Index & Locations"),
-            (self.tab_restore, "3", "Retrieve & Decrypt"),
-            (self.tab_settings, "4", "Settings & Bot"),
-        ]
-        nav_wrap = tk.Frame(sidebar, bg=t["bg_sidebar"], padx=10)
-        nav_wrap.pack(fill="x")
-
-        for tab_frame, badge, label in nav_specs:
-            self._add_nav_button(nav_wrap, tab_frame, badge, label)
-
-        # Bottom Live Status Card & Manual Lock Button in Sidebar
-        lock_wrap = tk.Frame(sidebar, bg=t["bg_sidebar"], padx=12)
-        lock_wrap.pack(side="bottom", fill="x", pady=(0, 12))
-        self.btn_lock_app = ttk.Button(
-            lock_wrap,
-            text="🔒 Lock Disbott",
-            command=lambda: self.lock_app("Locked manually."),
-        )
-        self.btn_lock_app.pack(fill="x")
-
-        status_card = tk.Frame(
-            sidebar,
+        mode_box = tk.Frame(
+            header,
             bg=t["bg_card"],
             highlightbackground=t["border"],
             highlightthickness=1,
-            padx=12,
+            padx=2,
+            pady=2,
+        )
+        mode_box.pack(side="right")
+        self.btn_mode_simple = tk.Label(
+            mode_box,
+            text="Simplified",
+            font=("Segoe UI", 8, "bold"),
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        )
+        self.btn_mode_simple.pack(side="left")
+        self.btn_mode_adv = tk.Label(
+            mode_box,
+            text="Advanced",
+            font=("Segoe UI", 8, "bold"),
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        )
+        self.btn_mode_adv.pack(side="left")
+        self.btn_mode_simple.bind("<Button-1>", lambda _e: self._set_ui_mode("simplified", persist=True))
+        self.btn_mode_adv.bind("<Button-1>", lambda _e: self._set_ui_mode("advanced", persist=True))
+        attach_tooltip(
+            self.btn_mode_simple,
+            "Simplified: plain-language status labels and essential progress/info (all settings remain available).",
+        )
+        attach_tooltip(
+            self.btn_mode_adv,
+            "Advanced: exposes 7z CLI flags, BW_SESSION env status, 127.0.0.1 bridge port, SHA-256 hashes, thread IDs, and verbose logs.",
+        )
+
+        # Header divider + 16px bottom spacing
+        tk.Frame(header_wrap, bg=t["border"], height=1).pack(fill="x", pady=(0, 16))
+
+        # 2. Main Bento Grid (2-col >=1024px, stacked 1fr/268px <1024px)
+        self._bento_grid = tk.Frame(shell, bg=t["bg_app"])
+        self._bento_grid.pack(fill="both", expand=True)
+        self._bento_grid.grid_propagate(False)
+
+        self._left_col = tk.Frame(self._bento_grid, bg=t["bg_app"])
+
+        self._telemetry_panel = tk.Frame(
+            self._bento_grid,
+            bg=t["bg_card"],
+            highlightbackground=t["border"],
+            highlightthickness=1,
+            padx=16,
+            pady=16,
+        )
+
+        # 2A. Quick Actions Card (Dedicated Section, top of Left Column)
+        self._quick_actions_card = tk.Frame(
+            self._left_col,
+            bg=t["bg_card"],
+            highlightbackground=t["border"],
+            highlightthickness=1,
+            padx=16,
             pady=10,
         )
-        status_card.pack(side="bottom", fill="x", padx=12, pady=(0, 8))
+        self._quick_actions_card.pack(fill="x", pady=(0, 16))
 
-        self._status_title = tk.Label(
-            status_card,
-            text="LIVE STATUS",
+        qa_row = tk.Frame(self._quick_actions_card, bg=t["bg_card"])
+        qa_row.pack(fill="x")
+        tk.Label(
+            qa_row,
+            text="Quick Actions",
             bg=t["bg_card"],
-            fg=t["fg_muted"],
-            font=("Segoe UI", 8, "bold"),
-            anchor="w",
-        )
-        self._status_title.pack(fill="x", pady=(0, 6))
+            fg=t["fg_primary"],
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side="left", padx=(0, 10))
 
-        bot_row = tk.Frame(status_card, bg=t["bg_card"])
-        bot_row.pack(fill="x", pady=2)
-        self._lbl_bot_dot = tk.Label(bot_row, text="●", bg=t["bg_card"], fg=t["fg_muted"], font=("Segoe UI", 9))
-        self._lbl_bot_dot.pack(side="left", padx=(0, 6))
-        self._lbl_bot_status = tk.Label(
-            bot_row,
-            text="Tracker Bot: Offline",
-            bg=t["bg_card"],
-            fg=t["fg_secondary"],
-            font=("Segoe UI", 8, "bold"),
-            anchor="w",
-        )
-        self._lbl_bot_status.pack(side="left", fill="x")
+        self._qa_btns = WrapButtonBar(qa_row, bg=t["bg_card"], hgap=6, vgap=4)
+        self._qa_btns.pack(side="left", fill="x", expand=True)
 
-        srv_row = tk.Frame(status_card, bg=t["bg_card"])
-        srv_row.pack(fill="x", pady=2)
-        self._lbl_srv_dot = tk.Label(srv_row, text="●", bg=t["bg_card"], fg=t["fg_muted"], font=("Segoe UI", 9))
-        self._lbl_srv_dot.pack(side="left", padx=(0, 6))
-        self._lbl_srv_status = tk.Label(
-            srv_row,
-            text="Paste Bridge: Idle",
-            bg=t["bg_card"],
-            fg=t["fg_secondary"],
-            font=("Segoe UI", 8),
-            anchor="w",
+        self.btn_qa_discord = ttk.Button(
+            self._qa_btns,
+            text="↗ Open Discord Web",
+            command=self._open_discord_web_ui,
+            style="Compact.TButton",
         )
-        self._lbl_srv_status.pack(side="left", fill="x")
+        self.btn_qa_bw = ttk.Button(
+            self._qa_btns,
+            text="🔑 BW: Locked",
+            command=self._quick_bw_action_ui,
+            style="Compact.TButton",
+        )
+        self.btn_qa_lock = ttk.Button(
+            self._qa_btns,
+            text="🔒 Lock App",
+            command=lambda: self.lock_app("Locked manually."),
+            style="Compact.TButton",
+        )
+
+        attach_tooltip(
+            self.btn_qa_discord,
+            "Open or focus your configured Discord Web Forum channel to watch live chunk uploads.",
+        )
+        self._tip_qa_bw = attach_tooltip(
+            self.btn_qa_bw,
+            "Bitwarden CLI session status (BW_SESSION). Click to unlock or manage your vault session.",
+        )
+        attach_tooltip(
+            self.btn_qa_lock,
+            "Lock Disbott behind the Argon2id + DPAPI passphrase gate and wipe in-memory secrets.",
+        )
+
+        # 2B. Active Workspace Card (fills remaining Left Column height)
+        self._workspace_card = tk.Frame(
+            self._left_col,
+            bg=t["bg_card"],
+            highlightbackground=t["border"],
+            highlightthickness=1,
+            padx=16,
+            pady=16,
+        )
+        self._workspace_card.pack(fill="both", expand=True)
+
+        tab_bar = tk.Frame(self._workspace_card, bg=t["bg_card"])
+        tab_bar.pack(fill="x")
+        self._tab_strip = WrapButtonBar(tab_bar, bg=t["bg_card"], hgap=6, vgap=6)
+        self._tab_strip.pack(fill="x")
+        tk.Frame(self._workspace_card, bg=t["border"], height=1).pack(fill="x", pady=(8, 12))
+
+        self._content_host = ScrollableFrame(self._workspace_card, bg=t["bg_card"])
+        self._content_host.pack(fill="both", expand=True)
+
+        self.tab_stage = tk.Frame(self._content_host.body, bg=t["bg_card"])
+        self.tab_restore = tk.Frame(self._content_host.body, bg=t["bg_card"])
+        self.tab_index = tk.Frame(self._content_host.body, bg=t["bg_card"])
+        self.tab_bot = self.tab_index
+        self.tab_settings = tk.Frame(self._content_host.body, bg=t["bg_card"])
+
+        for tab_frame, label in (
+            (self.tab_stage, "Backup"),
+            (self.tab_restore, "Retrieve"),
+            (self.tab_index, "Tracker Bot"),
+            (self.tab_settings, "Settings"),
+        ):
+            self._add_workspace_tab(tab_frame, label)
 
         self.notebook = _NavRouter(self._select_tab)
 
+        # 3. Right Column: Full-Height Live Telemetry
+        self._build_telemetry_panel()
+
+        # 4. Build the 4 Workspace Views
         self._build_stage_tab()
-        self._build_index_tab()
         self._build_restore_tab()
+        self._build_index_tab()
         self._build_settings_tab()
+
         self._select_tab(self.tab_stage)
+        self._set_ui_mode(self.ui_mode, persist=False)
+        self._refresh_telemetry_health()
+        self._refresh_bot_kpis()
         if self.bot_runner.is_active:
             self._on_bot_state_change(self.bot_runner.state)
-        self.bind("<Configure>", self._on_window_resize, add="+")
 
-    def _add_nav_button(self, parent: tk.Frame, tab_frame: tk.Widget, badge: str, label: str) -> None:
-        t = DARK_THEME
-        row = tk.Frame(parent, bg=t["bg_sidebar"], cursor="hand2")
-        row.pack(fill="x", pady=3)
-
-        indicator = tk.Frame(row, bg=t["bg_sidebar"], width=3)
-        indicator.pack(side="left", fill="y")
-
-        inner = tk.Frame(row, bg=t["bg_sidebar"], padx=10, pady=9)
-        inner.pack(side="left", fill="both", expand=True)
-
-        badge_lbl = tk.Label(
-            inner,
-            text=badge,
-            bg=t["bg_header"],
-            fg=t["fg_secondary"],
-            font=("Segoe UI", 8, "bold"),
-            width=2,
-            pady=1,
+        self._bento_grid.bind("<Configure>", self._on_bento_configure, add="+")
+        self._layout_bento_grid(max(640, self.winfo_width()), max(480, self.winfo_height()))
+        self._append_log(
+            self.telemetry_log,
+            "Disbott Bento Dashboard ready.",
+            verbose_msg=f"Disbott Bento Dashboard ready (mode={self.ui_mode}, auth=Argon2id+DPAPI).",
         )
-        badge_lbl.pack(side="left", padx=(0, 10))
 
-        text_lbl = tk.Label(
-            inner,
+    def _add_workspace_tab(self, tab_frame: tk.Widget, label: str) -> None:
+        t = DARK_THEME
+        btn = tk.Label(
+            self._tab_strip,
             text=label,
-            bg=t["bg_sidebar"],
+            bg=t["bg_card"],
             fg=t["fg_secondary"],
             font=("Segoe UI", 9, "bold"),
-            anchor="w",
+            padx=12,
+            pady=6,
+            cursor="hand2",
         )
-        text_lbl.pack(side="left", fill="x", expand=True)
-
-        self._nav_items[tab_frame] = (row, indicator, badge_lbl, text_lbl)
+        self._nav_items[tab_frame] = btn
 
         def _click(_e: tk.Event[tk.Misc]) -> None:
             self._select_tab(tab_frame)
 
         def _enter(_e: tk.Event[tk.Misc]) -> None:
             if self._active_tab is not tab_frame:
-                inner.configure(bg=t["bg_hover"])
-                text_lbl.configure(bg=t["bg_hover"], fg=t["fg_primary"])
+                btn.configure(bg=t["bg_hover"], fg=t["fg_primary"])
 
         def _leave(_e: tk.Event[tk.Misc]) -> None:
             if self._active_tab is not tab_frame:
-                inner.configure(bg=t["bg_sidebar"])
-                text_lbl.configure(bg=t["bg_sidebar"], fg=t["fg_secondary"])
+                btn.configure(bg=t["bg_card"], fg=t["fg_secondary"])
 
-        for w in (row, indicator, inner, badge_lbl, text_lbl):
-            w.bind("<Button-1>", _click)
-            w.bind("<Enter>", _enter)
-            w.bind("<Leave>", _leave)
-
-    def _on_window_resize(self, event: tk.Event[tk.Misc]) -> None:
-        if event.widget is not self or event.width <= 1:
-            return
-        should_collapse = event.width < 780
-        if should_collapse == self._sidebar_collapsed:
-            return
-        self._sidebar_collapsed = should_collapse
-        if should_collapse:
-            self._sidebar.configure(width=66)
-            self._brand_title.pack_forget()
-            self._brand_sub.pack_forget()
-            self._status_title.pack_forget()
-            self._lbl_bot_status.pack_forget()
-            self._lbl_srv_status.pack_forget()
-            for _tab, (_row, _ind, _badge, text_lbl) in self._nav_items.items():
-                text_lbl.pack_forget()
-        else:
-            self._sidebar.configure(width=220)
-            self._brand_title.pack(side="left")
-            self._brand_sub.pack(fill="x", pady=(3, 0))
-            self._status_title.pack(fill="x", pady=(0, 6))
-            self._lbl_bot_status.pack(side="left", fill="x")
-            self._lbl_srv_status.pack(side="left", fill="x")
-            for _tab, (_row, _ind, _badge, text_lbl) in self._nav_items.items():
-                text_lbl.pack(side="left", fill="x", expand=True)
+        btn.bind("<Button-1>", _click)
+        btn.bind("<Enter>", _enter)
+        btn.bind("<Leave>", _leave)
 
     def _select_tab(self, tab_frame: tk.Widget) -> None:
         t = DARK_THEME
         if self._active_tab is not None:
             self._active_tab.pack_forget()
         self._active_tab = tab_frame
-        tab_frame.pack(fill="both", expand=True, padx=(0, 8))
+        tab_frame.pack(fill="both", expand=True, padx=(0, 6))
+
+        for tab, btn in self._nav_items.items():
+            if tab is tab_frame:
+                btn.configure(bg=t["accent"], fg="#ffffff")
+            else:
+                btn.configure(bg=t["bg_card"], fg=t["fg_secondary"])
+
         self._content_host.scroll_to_top()
         self._content_host.refresh()
+        self._schedule_reflow(tab_frame)
 
-        for tab, (row, indicator, badge_lbl, text_lbl) in self._nav_items.items():
-            inner = text_lbl.master
-            assert isinstance(inner, tk.Frame)
-            if tab is tab_frame:
-                indicator.configure(bg=t["accent"])
-                inner.configure(bg=t["bg_active_nav"])
-                badge_lbl.configure(bg=t["accent"], fg="#ffffff")
-                text_lbl.configure(bg=t["bg_active_nav"], fg=t["fg_primary"])
+    def _schedule_reflow(self, target: tk.Misc) -> None:
+        if self._closing:
+            return
+        try:
+            self.after_idle(
+                lambda w=target: None
+                if self._closing
+                else (_reflow_wrap_bars(w), self._content_host.refresh() if hasattr(self, "_content_host") else None)
+            )
+        except tk.TclError:
+            pass
+
+    def _on_bento_configure(self, event: tk.Event[tk.Misc]) -> None:
+        if event.widget is not self._bento_grid or event.width <= 1:
+            return
+        self._layout_bento_grid(event.width, event.height)
+
+    def _layout_bento_grid(self, width: int, height: int) -> None:
+        """Apply wide (>=1024px: 2/3 + 1/3) or stacked (<1024px: 1fr / 268px) Bento layout."""
+        is_wide = width >= 1024
+        stacked_h = 268
+        target_key = "wide" if is_wide else "stacked"
+        if target_key == self._layout_mode:
+            if not is_wide and height > 1:
+                top_h = max(100, height - stacked_h - 16)
+                self._left_col.configure(width=max(300, width), height=top_h)
+            return
+        self._layout_mode = target_key
+
+        if is_wide:
+            self._left_col.pack_propagate(True)
+            self._telemetry_panel.pack_propagate(True)
+            self._bento_grid.grid_columnconfigure(0, weight=2, uniform="bento_col")
+            self._bento_grid.grid_columnconfigure(1, weight=1, uniform="bento_col")
+            self._bento_grid.grid_rowconfigure(0, weight=1, minsize=0)
+            self._bento_grid.grid_rowconfigure(1, weight=0, minsize=0)
+            self._left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=0)
+            self._telemetry_panel.grid(row=0, column=1, sticky="nsew", padx=(8, 0), pady=0)
+        else:
+            top_h = max(100, (height if height > 1 else 680) - stacked_h - 16)
+            self._left_col.configure(width=max(300, width), height=top_h)
+            self._left_col.pack_propagate(False)
+            self._telemetry_panel.configure(width=max(300, width), height=stacked_h)
+            self._telemetry_panel.pack_propagate(False)
+            self._bento_grid.grid_columnconfigure(0, weight=1, uniform="")
+            self._bento_grid.grid_columnconfigure(1, weight=0, uniform="")
+            self._bento_grid.grid_rowconfigure(0, weight=1, minsize=100)
+            self._bento_grid.grid_rowconfigure(1, weight=0, minsize=stacked_h)
+            self._left_col.grid(row=0, column=0, sticky="nsew", padx=0, pady=(0, 8))
+            self._telemetry_panel.grid(row=1, column=0, sticky="nsew", padx=0, pady=(8, 0))
+
+        self._schedule_reflow(self._bento_grid)
+
+    def _build_telemetry_panel(self) -> None:
+        t = DARK_THEME
+        panel = self._telemetry_panel
+
+        hdr = tk.Frame(panel, bg=t["bg_card"])
+        hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            hdr,
+            text="Live Telemetry",
+            bg=t["bg_card"],
+            fg=t["fg_primary"],
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side="left")
+
+        bot_pill = tk.Frame(hdr, bg=t["bg_card"])
+        bot_pill.pack(side="right")
+        self._lbl_bot_dot = tk.Label(bot_pill, text="●", bg=t["bg_card"], fg=t["fg_muted"], font=("Segoe UI", 9))
+        self._lbl_bot_dot.pack(side="left", padx=(0, 4))
+        self._lbl_bot_status = tk.Label(
+            bot_pill,
+            text="Bot Offline",
+            bg=t["bg_card"],
+            fg=t["fg_secondary"],
+            font=("Consolas", 8, "bold"),
+        )
+        self._lbl_bot_status.pack(side="left")
+        attach_tooltip(
+            bot_pill,
+            "Official DisbottTrackerBot Gateway connection status (passive listener, Bot Token protected via DPAPI).",
+        )
+
+        # Health Summary (2 compact tiles)
+        health_grid = tk.Frame(panel, bg=t["bg_card"])
+        health_grid.pack(fill="x", pady=(0, 6))
+        health_grid.grid_columnconfigure(0, weight=1, uniform="tel_tile")
+        health_grid.grid_columnconfigure(1, weight=1, uniform="tel_tile")
+
+        bw_tile, self._lbl_tel_bw = self._make_status_tile(health_grid, "Bitwarden", "LOCKED", t["warning"], pady=5)
+        bw_tile.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self._tip_tel_bw = attach_tooltip(
+            bw_tile,
+            "Bitwarden CLI session status (BW_SESSION passed strictly via transient env, never CLI args).",
+        )
+
+        env_tile, self._lbl_tel_env = self._make_status_tile(health_grid, "7-Zip / Auth", "READY", t["success"], pady=5)
+        env_tile.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        self._tip_tel_env = attach_tooltip(
+            env_tile,
+            "7-Zip encryption engine + Argon2id / Windows DPAPI authentication gate.",
+        )
+
+        # Pipeline Logs slot (stretches to bottom; >= 3 lines guaranteed)
+        self._telemetry_logs_slot = tk.Frame(panel, bg=t["bg_card"])
+        self._telemetry_logs_slot.pack(fill="both", expand=True)
+
+        # Child of _bento_grid so Expand Logs can cover the full Bento grid without clipping!
+        self._logs_box = tk.Frame(
+            self._bento_grid,
+            bg=t["bg_input"],
+            highlightbackground=t["border"],
+            highlightthickness=1,
+            padx=10,
+            pady=8,
+        )
+        self._logs_box.pack(in_=self._telemetry_logs_slot, fill="both", expand=True)
+
+        logs_hdr = tk.Frame(self._logs_box, bg=t["bg_input"])
+        logs_hdr.pack(fill="x", pady=(0, 6))
+        self._lbl_logs_title = tk.Label(
+            logs_hdr,
+            text="Pipeline Logs",
+            bg=t["bg_input"],
+            fg=t["fg_primary"],
+            font=("Segoe UI", 9, "bold"),
+        )
+        self._lbl_logs_title.pack(side="left")
+
+        self.btn_expand_logs = ttk.Button(
+            logs_hdr,
+            text="⛶ Expand Logs",
+            command=self._toggle_expand_logs,
+            style="Compact.TButton",
+        )
+        self.btn_expand_logs.pack(side="right")
+        self._tip_expand_logs = attach_tooltip(
+            self.btn_expand_logs,
+            "Expand Pipeline Logs to fill the Disbott window (click 'Back to Dashboard' to restore).",
+        )
+
+        self.telemetry_log = make_log_console(self._logs_box, height=3, pady=5)
+        self.stage_log = self.telemetry_log
+        self.restore_log = self.telemetry_log
+        self.settings_log = self.telemetry_log
+
+    def _make_status_tile(
+        self,
+        parent: tk.Misc,
+        title: str,
+        value: str,
+        fg_color: str,
+        *,
+        center: bool = False,
+        pady: int = 8,
+    ) -> tuple[tk.Frame, tk.Label]:
+        t = DARK_THEME
+        tile = tk.Frame(
+            parent,
+            bg=t["bg_input"],
+            highlightbackground=t["border"],
+            highlightthickness=1,
+            padx=10,
+            pady=pady,
+        )
+        tk.Label(
+            tile,
+            text=title,
+            bg=t["bg_input"],
+            fg=t["fg_secondary"],
+            font=("Segoe UI", 8),
+            anchor="center" if center else "w",
+        ).pack(fill="x")
+        val_lbl = tk.Label(
+            tile,
+            text=value,
+            bg=t["bg_input"],
+            fg=fg_color,
+            font=("Consolas", 10, "bold"),
+            anchor="center" if center else "w",
+        )
+        val_lbl.pack(fill="x", pady=(2, 0))
+        return tile, val_lbl
+
+    def _toggle_expand_logs(self) -> None:
+        self._logs_expanded = not self._logs_expanded
+        if self._logs_expanded:
+            self._logs_box.pack_forget()
+            self._logs_box.place(in_=self._bento_grid, relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0)
+            self._logs_box.lift()
+            self.btn_expand_logs.configure(text="✕ Back to Dashboard")
+            self._tip_expand_logs.set_text("Restore Pipeline Logs back to the Live Telemetry panel.")
+        else:
+            self._logs_box.place_forget()
+            self._logs_box.pack(in_=self._telemetry_logs_slot, fill="both", expand=True)
+            self.btn_expand_logs.configure(text="⛶ Expand Logs")
+            self._tip_expand_logs.set_text(
+                "Expand Pipeline Logs to fill the Disbott window (click 'Back to Dashboard' to restore)."
+            )
+
+    def _set_ui_mode(self, mode: str, *, persist: bool = True) -> None:
+        t = DARK_THEME
+        self.ui_mode = "advanced" if str(mode).strip().lower() == "advanced" else "simplified"
+        is_adv = self.ui_mode == "advanced"
+
+        self.btn_mode_simple.configure(
+            bg=t["bg_card"] if is_adv else t["accent"],
+            fg=t["fg_secondary"] if is_adv else "#ffffff",
+        )
+        self.btn_mode_adv.configure(
+            bg=t["accent"] if is_adv else t["bg_card"],
+            fg="#ffffff" if is_adv else t["fg_secondary"],
+        )
+
+        # Backup view mode-specific strips
+        if hasattr(self, "_backup_adv_strip"):
+            if is_adv:
+                self._backup_adv_strip.pack(fill="x", pady=(0, 10), before=self._backup_progress_card)
             else:
-                indicator.configure(bg=t["bg_sidebar"])
-                inner.configure(bg=t["bg_sidebar"])
-                badge_lbl.configure(bg=t["bg_header"], fg=t["fg_secondary"])
-                text_lbl.configure(bg=t["bg_sidebar"], fg=t["fg_secondary"])
+                self._backup_adv_strip.pack_forget()
+        self._refresh_backup_mode_labels()
 
-    def _make_page_header(self, parent: ttk.Frame, title: str, subtitle: str) -> None:
-        hdr = ttk.Frame(parent)
-        hdr.pack(fill="x", pady=(0, 12))
-        ttk.Label(hdr, text=title, style="PageTitle.TLabel").pack(anchor="w")
-        sub_lbl = ttk.Label(hdr, text=subtitle, style="PageSub.TLabel")
-        sub_lbl.pack(anchor="w", fill="x", pady=(2, 0))
-        bind_auto_wrap(sub_lbl, hdr, pad=8)
+        # Retrieve view mode-specific refresh
+        if self.loaded_index is not None:
+            self._update_restore_preview(self.loaded_index)
 
-    # ------------------------------------------------------------------ Tab 1: Encrypt & Stage
+        # Tracker Bot view mode-specific strips & KPIs
+        if hasattr(self, "_bot_adv_strip"):
+            if is_adv:
+                self._bot_adv_strip.pack(fill="x", pady=(0, 10), before=self._bot_actions_wrap)
+            else:
+                self._bot_adv_strip.pack_forget()
+        self._refresh_bot_kpis()
+
+        # Settings status cards refresh
+        self._refresh_settings_mode_labels()
+
+        # Telemetry header + logs re-render
+        if hasattr(self, "_lbl_logs_title"):
+            self._lbl_logs_title.configure(text="Pipeline Logs (Verbose)" if is_adv else "Pipeline Logs")
+        self._rerender_telemetry_log()
+        self._refresh_telemetry_health()
+
+        if persist:
+            self.config_obj.ui_mode = self.ui_mode
+            self.config_obj.save()
+
+        if self._active_tab is not None:
+            self._schedule_reflow(self._workspace_card)
+
+    # ------------------------------------------------------------------ View 1: Backup
     def _build_stage_tab(self) -> None:
         t = DARK_THEME
         frame = self.tab_stage
-        self._make_page_header(
-            frame,
-            "Encrypt & Stage",
-            "1. Encrypt & split with Bitwarden + 7-Zip   ->   2. Start Tracker Bot   ->   3. Auto-Upload in Discord Web",
-        )
 
-        form = make_card(frame, "Source Selection & Archive Settings")
+        form = make_card(frame, "Source & Archive", bg=t["bg_input"], padx=14, pady=12)
         form.pack(fill="x", pady=(0, 10))
 
         self.var_src_path = tk.StringVar()
         self.var_arc_name = tk.StringVar()
         self.var_src_info = tk.StringVar(
-            value=f"Select a file or folder up to 40 GB to encrypt & split into {self.config_obj.chunk_size_mb} MB staging chunks."
+            value=f"Select a file or folder up to 40 GB to encrypt & split into {self.config_obj.chunk_size_mb} MB chunks."
         )
         self.var_skip_uploaded = tk.BooleanVar(value=True)
         self.var_private_title = tk.BooleanVar(value=self.config_obj.private_title_mode)
         self.var_paste_delay = tk.StringVar(value="1500")
+        self.var_backup_forum_summary = tk.StringVar(value="Not configured")
+        self.var_backup_adv_flags = tk.StringVar(value="")
+        self.var_backup_adv_bridge = tk.StringVar(value="")
+        self.var_backup_adv_bw = tk.StringVar(value="")
+        self.var_backup_progress_title = tk.StringVar(value="Ready to encrypt & upload")
+        self.var_backup_progress_pct = tk.StringVar(value="0%")
+        self.var_backup_progress_detail = tk.StringVar(value="Select a source file or folder to begin.")
 
-        row0 = tk.Frame(form, bg=t["bg_card"])
-        row0.pack(fill="x", pady=4)
-        ttk.Label(row0, text="Source Path:", width=15, style="Card.TLabel").pack(side="left")
-        ttk.Entry(row0, textvariable=self.var_src_path).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        row0 = tk.Frame(form, bg=t["bg_input"])
+        row0.pack(fill="x", pady=3)
+        ttk.Label(row0, text="Source Path:", width=14, style="SubCard.TLabel").pack(side="left")
+        ttk.Entry(row0, textvariable=self.var_src_path).pack(side="left", fill="x", expand=True, padx=(0, 6))
         ttk.Button(row0, text="File...", command=self._pick_source_file).pack(side="left", padx=(0, 4))
         ttk.Button(row0, text="Folder...", command=self._pick_source_folder).pack(side="left")
 
-        row1 = tk.Frame(form, bg=t["bg_card"])
-        row1.pack(fill="x", pady=4)
-        ttk.Label(row1, text="Archive Name:", width=15, style="Card.TLabel").pack(side="left")
-        ttk.Entry(row1, textvariable=self.var_arc_name).pack(side="left", fill="x", expand=True)
+        row1 = tk.Frame(form, bg=t["bg_input"])
+        row1.pack(fill="x", pady=3)
+        ttk.Label(row1, text="Archive Name:", width=14, style="SubCard.TLabel").pack(side="left")
+        ttk.Entry(row1, textvariable=self.var_arc_name).pack(side="left", fill="x", expand=True, padx=(0, 10))
+        ttk.Label(row1, text="Forum:", style="SubCardMuted.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Label(row1, textvariable=self.var_backup_forum_summary, style="SubCardAccent.TLabel").pack(side="left")
 
-        info_lbl = ttk.Label(form, textvariable=self.var_src_info, style="CardMuted.TLabel")
-        info_lbl.pack(fill="x", pady=(2, 4))
+        info_lbl = ttk.Label(form, textvariable=self.var_src_info, style="SubCardMuted.TLabel")
+        info_lbl.pack(fill="x", pady=(4, 4))
         bind_auto_wrap(info_lbl, form, pad=28)
 
-        opts = WrapButtonBar(form, bg=t["bg_card"], hgap=12, vgap=4)
-        opts.pack(fill="x", pady=(4, 0))
+        opts = WrapButtonBar(form, bg=t["bg_input"], hgap=12, vgap=4)
+        opts.pack(fill="x", pady=(2, 0))
         ttk.Checkbutton(
             opts,
-            text="Skip chunks already recorded by Tracker Bot (resume)",
+            text="Skip uploaded chunks (resume)",
             variable=self.var_skip_uploaded,
-            style="Card.TCheckbutton",
+            style="SubCard.TCheckbutton",
         )
-        ttk.Checkbutton(
+        chk_private = ttk.Checkbutton(
             opts,
-            text="Private Title Mode (obfuscate Forum title & archive name)",
+            text="Private Title Mode",
             variable=self.var_private_title,
-            style="Card.TCheckbutton",
+            style="SubCard.TCheckbutton",
+            command=self._refresh_backup_mode_labels,
         )
-        delay_box = tk.Frame(opts, bg=t["bg_card"])
-        ttk.Label(delay_box, text="Paste Delay (ms):", style="CardMuted.TLabel").pack(side="left", padx=(0, 6))
-        ttk.Entry(delay_box, textvariable=self.var_paste_delay, width=8).pack(side="left")
+        attach_tooltip(
+            chk_private,
+            "Obfuscates Discord Forum post title and chunk filenames using a random vault_* prefix; real name is saved inside Bitwarden notes.",
+        )
+        delay_box = tk.Frame(opts, bg=t["bg_input"])
+        ttk.Label(delay_box, text="Paste Delay (ms):", style="SubCardMuted.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Entry(delay_box, textvariable=self.var_paste_delay, width=7).pack(side="left")
 
-        actions = WrapButtonBar(frame, bg=t["bg_app"], hgap=6, vgap=6)
-        actions.pack(fill="x", pady=(0, 4))
+        # Advanced-only technical strip
+        self._backup_adv_strip = make_card(frame, bg=t["bg_input"], padx=12, pady=8)
+        adv_grid = tk.Frame(self._backup_adv_strip, bg=t["bg_input"])
+        adv_grid.pack(fill="x")
+        for col_idx, var in enumerate((self.var_backup_adv_flags, self.var_backup_adv_bridge, self.var_backup_adv_bw)):
+            adv_grid.grid_columnconfigure(col_idx, weight=1)
+            tk.Label(
+                adv_grid,
+                textvariable=var,
+                bg=t["bg_input"],
+                fg=t["fg_secondary"],
+                font=("Consolas", 8),
+                anchor="w",
+            ).grid(row=0, column=col_idx, sticky="ew", padx=(0, 8))
+
+        # Progress card
+        self._backup_progress_card = make_card(frame, bg=t["bg_input"], padx=14, pady=10)
+        self._backup_progress_card.pack(fill="x", pady=(0, 10))
+        prog_top = tk.Frame(self._backup_progress_card, bg=t["bg_input"])
+        prog_top.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            prog_top,
+            textvariable=self.var_backup_progress_title,
+            bg=t["bg_input"],
+            fg=t["fg_primary"],
+            font=("Consolas", 9, "bold"),
+            anchor="w",
+        ).pack(side="left")
+        tk.Label(
+            prog_top,
+            textvariable=self.var_backup_progress_pct,
+            bg=t["bg_input"],
+            fg=t["fg_accent"],
+            font=("Consolas", 9, "bold"),
+            anchor="e",
+        ).pack(side="right")
+        self.stage_progress = ttk.Progressbar(self._backup_progress_card, mode="determinate", maximum=100)
+        self.stage_progress.pack(fill="x", pady=(0, 4))
+        tk.Label(
+            self._backup_progress_card,
+            textvariable=self.var_backup_progress_detail,
+            bg=t["bg_input"],
+            fg=t["fg_secondary"],
+            font=("Consolas", 8),
+            anchor="w",
+        ).pack(fill="x")
+
+        # Staged Chunks table
+        checklist_box = make_card(frame, "Staged Chunks", "Ordered .7z.NNN volumes", bg=t["bg_input"], padx=14, pady=12)
+        checklist_box.pack(fill="both", expand=True, pady=(0, 10))
+
+        cols = ("idx", "filename", "size", "sha256")
+        self.stage_tree = ttk.Treeview(checklist_box, columns=cols, show="headings", height=6)
+        self.stage_tree.heading("idx", text="#")
+        self.stage_tree.heading("filename", text="Chunk Filename")
+        self.stage_tree.heading("size", text="Size")
+        self.stage_tree.heading("sha256", text="SHA-256")
+        self.stage_tree.column("idx", width=45, anchor="e")
+        self.stage_tree.column("filename", width=220)
+        self.stage_tree.column("size", width=95, anchor="e")
+        self.stage_tree.column("sha256", width=310)
+        self.stage_tree.tag_configure("even", background="#151923")
+        self.stage_tree.tag_configure("odd", background="#11141c")
+        attach_treeview(checklist_box, self.stage_tree)
+
+        # Action bar
+        actions = WrapButtonBar(frame, bg=t["bg_card"], hgap=6, vgap=6)
+        actions.pack(fill="x", pady=(0, 2))
         self.btn_run_stage = ttk.Button(
             actions,
             text="Encrypt & Stage (with Bitwarden)",
@@ -676,97 +1052,16 @@ class DisbottApp(tk.Tk):
             actions,
             text="Copy Console JS (Fallback)",
             command=self._copy_active_paste_script,
-            state="normal",
         )
         self.btn_open_staging = ttk.Button(actions, text="Open Staging Folder", command=self._open_staging_folder)
         ttk.Button(actions, text="Console Paste Guide", command=self._show_paste_guide)
 
-        self.stage_progress = ttk.Progressbar(frame, mode="determinate", maximum=100)
-        self.stage_progress.pack(fill="x", pady=(0, 10))
-
-        checklist_box = make_card(frame, "Staged Chunks Ready for Upload", "Ordered .7z.NNN volumes")
-        checklist_box.pack(fill="both", expand=True, pady=(0, 10))
-
-        cols = ("idx", "filename", "size", "sha256")
-        self.stage_tree = ttk.Treeview(checklist_box, columns=cols, show="headings", height=7)
-        self.stage_tree.heading("idx", text="#")
-        self.stage_tree.heading("filename", text="Chunk Filename")
-        self.stage_tree.heading("size", text="Size")
-        self.stage_tree.heading("sha256", text="SHA-256")
-        self.stage_tree.column("idx", width=50, anchor="e")
-        self.stage_tree.column("filename", width=250)
-        self.stage_tree.column("size", width=110, anchor="e")
-        self.stage_tree.column("sha256", width=420)
-        self.stage_tree.tag_configure("even", background="#151923")
-        self.stage_tree.tag_configure("odd", background="#11141c")
-        attach_treeview(checklist_box, self.stage_tree)
-
-        log_card = make_card(frame, "Activity Log", padx=10, pady=8)
-        log_card.pack(fill="x")
-        self.stage_log = make_log_console(log_card, height=6)
-
-    # ------------------------------------------------------------------ Tab 2: Index & Locations
-    def _build_index_tab(self) -> None:
-        frame = self.tab_index
-        self._make_page_header(
-            frame,
-            "Index & Locations",
-            "Inspect tracked Discord chunk permalinks, verify completeness, and safely clean staging.",
-        )
-
-        top = WrapButtonBar(frame, bg=DARK_THEME["bg_app"], hgap=6, vgap=6)
-        top.pack(fill="x", pady=(0, 4))
-
-        self.var_index_summary = tk.StringVar(value="Import a <archive>.index.json exported by the Discord bot.")
-        ttk.Button(top, text="Import .index.json...", command=self._import_index_dialog, style="Accent.TButton")
-        ttk.Button(top, text="Load Latest Bot Index", command=self._load_latest_bot_index_to_tab2)
-        ttk.Button(top, text="Inspect Live Tracker", command=self._inspect_live_tracker_ui)
-        ttk.Button(top, text="Open Selected Message", command=self._open_selected_chunk_url)
-        ttk.Button(top, text="Send to Retrieve ->", command=self._send_index_to_restore, style="Success.TButton")
-        ttk.Button(top, text="Verify & Clear Staging", command=self._cleanup_staging_action)
-
-        summary_card = make_card(frame, padx=14, pady=9)
-        summary_card.pack(fill="x", pady=(0, 10))
-        idx_lbl = ttk.Label(summary_card, textvariable=self.var_index_summary, style="Banner.TLabel")
-        idx_lbl.pack(anchor="w", fill="x")
-        bind_auto_wrap(idx_lbl, summary_card, pad=28)
-
-        tree_card = make_card(frame, "Tracked Chunk Segments", "Double-click any row to open in Discord")
-        tree_card.pack(fill="both", expand=True, pady=(0, 10))
-
-        cols = ("part", "filename", "size", "status", "message_url")
-        self.index_tree = ttk.Treeview(tree_card, columns=cols, show="headings")
-        self.index_tree.heading("part", text="Part")
-        self.index_tree.heading("filename", text="Segment File")
-        self.index_tree.heading("size", text="Size")
-        self.index_tree.heading("status", text="Status")
-        self.index_tree.heading("message_url", text="Discord Message Location")
-        self.index_tree.column("part", width=55, anchor="e")
-        self.index_tree.column("filename", width=210)
-        self.index_tree.column("size", width=100, anchor="e")
-        self.index_tree.column("status", width=115)
-        self.index_tree.column("message_url", width=410)
-        self.index_tree.tag_configure("ok", background="#151923", foreground="#4ade80")
-        self.index_tree.tag_configure("missing", background="#23161b", foreground="#f87171")
-        self.index_tree.tag_configure("warn", background="#221e14", foreground="#fbbf24")
-        attach_treeview(tree_card, self.index_tree)
-        self.index_tree.bind("<Double-1>", lambda _e: self._open_selected_chunk_url())
-
-        warn_card = make_card(frame, "Verification Notes", padx=10, pady=8)
-        warn_card.pack(fill="x")
-        self.index_warnings = make_log_console(warn_card, height=5)
-
-    # ------------------------------------------------------------------ Tab 3: Retrieve & Decrypt
+    # ------------------------------------------------------------------ View 2: Retrieve
     def _build_restore_tab(self) -> None:
         t = DARK_THEME
         frame = self.tab_restore
-        self._make_page_header(
-            frame,
-            "Retrieve & Decrypt",
-            "Refresh fresh Discord CDN URLs, download chunks with SHA-256 verification, and decrypt via Bitwarden.",
-        )
 
-        form = make_card(frame, "Restore Archive from Discord Index + Bitwarden")
+        form = make_card(frame, "Restore Archive from Index + Bitwarden", bg=t["bg_input"], padx=14, pady=12)
         form.pack(fill="x", pady=(0, 10))
 
         self.var_restore_index = tk.StringVar()
@@ -775,25 +1070,52 @@ class DisbottApp(tk.Tk):
             value="Select an exported .index.json file to preview chunk count, size, and Bitwarden lookup."
         )
 
-        r0 = tk.Frame(form, bg=t["bg_card"])
-        r0.pack(fill="x", pady=4)
-        ttk.Label(r0, text="Index File (.json):", width=17, style="Card.TLabel").pack(side="left")
-        ttk.Entry(r0, textvariable=self.var_restore_index).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        r0 = tk.Frame(form, bg=t["bg_input"])
+        r0.pack(fill="x", pady=3)
+        ttk.Label(r0, text="Index File (.json):", width=16, style="SubCard.TLabel").pack(side="left")
+        ttk.Entry(r0, textvariable=self.var_restore_index).pack(side="left", fill="x", expand=True, padx=(0, 6))
         ttk.Button(r0, text="Browse...", command=self._pick_restore_index).pack(side="left", padx=(0, 4))
         ttk.Button(r0, text="Load Latest", command=self._load_latest_bot_index_to_restore).pack(side="left")
 
-        r1 = tk.Frame(form, bg=t["bg_card"])
-        r1.pack(fill="x", pady=4)
-        ttk.Label(r1, text="Output Folder:", width=17, style="Card.TLabel").pack(side="left")
-        ttk.Entry(r1, textvariable=self.var_restore_out).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        r1 = tk.Frame(form, bg=t["bg_input"])
+        r1.pack(fill="x", pady=3)
+        ttk.Label(r1, text="Output Folder:", width=16, style="SubCard.TLabel").pack(side="left")
+        ttk.Entry(r1, textvariable=self.var_restore_out).pack(side="left", fill="x", expand=True, padx=(0, 6))
         ttk.Button(r1, text="Browse...", command=self._pick_restore_output).pack(side="left")
 
-        preview_lbl = ttk.Label(form, textvariable=self.var_restore_preview, style="CardAccent.TLabel")
+        preview_lbl = ttk.Label(form, textvariable=self.var_restore_preview, style="SubCardAccent.TLabel")
         preview_lbl.pack(anchor="w", fill="x", pady=(8, 0))
         bind_auto_wrap(preview_lbl, form, pad=28)
 
-        actions = WrapButtonBar(frame, bg=t["bg_app"], hgap=8, vgap=6)
-        actions.pack(fill="x", pady=(0, 4))
+        chunks_card = make_card(
+            frame,
+            "Index Segments Preview",
+            "SHA-256 & Discord message readiness",
+            bg=t["bg_input"],
+            padx=14,
+            pady=12,
+        )
+        chunks_card.pack(fill="both", expand=True, pady=(0, 10))
+
+        cols = ("part", "filename", "size", "status")
+        self.restore_tree = ttk.Treeview(chunks_card, columns=cols, show="headings", height=7)
+        self.restore_tree.heading("part", text="Part")
+        self.restore_tree.heading("filename", text="Segment File")
+        self.restore_tree.heading("size", text="Size")
+        self.restore_tree.heading("status", text="Verification")
+        self.restore_tree.column("part", width=55, anchor="e")
+        self.restore_tree.column("filename", width=230)
+        self.restore_tree.column("size", width=95, anchor="e")
+        self.restore_tree.column("status", width=240)
+        self.restore_tree.tag_configure("ok", background="#151923", foreground="#4ade80")
+        self.restore_tree.tag_configure("missing", background="#23161b", foreground="#f87171")
+        attach_treeview(chunks_card, self.restore_tree)
+
+        self.restore_progress = ttk.Progressbar(frame, mode="determinate", maximum=100)
+        self.restore_progress.pack(fill="x", pady=(0, 10))
+
+        actions = WrapButtonBar(frame, bg=t["bg_card"], hgap=8, vgap=6)
+        actions.pack(fill="x", pady=(0, 2))
         self.btn_run_restore = ttk.Button(
             actions,
             text="Download Segments, Fetch Key & Decrypt",
@@ -802,24 +1124,167 @@ class DisbottApp(tk.Tk):
         )
         ttk.Button(actions, text="Open Restore Folder", command=self._open_restore_folder)
 
-        self.restore_progress = ttk.Progressbar(frame, mode="determinate", maximum=100)
-        self.restore_progress.pack(fill="x", pady=(0, 10))
+    # ------------------------------------------------------------------ View 3: Tracker Bot
+    def _build_index_tab(self) -> None:
+        t = DARK_THEME
+        frame = self.tab_index
 
-        log_card = make_card(frame, "Restore & Decryption Log", padx=10, pady=8)
-        log_card.pack(fill="both", expand=True)
-        self.restore_log = make_log_console(log_card, height=12)
+        # 3 KPI Summary Cards (Tracked, Gaps, State)
+        kpi_row = tk.Frame(frame, bg=t["bg_card"])
+        kpi_row.pack(fill="x", pady=(0, 10))
+        for col_i in range(3):
+            kpi_row.grid_columnconfigure(col_i, weight=1, uniform="bot_kpi")
 
-    # ------------------------------------------------------------------ Tab 4: Settings & Bot
+        t_card, self._lbl_kpi_tracked = self._make_status_tile(kpi_row, "Tracked", "0", t["fg_primary"], center=True)
+        t_card.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+
+        g_card, self._lbl_kpi_gaps = self._make_status_tile(kpi_row, "Gaps", "0", t["success"], center=True)
+        g_card.grid(row=0, column=1, sticky="ew", padx=5)
+
+        s_card, self._lbl_kpi_state = self._make_status_tile(kpi_row, "State", "DPAPI", t["fg_accent"], center=True)
+        s_card.grid(row=0, column=2, sticky="ew", padx=(5, 0))
+        attach_tooltip(
+            s_card,
+            "Tracker state (bot_data/tracker_state.json) is protected with Windows DPAPI encryption.",
+        )
+
+        # Advanced-only technical strip
+        self._bot_adv_strip = make_card(frame, bg=t["bg_input"], padx=12, pady=8)
+        self.var_bot_adv_line = tk.StringVar(
+            value="Tracker: DisbottTrackerBot • Intent: Message Content • State: bot_data/tracker_state.json"
+        )
+        tk.Label(
+            self._bot_adv_strip,
+            textvariable=self.var_bot_adv_line,
+            bg=t["bg_input"],
+            fg=t["fg_secondary"],
+            font=("Consolas", 8),
+            anchor="w",
+        ).pack(fill="x")
+
+        # Clean Bot Control & Slash-free Actions
+        self._bot_actions_wrap = WrapButtonBar(frame, bg=t["bg_card"], hgap=6, vgap=6)
+        self._bot_actions_wrap.pack(fill="x", pady=(0, 8))
+        self.btn_bot_toggle = ttk.Button(
+            self._bot_actions_wrap,
+            text="Start Tracker Bot",
+            command=self._toggle_bot,
+            style="Success.TButton",
+        )
+        self.btn_bot_scan = ttk.Button(
+            self._bot_actions_wrap,
+            text="Scan",
+            command=self._scan_discord_channel_ui,
+        )
+        self.btn_bot_status = ttk.Button(
+            self._bot_actions_wrap,
+            text="Status",
+            command=self._status_tracker_ui,
+        )
+        self.btn_bot_export = ttk.Button(
+            self._bot_actions_wrap,
+            text="Export Index",
+            command=self._export_tracker_index_ui,
+            style="Accent.TButton",
+        )
+        attach_tooltip(
+            self.btn_bot_scan,
+            "Scan the configured Discord Forum channel and threads for previously uploaded .staging.json and .7z.NNN chunks.",
+        )
+        attach_tooltip(
+            self.btn_bot_status,
+            "Evaluate uploaded chunks, missing gaps, and duplicate warnings from tracker_state.json.",
+        )
+        attach_tooltip(
+            self.btn_bot_export,
+            "Export a verified .index.json manifest into bot_data/indexes/ and load it for inspection or restore.",
+        )
+
+        # Index & Locations Management
+        idx_tools = WrapButtonBar(frame, bg=t["bg_card"], hgap=6, vgap=6)
+        idx_tools.pack(fill="x", pady=(0, 8))
+        ttk.Button(idx_tools, text="Import .index.json...", command=self._import_index_dialog)
+        ttk.Button(idx_tools, text="Load Latest Bot Index", command=self._load_latest_bot_index_to_tab2)
+        ttk.Button(idx_tools, text="Inspect Live Tracker", command=self._inspect_live_tracker_ui)
+        ttk.Button(idx_tools, text="Open Selected Message", command=self._open_selected_chunk_url)
+        ttk.Button(idx_tools, text="Send to Retrieve ->", command=self._send_index_to_restore, style="Success.TButton")
+        ttk.Button(idx_tools, text="Verify & Clear Staging", command=self._cleanup_staging_action)
+
+        self.var_index_summary = tk.StringVar(value="Import a <archive>.index.json or run Scan / Inspect Live Tracker.")
+        summary_card = make_card(frame, bg=t["bg_input"], padx=12, pady=8)
+        summary_card.pack(fill="x", pady=(0, 8))
+        idx_lbl = ttk.Label(summary_card, textvariable=self.var_index_summary, style="Banner.TLabel")
+        idx_lbl.pack(anchor="w", fill="x")
+        bind_auto_wrap(idx_lbl, summary_card, pad=24)
+
+        tree_card = make_card(
+            frame,
+            "Tracked Chunk Segments",
+            "Double-click any row to open in Discord",
+            bg=t["bg_input"],
+            padx=14,
+            pady=12,
+        )
+        tree_card.pack(fill="both", expand=True, pady=(0, 8))
+
+        cols = ("part", "filename", "size", "status", "message_url")
+        self.index_tree = ttk.Treeview(tree_card, columns=cols, show="headings", height=6)
+        self.index_tree.heading("part", text="Part")
+        self.index_tree.heading("filename", text="Segment File")
+        self.index_tree.heading("size", text="Size")
+        self.index_tree.heading("status", text="Status")
+        self.index_tree.heading("message_url", text="Discord Message Location")
+        self.index_tree.column("part", width=50, anchor="e")
+        self.index_tree.column("filename", width=185)
+        self.index_tree.column("size", width=85, anchor="e")
+        self.index_tree.column("status", width=100)
+        self.index_tree.column("message_url", width=310)
+        self.index_tree.tag_configure("ok", background="#151923", foreground="#4ade80")
+        self.index_tree.tag_configure("missing", background="#23161b", foreground="#f87171")
+        self.index_tree.tag_configure("warn", background="#221e14", foreground="#fbbf24")
+        attach_treeview(tree_card, self.index_tree)
+        self.index_tree.bind("<Double-1>", lambda _e: self._open_selected_chunk_url())
+
+        warn_card = make_card(frame, "Verification Notes", bg=t["bg_input"], padx=10, pady=8)
+        warn_card.pack(fill="x")
+        self.index_warnings = make_log_console(warn_card, height=3)
+
+    # ------------------------------------------------------------------ View 4: Settings
     def _build_settings_tab(self) -> None:
         t = DARK_THEME
         frame = self.tab_settings
-        self._make_page_header(
-            frame,
-            "Settings & Tracker Bot",
-            "Configure 7-Zip / Bitwarden paths, DPAPI-encrypted Bot credentials, and passive Discord tracking.",
-        )
 
-        cfg_box = make_card(frame, "Paths, Chunking & Discord Bot Credentials", "Bot Token DPAPI-Encrypted")
+        # Mode-aware security/config summary cards (all editable parameters always shown below!)
+        sum_card = make_card(frame, "Security & Runtime Overview", bg=t["bg_input"], padx=14, pady=10)
+        sum_card.pack(fill="x", pady=(0, 10))
+        self.var_set_bot_summary = tk.StringVar(value="")
+        self.var_set_bw_summary = tk.StringVar(value="")
+        self.var_set_auth_summary = tk.StringVar(value="")
+        self.var_set_chunk_summary = tk.StringVar(value="")
+
+        for label, var, tip_txt in (
+            ("Bot Token", self.var_set_bot_summary, "Discord Bot Token is DPAPI-encrypted in config.json on Windows."),
+            ("Bitwarden Session", self.var_set_bw_summary, "BW_SESSION is held in memory only and passed via transient subprocess env."),
+            ("App Lock (Auth Gate)", self.var_set_auth_summary, "Local app gate uses Argon2id KDF + Windows DPAPI wrapping in auth.json."),
+            ("Chunk Size", self.var_set_chunk_summary, "950 MiB (~996 MB) stays safely under Discord Nitro's 1,000,000,000-byte limit."),
+        ):
+            r = tk.Frame(sum_card, bg=t["bg_input"])
+            r.pack(fill="x", pady=2)
+            lbl_w = tk.Label(r, text=label, bg=t["bg_input"], fg=t["fg_secondary"], font=("Consolas", 8), anchor="w")
+            lbl_w.pack(side="left")
+            val_w = tk.Label(r, textvariable=var, bg=t["bg_input"], fg=t["fg_accent"], font=("Consolas", 8, "bold"), anchor="e")
+            val_w.pack(side="right")
+            attach_tooltip(r, tip_txt)
+            attach_tooltip(val_w, tip_txt)
+
+        cfg_box = make_card(
+            frame,
+            "Paths, Chunking & Discord Credentials",
+            "All parameters available in both modes",
+            bg=t["bg_input"],
+            padx=14,
+            pady=12,
+        )
         cfg_box.pack(fill="x", pady=(0, 10))
 
         self.var_7z = tk.StringVar(value=self.config_obj.sevenzip_path)
@@ -836,10 +1301,9 @@ class DisbottApp(tk.Tk):
         self.var_lock_minimize = tk.BooleanVar(value=self.config_obj.lock_on_minimize)
         self.var_lock_session = tk.BooleanVar(value=self.config_obj.lock_on_session_lock)
 
-        # Primary Single Discord Forum Link Input at top of Settings
-        link_row = tk.Frame(cfg_box, bg=t["bg_card"])
+        link_row = tk.Frame(cfg_box, bg=t["bg_input"])
         link_row.pack(fill="x", pady=(2, 4))
-        ttk.Label(link_row, text="Discord Forum Link:", width=24, style="Card.TLabel").pack(side="left")
+        ttk.Label(link_row, text="Discord Forum Link:", width=22, style="SubCard.TLabel").pack(side="left")
         self.entry_channel_url = ttk.Entry(link_row, textvariable=self.var_channel_url)
         self.entry_channel_url.pack(side="left", fill="x", expand=True)
         ttk.Button(link_row, text="Verify Forum", command=self._verify_forum_link_ui).pack(side="left", padx=(6, 0))
@@ -847,8 +1311,9 @@ class DisbottApp(tk.Tk):
         self.entry_channel_url.bind("<KeyRelease>", lambda _e: self._on_channel_url_changed(save=False))
         self.entry_channel_url.bind("<<Paste>>", lambda _e: self.after_idle(lambda: self._on_channel_url_changed(save=False)))
 
-        link_hint = ttk.Label(cfg_box, textvariable=self.var_link_status, style="CardMuted.TLabel")
+        link_hint = ttk.Label(cfg_box, textvariable=self.var_link_status, style="SubCardMuted.TLabel")
         link_hint.pack(fill="x", pady=(0, 6))
+        bind_auto_wrap(link_hint, cfg_box, pad=28)
         self._on_channel_url_changed(save=False)
 
         fields = [
@@ -862,9 +1327,9 @@ class DisbottApp(tk.Tk):
             ("Discord Bot Token:", self.var_bot_token, True, None),
         ]
         for label, var, secret, helper_kind in fields:
-            row = tk.Frame(cfg_box, bg=t["bg_card"])
+            row = tk.Frame(cfg_box, bg=t["bg_input"])
             row.pack(fill="x", pady=3)
-            ttk.Label(row, text=label, width=24, style="Card.TLabel").pack(side="left")
+            ttk.Label(row, text=label, width=22, style="SubCard.TLabel").pack(side="left")
             ttk.Entry(row, textvariable=var, show="•" if secret else "").pack(side="left", fill="x", expand=True)
             if helper_kind == "browse_7z":
                 ttk.Button(row, text="Browse...", command=lambda: self._browse_exe(self.var_7z, "7z.exe")).pack(side="left", padx=(6, 0))
@@ -879,39 +1344,153 @@ class DisbottApp(tk.Tk):
             elif helper_kind == "paste_url":
                 ttk.Button(row, text="Paste Channel Link...", command=self._paste_channel_link_ui).pack(side="left", padx=(6, 0))
 
-        sec_row = WrapButtonBar(cfg_box, bg=t["bg_card"], hgap=12, vgap=4)
+        sec_row = WrapButtonBar(cfg_box, bg=t["bg_input"], hgap=12, vgap=4)
         sec_row.pack(fill="x", pady=(8, 0))
-        idle_box = tk.Frame(sec_row, bg=t["bg_card"])
-        ttk.Label(idle_box, text="Idle Auto-Lock (min):", style="CardMuted.TLabel").pack(side="left", padx=(0, 6))
+        idle_box = tk.Frame(sec_row, bg=t["bg_input"])
+        ttk.Label(idle_box, text="Idle Auto-Lock (min):", style="SubCardMuted.TLabel").pack(side="left", padx=(0, 6))
         ttk.Entry(idle_box, textvariable=self.var_idle_minutes, width=6).pack(side="left")
-        ttk.Checkbutton(sec_row, text="Lock on minimize", variable=self.var_lock_minimize, style="Card.TCheckbutton")
-        ttk.Checkbutton(sec_row, text="Lock on Windows session lock", variable=self.var_lock_session, style="Card.TCheckbutton")
+        ttk.Checkbutton(
+            sec_row,
+            text="Private Title Mode",
+            variable=self.var_private_title,
+            style="SubCard.TCheckbutton",
+        )
+        ttk.Checkbutton(sec_row, text="Lock on minimize", variable=self.var_lock_minimize, style="SubCard.TCheckbutton")
+        ttk.Checkbutton(sec_row, text="Lock on Windows session lock", variable=self.var_lock_session, style="SubCard.TCheckbutton")
         ttk.Button(sec_row, text="Change App Password...", command=self._change_app_password_ui)
 
-        helpers = WrapButtonBar(cfg_box, bg=t["bg_card"], hgap=6, vgap=6)
+        helpers = WrapButtonBar(cfg_box, bg=t["bg_input"], hgap=6, vgap=6)
         helpers.pack(fill="x", pady=(10, 0))
         ttk.Button(helpers, text="Discover Servers & Channels", command=self._discover_discord_ui)
         ttk.Button(helpers, text="Copy / Open Bot Invite Link", command=self._generate_bot_invite_ui)
         ttk.Button(helpers, text="Bot & IDs Setup Guide", command=self._show_bot_setup_guide)
 
-        btns = WrapButtonBar(frame, bg=t["bg_app"], hgap=6, vgap=6)
-        btns.pack(fill="x", pady=(0, 6))
+        btns = WrapButtonBar(frame, bg=t["bg_card"], hgap=6, vgap=6)
+        btns.pack(fill="x", pady=(0, 2))
         ttk.Button(btns, text="Save Settings", command=self._save_settings, style="Accent.TButton")
         ttk.Button(btns, text="Run Pre-Flight Checks", command=self._run_preflight_ui)
         ttk.Button(btns, text="Unlock Bitwarden Vault", command=self._unlock_bw_ui)
         ttk.Button(btns, text="Sync Bitwarden", command=self._sync_bw_ui)
-        self.btn_bot_toggle = ttk.Button(
-            btns,
-            text="Start Tracker Bot",
-            command=self._toggle_bot,
-            style="Success.TButton",
+
+    # ------------------------------------------------------------------ Mode & Telemetry Refreshers
+    def _is_bw_session_active(self) -> bool:
+        if self.bw_client is not None and bool(self.bw_client.session_key):
+            return True
+        return bool(os.environ.get("BW_SESSION", "").strip())
+
+    def _refresh_telemetry_health(self) -> None:
+        t = DARK_THEME
+        if not self._unlocked:
+            return
+        bw_active = self._is_bw_session_active()
+        has_7z = self.config_obj.resolve_sevenzip() is not None
+        is_adv = self.ui_mode == "advanced"
+
+        if hasattr(self, "btn_qa_bw"):
+            self.btn_qa_bw.configure(text="🔑 BW: Unlocked" if bw_active else "🔑 BW: Locked")
+        if hasattr(self, "_lbl_tel_bw"):
+            self._lbl_tel_bw.configure(
+                text="UNLOCKED" if bw_active else "LOCKED",
+                fg=t["success"] if bw_active else t["warning"],
+            )
+        if hasattr(self, "_lbl_tel_env"):
+            self._lbl_tel_env.configure(
+                text="READY" if has_7z else "7Z MISSING",
+                fg=t["success"] if has_7z else t["warning"],
+            )
+
+        self._refresh_backup_mode_labels()
+        self._refresh_settings_mode_labels()
+        if hasattr(self, "_tip_tel_env"):
+            if is_adv:
+                self._tip_tel_env.set_text(
+                    f"7-Zip: {'Found' if has_7z else 'Not found'} (-t7z -mhe=on) • Auth: Argon2id + DPAPI auth.json."
+                )
+            else:
+                self._tip_tel_env.set_text("Local 7-Zip encryption engine and Argon2id app lock status.")
+
+    def _refresh_backup_mode_labels(self) -> None:
+        if not self._unlocked or not hasattr(self, "var_backup_forum_summary"):
+            return
+        is_adv = self.ui_mode == "advanced"
+        cid = self.config_obj.discord_channel_id
+        gid = self.config_obj.discord_guild_id
+        details = parse_discord_url_details(self.config_obj.resolved_discord_url())
+        thread_id = details[2] if details else None
+
+        if cid:
+            if is_adv:
+                extra = f", thread={thread_id}" if thread_id else ""
+                self.var_backup_forum_summary.set(f"#{cid} (guild={gid or '@me'}{extra})")
+            else:
+                self.var_backup_forum_summary.set(f"Forum #{cid}")
+        else:
+            self.var_backup_forum_summary.set("Not configured")
+
+        bridge = f"127.0.0.1:{self._upload_port}" if self._upload_port else "Idle"
+        bw_txt = "Active (env)" if self._is_bw_session_active() else "Locked"
+        priv_txt = "Private" if self.var_private_title.get() else "Standard"
+        self.var_backup_adv_flags.set(f"7z Flags: -t7z -mhe=on -v{self.config_obj.chunk_size_mb}m")
+        self.var_backup_adv_bridge.set(f"Bridge: {bridge}")
+        self.var_backup_adv_bw.set(f"BW_SESSION: {bw_txt} ({priv_txt})")
+
+    def _refresh_settings_mode_labels(self) -> None:
+        if not self._unlocked or not hasattr(self, "var_set_bot_summary"):
+            return
+        is_adv = self.ui_mode == "advanced"
+        has_token = bool((self.var_bot_token.get() if hasattr(self, "var_bot_token") else self.config_obj.discord_bot_token).strip())
+        bw_active = self._is_bw_session_active()
+        try:
+            idle_mins = max(1, int(self.var_idle_minutes.get().strip() or self.config_obj.idle_lock_minutes))
+        except Exception:
+            idle_mins = self.config_obj.idle_lock_minutes
+        try:
+            chunk_mb = max(1, int(self.var_chunk_mb.get().strip() or self.config_obj.chunk_size_mb))
+        except Exception:
+            chunk_mb = self.config_obj.chunk_size_mb
+
+        if is_adv:
+            self.var_set_bot_summary.set("DPAPI Encrypted (config.json)" if has_token else "Not Configured")
+            self.var_set_bw_summary.set("BW_SESSION Active (env)" if bw_active else "Locked")
+            self.var_set_auth_summary.set(f"Argon2id + DPAPI ({idle_mins}m idle)")
+            self.var_set_chunk_summary.set(f"{chunk_mb} MiB ({chunk_mb * 1024 * 1024:,} B)")
+        else:
+            self.var_set_bot_summary.set("Configured" if has_token else "Not Configured")
+            self.var_set_bw_summary.set("Unlocked" if bw_active else "Locked")
+            self.var_set_auth_summary.set(f"Enabled ({idle_mins}m idle)")
+            self.var_set_chunk_summary.set(f"{chunk_mb} MiB")
+
+    def _refresh_bot_kpis(self) -> None:
+        t = DARK_THEME
+        if not self._unlocked or not hasattr(self, "_lbl_kpi_tracked"):
+            return
+        state_file = self.config_obj.resolved_bot_data_dir() / "tracker_state.json"
+        tracked_chunks = 0
+        total_gaps = 0
+        if state_file.is_file():
+            try:
+                store = ArchiveTrackerStore(state_file)
+                for key, entry in store.archives.items():
+                    tracked_chunks += len(entry.recorded_chunks)
+                    ev = store.evaluate(key)
+                    if ev is not None:
+                        total_gaps += len(ev.missing_indices)
+            except Exception:
+                pass
+        self._lbl_kpi_tracked.configure(text=str(tracked_chunks))
+        self._lbl_kpi_gaps.configure(
+            text=str(total_gaps),
+            fg=t["success"] if total_gaps == 0 else t["warning"],
         )
+        is_adv = self.ui_mode == "advanced"
+        self._lbl_kpi_state.configure(text="DPAPI" if is_adv else "Protected")
+        if hasattr(self, "var_bot_adv_line"):
+            cid = self.config_obj.discord_channel_id or "unset"
+            self.var_bot_adv_line.set(
+                f"Tracker: DisbottTrackerBot • Intent: Message Content • State: {state_file.name} • Channel: {cid}"
+            )
 
-        log_card = make_card(frame, "Diagnostics & Bot Gateway Log", padx=10, pady=8)
-        log_card.pack(fill="both", expand=True)
-        self.settings_log = make_log_console(log_card, height=8)
-
-    # ------------------------------------------------------------------ Helpers
+    # ------------------------------------------------------------------ Helpers & Logging
     def _pump_ui_queue(self) -> None:
         """Drain callbacks scheduled from background worker threads on the Tkinter main thread."""
         if self._closing:
@@ -942,26 +1521,129 @@ class DisbottApp(tk.Tk):
         else:
             self._ui_queue.put(fn)
 
-    def _append_log(self, widget: tk.Text, message: str) -> None:
-        def _write() -> None:
-            lower = message.lower()
-            tag: tuple[str, ...] = ()
-            if "[pass]" in lower or "complete" in lower or "verified" in lower or "saved settings" in lower:
-                tag = ("ok",)
-            elif "[fail]" in lower or "error" in lower or "err_" in lower:
-                tag = ("err",)
-            elif "warning" in lower or "note:" in lower:
-                tag = ("warn",)
-            elif message.startswith("[Bot]") or "[bot]" in lower:
-                tag = ("bot",)
+    def _classify_log_tag(self, message: str) -> tuple[str, ...]:
+        lower = message.lower()
+        if "[pass]" in lower or "complete" in lower or "verified" in lower or "saved settings" in lower:
+            return ("ok",)
+        if "[fail]" in lower or "error" in lower or "err_" in lower:
+            return ("err",)
+        if "warning" in lower or "note:" in lower:
+            return ("warn",)
+        if message.startswith("[Bot]") or "[bot]" in lower:
+            return ("bot",)
+        return ()
 
-            widget.configure(state="normal")
-            widget.insert("end", message + "\n", tag)
-            widget.see("end")
-            widget.configure(state="disabled")
+    def _append_log(
+        self,
+        widget: tk.Text,
+        message: str,
+        *,
+        verbose: bool = False,
+        verbose_msg: str | None = None,
+    ) -> None:
+        def _write() -> None:
+            if hasattr(self, "index_warnings") and widget is self.index_warnings:
+                tag = self._classify_log_tag(message)
+                widget.configure(state="normal")
+                widget.insert("end", message + "\n", tag)
+                widget.see("end")
+                widget.configure(state="disabled")
+                return
+
+            ts = datetime.now().strftime("%H:%M:%S")
+            tag = self._classify_log_tag(message)
+            simple_line = f"[{ts}] {message}"
+            adv_line = f"[{ts}] {verbose_msg or message}"
+            self._log_entries.append((simple_line, tag, adv_line, verbose))
+            if len(self._log_entries) > 1000:
+                self._log_entries = self._log_entries[-1000:]
+
+            is_adv = self.ui_mode == "advanced"
+            if verbose and not is_adv:
+                return
+            line = adv_line if is_adv else simple_line
+            target = self.telemetry_log if hasattr(self, "telemetry_log") else widget
+            target.configure(state="normal")
+            target.insert("end", line + "\n", tag)
+            target.see("end")
+            target.configure(state="disabled")
 
         self._safe_after(_write)
 
+    def _rerender_telemetry_log(self) -> None:
+        if not hasattr(self, "telemetry_log"):
+            return
+        is_adv = self.ui_mode == "advanced"
+        w = self.telemetry_log
+        w.configure(state="normal")
+        w.delete("1.0", "end")
+        for simple_line, tag, adv_line, verbose in self._log_entries:
+            if verbose and not is_adv:
+                continue
+            w.insert("end", (adv_line if is_adv else simple_line) + "\n", tag)
+        w.see("end")
+        w.configure(state="disabled")
+
+    # ------------------------------------------------------------------ Quick Actions
+    def _open_discord_web_ui(self) -> None:
+        configured = self.config_obj.resolved_discord_url()
+        target = "https://discord.com/app"
+        if configured:
+            try:
+                target = validate_discord_channel_url(configured)
+            except DisbottError:
+                target = "https://discord.com/app"
+        webbrowser.open(target)
+        self._append_log(
+            self.telemetry_log,
+            "Opened Discord Web in browser.",
+            verbose_msg=f"Opened Discord Web URL: {target}",
+        )
+
+    def _quick_bw_action_ui(self) -> None:
+        if self._is_bw_session_active():
+            t = DARK_THEME
+            win = tk.Toplevel(self)
+            win.title("Bitwarden CLI Session")
+            win.geometry("400x175")
+            win.resizable(False, False)
+            win.transient(self)
+            win.grab_set()
+            apply_dark_titlebar(win)
+
+            body = ttk.Frame(win, padding=16)
+            body.pack(fill="both", expand=True)
+            ttk.Label(
+                body,
+                text="Bitwarden CLI session (BW_SESSION) is currently unlocked for this Disbott session.",
+                style="Card.TLabel",
+                wraplength=360,
+            ).pack(anchor="w", pady=(0, 14))
+
+            bar = tk.Frame(body, bg=t["bg_app"])
+            bar.pack(fill="x", side="bottom")
+
+            def _clear_bw() -> None:
+                if self.bw_client is not None:
+                    self.bw_client.session_key = None
+                    self.bw_client = None
+                os.environ.pop("BW_SESSION", None)
+                self._refresh_telemetry_health()
+                self._append_log(self.telemetry_log, "Cleared in-memory Bitwarden session key.")
+                win.destroy()
+
+            def _sync_bw() -> None:
+                win.destroy()
+                self._sync_bw_ui()
+
+            ttk.Button(bar, text="Sync Vault", command=_sync_bw, style="Accent.TButton").pack(side="left")
+            ttk.Button(bar, text="Clear Session", command=_clear_bw).pack(side="left", padx=8)
+            ttk.Button(bar, text="Close", command=win.destroy).pack(side="right")
+            return
+
+        self._unlock_bw_ui()
+
+    # ------------------------------------------------------------------ Bitwarden Modal
     def _prompt_bw_session_key(self) -> str | None:
         """Show a masked modal instructing the user to unlock via Bitwarden CLI and paste BW_SESSION."""
         t = DARK_THEME
@@ -1044,9 +1726,10 @@ class DisbottApp(tk.Tk):
             finally:
                 session_key = ""
         self.bw_client = bw
+        self._refresh_telemetry_health()
         return bw
 
-    # ------------------------------------------------------------------ Stage Actions
+    # ------------------------------------------------------------------ Stage / Backup Actions
     def _pick_source_file(self) -> None:
         chosen = filedialog.askopenfilename(title="Select File to Encrypt & Stage")
         if chosen:
@@ -1066,6 +1749,10 @@ class DisbottApp(tk.Tk):
             self._last_auto_arc_name = suggested
         sz = compute_directory_size(path)
         self.var_src_info.set(f"Detected size: {format_bytes(sz)}")
+        self.var_backup_progress_title.set(f"Ready: {self.var_arc_name.get().strip() or path.name}")
+        self.var_backup_progress_detail.set(
+            f"Size: {format_bytes(sz)} • {self.config_obj.chunk_size_mb} MiB volumes"
+        )
 
     def _open_staging_folder(self) -> None:
         target = (
@@ -1088,6 +1775,12 @@ class DisbottApp(tk.Tk):
                 tags=(tag,),
             )
 
+    def _set_stage_progress(self, pct: int | float) -> None:
+        val = max(0, min(100, int(pct)))
+        self.stage_progress.configure(value=val)
+        if hasattr(self, "var_backup_progress_pct"):
+            self.var_backup_progress_pct.set(f"{val}%")
+
     def _start_staging(self) -> None:
         src = Path(self.var_src_path.get().strip())
         if not str(src) or not src.exists():
@@ -1102,9 +1795,20 @@ class DisbottApp(tk.Tk):
             return
 
         self.btn_run_stage.configure(state="disabled")
-        self.stage_progress["value"] = 0
+        self._set_stage_progress(0)
         arc_name = self.var_arc_name.get().strip() or None
         use_private_title = bool(self.var_private_title.get())
+        self.var_backup_progress_title.set("Encrypting & Staging...")
+        self.var_backup_progress_detail.set(
+            f"Exec: 7z a -t7z -mhe=on -v{self.config_obj.chunk_size_mb}m (stdin password)"
+            if self.ui_mode == "advanced"
+            else "Encrypting and verifying archive volumes..."
+        )
+        self._append_log(
+            self.telemetry_log,
+            f"Staging started: {src.name}",
+            verbose_msg=f"Exec: 7z a -t7z -mhe=on -v{self.config_obj.chunk_size_mb}m (password via stdin)",
+        )
 
         def _worker() -> None:
             try:
@@ -1114,37 +1818,189 @@ class DisbottApp(tk.Tk):
                     archive_name=arc_name,
                     private_title_mode=use_private_title,
                     bw_client=bw,
-                    status_cb=lambda m: self._append_log(self.stage_log, m),
-                    progress_cb=lambda p: self._safe_after(lambda val=p: self.stage_progress.configure(value=val)),
+                    status_cb=lambda m: self._append_log(self.telemetry_log, m),
+                    progress_cb=lambda p: self._safe_after(lambda val=p: self._set_stage_progress(val)),
                 )
 
                 def _populate(m: StagingManifest = manifest, mp: Path = manifest_path) -> None:
                     self.last_staging_manifest = m
                     self.last_staging_manifest_path = mp
                     self._populate_stage_tree(m)
-                    self.stage_progress.configure(value=100)
+                    self._set_stage_progress(100)
+                    self.var_backup_progress_title.set(f"Staged: {m.archive_filename} ({m.total_chunks} chunk(s))")
+                    self.var_backup_progress_detail.set(
+                        f"7z t verified • SHA-256 computed • Manifest: {mp.name}"
+                        if self.ui_mode == "advanced"
+                        else "Verified and ready for Discord Web upload."
+                    )
                     messagebox.showinfo(
                         "Staging Complete",
                         f"Created {m.total_chunks} encrypted chunk(s) in:\n{m.staging_dir}\n\n"
-                        f"Click 'Auto-Upload via Discord Paste' to paste & send them in Discord Web, "
+                        f"Click 'Start Automated Upload' to paste & send them in Discord Web, "
                         f"or upload the .7z.NNN chunks and '{mp.name}' manually.",
                     )
 
                 self._safe_after(_populate)
             except DisbottError as exc:
                 code, report = exc.code, exc.format_report()
-                self._append_log(self.stage_log, report)
+                self._append_log(self.telemetry_log, report)
                 self._safe_after(lambda c=code, r=report: messagebox.showerror(c, r))
             except Exception as exc:
                 err_msg = str(exc)
-                self._append_log(self.stage_log, f"Unexpected error: {err_msg}")
+                self._append_log(self.telemetry_log, f"Unexpected error: {err_msg}")
                 self._safe_after(lambda m=err_msg: messagebox.showerror("Error", m))
             finally:
                 self._safe_after(lambda: self.btn_run_stage.configure(state="normal"))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    # ------------------------------------------------------------------ Index Actions
+    # ------------------------------------------------------------------ Tracker Bot & Index Actions
+    def _scan_discord_channel_ui(self) -> None:
+        token = (self.var_bot_token.get() if hasattr(self, "var_bot_token") else self.config_obj.discord_bot_token).strip()
+        cid = (self.var_channel_id.get() if hasattr(self, "var_channel_id") else self.config_obj.discord_channel_id).strip()
+        gid = (self.var_guild_id.get() if hasattr(self, "var_guild_id") else self.config_obj.discord_guild_id).strip()
+        if not token or not cid:
+            messagebox.showwarning(
+                "Missing Bot Config",
+                "Configure both Discord Forum Link (Channel ID) and Bot Token in Settings first.",
+            )
+            return
+
+        self.btn_bot_scan.configure(state="disabled")
+        self._append_log(
+            self.telemetry_log,
+            "[Bot] Scanning Discord channel history for chunks...",
+            verbose_msg=f"[Bot] REST scan started on channel={cid}, guild={gid or 'auto'}",
+        )
+
+        def _worker() -> None:
+            try:
+                dc = DiscordRestClient(token)
+                ch_info = dc.verify_channel_access(cid)
+                ch_type = int(ch_info.get("type", 0) or 0)
+                resolved_gid = str(ch_info.get("guild_id") or gid or "@me")
+                channel_ids: list[str] = []
+                if ch_type in (15, 16) and resolved_gid != "@me":
+                    threads = dc.list_forum_threads(resolved_gid, cid)
+                    channel_ids = [str(th["id"]) for th in threads if th.get("id")]
+                else:
+                    channel_ids = [cid]
+
+                store = ArchiveTrackerStore(self.config_obj.resolved_bot_data_dir() / "tracker_state.json")
+                scanned_msgs = 0
+                touched: set[str] = set()
+                for target_cid in channel_ids:
+                    msgs = dc.list_channel_messages(target_cid, limit=100)
+                    for msg in msgs:
+                        scanned_msgs += 1
+                        msg_id = str(msg.get("id", ""))
+                        uploaded_at = str(msg.get("timestamp", "")) or None
+                        for att in msg.get("attachments", []):
+                            fname = str(att.get("filename", ""))
+                            if parse_chunk_filename(fname) is not None and att.get("url"):
+                                res = store.record_uploaded_attachment(
+                                    filename=fname,
+                                    size=int(att.get("size", 0)),
+                                    message_id=msg_id,
+                                    channel_id=target_cid,
+                                    guild_id=resolved_gid,
+                                    attachment_url=str(att["url"]),
+                                    uploaded_at=uploaded_at,
+                                )
+                                if res is not None:
+                                    touched.add(res[0].archive_name)
+
+                def _done() -> None:
+                    self._refresh_bot_kpis()
+                    if touched:
+                        first_key = sorted(touched)[0].lower()
+                        idx = store.build_index_manifest(first_key)
+                        if idx is not None:
+                            self.loaded_index = idx
+                            self.loaded_index_path = None
+                            self._render_index_manifest(idx)
+                        self._append_log(
+                            self.telemetry_log,
+                            f"[Bot] Scan complete: {scanned_msgs} message(s), updated {len(touched)} archive(s).",
+                        )
+                    else:
+                        self._append_log(
+                            self.telemetry_log,
+                            f"[Bot] Scan complete: {scanned_msgs} message(s), no .7z.NNN chunks found.",
+                        )
+
+                self._safe_after(_done)
+            except DisbottError as exc:
+                self._append_log(self.telemetry_log, f"[Bot] Scan error: {exc.message}")
+                self._safe_after(lambda r=exc.format_report(), c=exc.code: messagebox.showerror(c, r))
+            finally:
+                self._safe_after(lambda: self.btn_bot_scan.configure(state="normal"))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _status_tracker_ui(self) -> None:
+        self._refresh_bot_kpis()
+        state_file = self.config_obj.resolved_bot_data_dir() / "tracker_state.json"
+        if not state_file.is_file():
+            self._append_log(self.telemetry_log, "[Bot] Status: No tracked archives recorded yet.")
+            return
+        store = ArchiveTrackerStore(state_file)
+        if not store.archives:
+            self._append_log(self.telemetry_log, "[Bot] Status: tracker_state.json contains 0 archives.")
+            return
+        for key in sorted(store.archives):
+            ev = store.evaluate(key)
+            if ev is None:
+                continue
+            total = ev.expected_total if ev.expected_total is not None else "?"
+            state_word = "COMPLETE" if ev.is_complete else f"INCOMPLETE ({len(ev.missing_indices)} gap(s))"
+            self._append_log(
+                self.telemetry_log,
+                f"[Bot] {ev.archive_name}.7z: {ev.uploaded_count}/{total} chunks — {state_word}",
+                verbose_msg=f"[Bot] {ev.archive_name}.7z: {ev.uploaded_count}/{total} ({state_word}, missing={ev.missing_indices}, dups={len(ev.duplicate_warnings)})",
+            )
+        self._inspect_live_tracker_ui()
+
+    def _export_tracker_index_ui(self) -> None:
+        state_file = self.config_obj.resolved_bot_data_dir() / "tracker_state.json"
+        if not state_file.is_file():
+            messagebox.showinfo("No Tracker State", "No tracked archives exist yet. Upload chunks or run Scan first.")
+            return
+        store = ArchiveTrackerStore(state_file)
+        if not store.archives:
+            messagebox.showinfo("No Tracked Archives", "Tracker state contains no archives to export.")
+            return
+
+        key: str
+        if self.loaded_index is not None and self.loaded_index.archive_name.lower() in store.archives:
+            key = self.loaded_index.archive_name.lower()
+        elif len(store.archives) == 1:
+            key = next(iter(store.archives))
+        else:
+            names = [entry.archive_name for entry in store.archives.values()]
+            chosen = simpledialog.askstring(
+                "Export Archive Index",
+                "Tracked archives:\n" + "\n".join(f"• {n}" for n in names) + "\n\nEnter archive name to export:",
+                initialvalue=names[0],
+                parent=self,
+            )
+            if not chosen:
+                return
+            key = chosen.strip().lower()
+
+        indexes_dir = self.config_obj.resolved_bot_data_dir() / "indexes"
+        out_path = store.export_index_file(key, indexes_dir)
+        if out_path is None:
+            messagebox.showwarning("Not Found", f"No tracked archive named '{key}'.")
+            return
+        self._load_index_into_ui(out_path)
+        self._refresh_bot_kpis()
+        self._append_log(
+            self.telemetry_log,
+            f"Exported index: {out_path.name}",
+            verbose_msg=f"Exported index manifest to {out_path}",
+        )
+
     def _import_index_dialog(self) -> None:
         chosen = filedialog.askopenfilename(
             title="Select Exported Discord Index File",
@@ -1168,7 +2024,7 @@ class DisbottApp(tk.Tk):
         self._render_index_manifest(index)
 
     def _render_index_manifest(self, index: IndexManifest) -> None:
-        """Render an IndexManifest into the Tab 2 tree and verification summary."""
+        """Render an IndexManifest into the Tracker Bot tree and verification summary."""
         self.index_tree.delete(*self.index_tree.get_children())
         present = {c.index: c for c in index.chunks}
         total = index.total_chunks or (max(present.keys()) if present else 0)
@@ -1206,6 +2062,7 @@ class DisbottApp(tk.Tk):
                 ("ok",),
             )
         self.index_warnings.configure(state="disabled")
+        self._refresh_bot_kpis()
 
     def _find_latest_bot_index(self) -> Path | None:
         indexes_dir = self.config_obj.resolved_bot_data_dir() / "indexes"
@@ -1224,7 +2081,7 @@ class DisbottApp(tk.Tk):
             messagebox.showinfo(
                 "No Exported Index Found",
                 f"No *.index.json files found yet in:\n{self.config_obj.resolved_bot_data_dir() / 'indexes'}\n\n"
-                "Use 'Inspect Live Tracker' to check partial uploads or run /export in Discord.",
+                "Use 'Inspect Live Tracker', 'Scan', or 'Export Index' first.",
             )
             return
         self._load_index_into_ui(latest)
@@ -1270,7 +2127,7 @@ class DisbottApp(tk.Tk):
             if latest is None:
                 messagebox.showinfo(
                     "Exported Index Needed",
-                    "Import or export a complete .index.json file first (e.g. via /export in Discord).",
+                    "Import or export a complete .index.json file first (e.g. click 'Export Index').",
                 )
                 return
             self._load_index_into_ui(latest)
@@ -1310,16 +2167,49 @@ class DisbottApp(tk.Tk):
         except DisbottError as exc:
             messagebox.showerror(exc.code, exc.format_report())
 
-    # ------------------------------------------------------------------ Restore Actions
+    # ------------------------------------------------------------------ Retrieve Actions
     def _update_restore_preview(self, index: IndexManifest) -> None:
         total_bytes = sum(c.size for c in index.chunks)
         total_cnt = index.total_chunks or len(index.chunks)
         status_lbl = "COMPLETE" if index.verified_complete else "INCOMPLETE"
-        self.var_restore_preview.set(
-            f"Archive: {index.archive_filename} ({status_lbl}) | "
-            f"Chunks: {len(index.chunks)}/{total_cnt} ({format_bytes(total_bytes)}) | "
-            f"Bitwarden Key: {index.bitwarden_item_name}"
-        )
+        is_adv = self.ui_mode == "advanced"
+        if is_adv:
+            bw_ref = f"bw_item={index.bitwarden_item_id or index.bitwarden_item_name}"
+            self.var_restore_preview.set(
+                f"{index.archive_filename} ({status_lbl}) • {len(index.chunks)}/{total_cnt} chunks • "
+                f"{format_bytes(total_bytes)} • {bw_ref}"
+            )
+        else:
+            self.var_restore_preview.set(
+                f"Archive: {index.archive_filename} ({status_lbl}) | "
+                f"Chunks: {len(index.chunks)}/{total_cnt} ({format_bytes(total_bytes)}) | "
+                f"Bitwarden Key: {index.bitwarden_item_name}"
+            )
+
+        if hasattr(self, "restore_tree"):
+            self.restore_tree.delete(*self.restore_tree.get_children())
+            present = {c.index: c for c in index.chunks}
+            for i in range(1, total_cnt + 1):
+                chunk = present.get(i)
+                if chunk is not None:
+                    if is_adv:
+                        hash_short = (chunk.sha256[:12] + "...") if chunk.sha256 else "unhashed"
+                        st_txt = f"SHA-256 {hash_short} • {format_bytes(chunk.size)}"
+                    else:
+                        st_txt = "Ready"
+                    self.restore_tree.insert(
+                        "",
+                        "end",
+                        values=(f"{i:03d}", chunk.filename, format_bytes(chunk.size), st_txt),
+                        tags=("ok",),
+                    )
+                else:
+                    self.restore_tree.insert(
+                        "",
+                        "end",
+                        values=(f"{i:03d}", f"{index.archive_filename}.{i:03d}", "-", "MISSING"),
+                        tags=("missing",),
+                    )
 
     def _pick_restore_index(self) -> None:
         chosen = filedialog.askopenfilename(
@@ -1331,7 +2221,10 @@ class DisbottApp(tk.Tk):
             p = Path(chosen)
             self.var_restore_index.set(str(p))
             try:
-                self._update_restore_preview(IndexManifest.load(p))
+                idx = IndexManifest.load(p)
+                self.loaded_index = idx
+                self.loaded_index_path = p
+                self._update_restore_preview(idx)
             except DisbottError as exc:
                 self.var_restore_preview.set(f"Invalid index file: {exc.message}")
 
@@ -1345,7 +2238,10 @@ class DisbottApp(tk.Tk):
             return
         self.var_restore_index.set(str(latest))
         try:
-            self._update_restore_preview(IndexManifest.load(latest))
+            idx = IndexManifest.load(latest)
+            self.loaded_index = idx
+            self.loaded_index_path = latest
+            self._update_restore_preview(idx)
         except DisbottError as exc:
             messagebox.showerror(exc.code, exc.format_report())
 
@@ -1385,7 +2281,7 @@ class DisbottApp(tk.Tk):
                     self.config_obj,
                     output_dir=out_dir,
                     bw_client=bw,
-                    status_cb=lambda m: self._append_log(self.restore_log, m),
+                    status_cb=lambda m: self._append_log(self.telemetry_log, m),
                     chunk_progress_cb=lambda i, total, _fn: self._safe_after(
                         lambda idx=i, tot=total: self.restore_progress.configure(value=int((idx - 1) / max(1, tot) * 70))
                     ),
@@ -1401,11 +2297,11 @@ class DisbottApp(tk.Tk):
                 )
             except DisbottError as exc:
                 code, report = exc.code, exc.format_report()
-                self._append_log(self.restore_log, report)
+                self._append_log(self.telemetry_log, report)
                 self._safe_after(lambda c=code, r=report: messagebox.showerror(c, r))
             except Exception as exc:
                 err_msg = str(exc)
-                self._append_log(self.restore_log, f"Unexpected error: {err_msg}")
+                self._append_log(self.telemetry_log, f"Unexpected error: {err_msg}")
                 self._safe_after(lambda m=err_msg: messagebox.showerror("Error", m))
             finally:
                 self._safe_after(lambda: self.btn_run_restore.configure(state="normal"))
@@ -1450,14 +2346,14 @@ class DisbottApp(tk.Tk):
                 if ch_type is not None and int(ch_type) not in (15, 16):
                     msg = f"Channel #{cname} (type={ch_type}) is NOT a Forum channel (type 15/16 required)."
                     self._safe_after(lambda m=msg: self.var_link_status.set(m))
-                    self._append_log(self.settings_log, f"[FAIL] {msg}")
+                    self._append_log(self.telemetry_log, f"[FAIL] {msg}")
                 else:
                     msg = f"Verified Forum #{cname} (ID={ch.get('id', cid)})"
                     self._safe_after(lambda m=msg: self.var_link_status.set(m))
-                    self._append_log(self.settings_log, f"[PASS] {msg}")
+                    self._append_log(self.telemetry_log, f"[PASS] {msg}")
             except DisbottError as exc:
                 self._safe_after(lambda m=exc.message: self.var_link_status.set(m))
-                self._append_log(self.settings_log, exc.format_report())
+                self._append_log(self.telemetry_log, exc.format_report())
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1492,7 +2388,7 @@ class DisbottApp(tk.Tk):
                     v_err.set("New passwords do not match.")
                     return
                 self.auth_manager.change_password(v_cur.get(), v_new.get())
-                self._append_log(self.settings_log, "App password updated.")
+                self._append_log(self.telemetry_log, "App password updated.")
                 win.destroy()
             except DisbottError as exc:
                 v_err.set(exc.message)
@@ -1508,7 +2404,7 @@ class DisbottApp(tk.Tk):
 
     def _save_settings(self) -> None:
         try:
-            chunk_mb = int(self.var_chunk_mb.get().strip() or "990")
+            chunk_mb = int(self.var_chunk_mb.get().strip() or "950")
             if chunk_mb < 1 or chunk_mb > 1000:
                 raise ValueError("Chunk size must be between 1 and 1000 MB.")
         except ValueError as exc:
@@ -1533,6 +2429,7 @@ class DisbottApp(tk.Tk):
         self.config_obj.discord_bot_token = self.var_bot_token.get().strip()
         if hasattr(self, "var_private_title"):
             self.config_obj.private_title_mode = bool(self.var_private_title.get())
+        self.config_obj.ui_mode = self.ui_mode
         self.config_obj.idle_lock_minutes = idle_mins
         self.config_obj.lock_on_minimize = bool(self.var_lock_minimize.get())
         self.config_obj.lock_on_session_lock = bool(self.var_lock_session.get())
@@ -1545,16 +2442,22 @@ class DisbottApp(tk.Tk):
             self.auth_manager.save_record(rec)
 
         saved = self.config_obj.save()
-        self._append_log(self.settings_log, f"Saved settings to {saved} (Bot token DPAPI-protected).")
+        self._refresh_telemetry_health()
+        self._refresh_bot_kpis()
+        self._append_log(
+            self.telemetry_log,
+            "Saved settings.",
+            verbose_msg=f"Saved settings to {saved} (Bot token DPAPI-protected).",
+        )
         if chunk_mb > 950:
             self._append_log(
-                self.settings_log,
+                self.telemetry_log,
                 f"Note: {chunk_mb} MiB exceeds 1,000,000,000 decimal bytes. Lower to 950 MiB if Discord rejects uploads.",
             )
 
     def _run_preflight_ui(self) -> None:
         self._save_settings()
-        self._append_log(self.settings_log, "--- Running Pre-Flight Checks ---")
+        self._append_log(self.telemetry_log, "--- Running Pre-Flight Checks ---")
         results = run_preflight_checks(
             self.config_obj,
             bw_client=self.bw_client,
@@ -1564,16 +2467,20 @@ class DisbottApp(tk.Tk):
             prefix = "PASS" if r.passed else "FAIL"
             line = f"[{prefix}] {r.name}: {r.summary}"
             if r.remediation:
-                line += f"\n       Remediation: {r.remediation}"
-            self._append_log(self.settings_log, line)
+                line += f" | Remediation: {r.remediation}"
+            self._append_log(self.telemetry_log, line)
 
     def _unlock_bw_ui(self) -> None:
         try:
             bw = self._ensure_bw_unlocked_ui()
             if bw is not None:
-                self._append_log(self.settings_log, "Bitwarden vault unlocked for this GUI session.")
+                self._append_log(
+                    self.telemetry_log,
+                    "Bitwarden vault unlocked for this session.",
+                    verbose_msg="Bitwarden CLI BW_SESSION verified and held in memory.",
+                )
         except DisbottError as exc:
-            self._append_log(self.settings_log, exc.format_report())
+            self._append_log(self.telemetry_log, exc.format_report())
             messagebox.showerror(exc.code, exc.format_report())
 
     def _sync_bw_ui(self) -> None:
@@ -1581,9 +2488,9 @@ class DisbottApp(tk.Tk):
             bw = self._ensure_bw_unlocked_ui()
             if bw is not None:
                 bw.sync()
-                self._append_log(self.settings_log, "Bitwarden vault synced with server.")
+                self._append_log(self.telemetry_log, "Bitwarden vault synced with server.")
         except DisbottError as exc:
-            self._append_log(self.settings_log, exc.format_report())
+            self._append_log(self.telemetry_log, exc.format_report())
             messagebox.showerror(exc.code, exc.format_report())
 
     def _browse_exe(self, target_var: tk.StringVar, exe_label: str) -> None:
@@ -1623,9 +2530,12 @@ class DisbottApp(tk.Tk):
         self.var_channel_id.set(channel_id)
         self._save_settings()
         self._append_log(
-            self.settings_log,
-            f"Extracted from Discord link -> Guild ID: {guild_id or '(DM)'}, Channel ID: {channel_id}"
-            + (f", Thread ID: {thread_id}" if thread_id else ""),
+            self.telemetry_log,
+            f"Extracted Discord channel {channel_id}",
+            verbose_msg=(
+                f"Extracted from Discord link -> Guild ID: {guild_id or '(DM)'}, Channel ID: {channel_id}"
+                + (f", Thread ID: {thread_id}" if thread_id else "")
+            ),
         )
 
     def _generate_bot_invite_ui(self) -> None:
@@ -1647,7 +2557,7 @@ class DisbottApp(tk.Tk):
                     self.clipboard_clear()
                     self.clipboard_append(url)
                     self.update()
-                    self._append_log(self.settings_log, f"Bot Invite URL for {bot_name} copied: {url}")
+                    self._append_log(self.telemetry_log, f"Bot Invite URL for {bot_name} copied.")
                     if messagebox.askyesno(
                         "Bot Invite Link Copied",
                         f"Bot verified as: {bot_name}\n\n"
@@ -1659,7 +2569,7 @@ class DisbottApp(tk.Tk):
                 self._safe_after(_show)
             except DisbottError as exc:
                 code, report = exc.code, exc.format_report()
-                self._append_log(self.settings_log, report)
+                self._append_log(self.telemetry_log, report)
                 self._safe_after(lambda c=code, r=report: messagebox.showerror(c, r))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1672,7 +2582,7 @@ class DisbottApp(tk.Tk):
                 "Enter your Discord Bot Token first (or click 'Bot & IDs Setup Guide' for instructions).",
             )
             return
-        self._append_log(self.settings_log, "Discovering Discord servers and Forum channels...")
+        self._append_log(self.telemetry_log, "Discovering Discord servers and Forum channels...")
 
         def _worker() -> None:
             try:
@@ -1681,7 +2591,7 @@ class DisbottApp(tk.Tk):
                 self._safe_after(lambda d=info: self._show_channel_picker_dialog(d))
             except DisbottError as exc:
                 code, report = exc.code, exc.format_report()
-                self._append_log(self.settings_log, report)
+                self._append_log(self.telemetry_log, report)
                 self._safe_after(lambda c=code, r=report: messagebox.showerror(c, r))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1743,8 +2653,9 @@ class DisbottApp(tk.Tk):
             self.var_channel_url.set(f"https://discord.com/channels/{vals[1]}/{vals[3]}")
             self._save_settings()
             self._append_log(
-                self.settings_log,
-                f"Selected {vals[0]} -> {vals[2]} (Guild={vals[1]}, Channel={vals[3]})",
+                self.telemetry_log,
+                f"Selected {vals[0]} -> {vals[2]}",
+                verbose_msg=f"Selected {vals[0]} -> {vals[2]} (Guild={vals[1]}, Channel={vals[3]})",
             )
             win.destroy()
 
@@ -1822,6 +2733,7 @@ class DisbottApp(tk.Tk):
     def _show_paste_guide(self) -> None:
         self._show_guide_dialog("Discord Web Console Auto-Paste Guide", CONSOLE_PASTE_GUIDE)
 
+    # ------------------------------------------------------------------ Upload Bridge & Bot Lifecycle
     def _schedule_clipboard_clear(self, expected_text: str, delay_ms: int = 60000) -> None:
         self._last_copied_script = expected_text
         if self._clip_after_id is not None:
@@ -1850,22 +2762,18 @@ class DisbottApp(tk.Tk):
             manifest, manifest_path = self._resolve_upload_manifest_ui()
             if manifest is None or manifest_path is None:
                 return
-            try:
-                delay_ms = max(200, int(self.var_paste_delay.get().strip() or "1500"))
-            except ValueError:
-                delay_ms = 1500
             server = LocalUploadServer(
                 manifest,
                 manifest_path,
                 bot_data_dir=self.config_obj.resolved_bot_data_dir(),
                 skip_uploaded=bool(self.var_skip_uploaded.get()),
-                status_cb=lambda m: self._append_log(self.stage_log, m),
-                progress_cb=lambda p: self._safe_after(lambda val=p: self.stage_progress.configure(value=val)),
+                status_cb=lambda m: self._append_log(self.telemetry_log, m),
+                progress_cb=lambda p: self._safe_after(lambda val=p: self._set_stage_progress(val)),
             )
             port = server.start()
             self.upload_server = server
-            self._lbl_srv_dot.configure(fg=DARK_THEME["success"])
-            self._lbl_srv_status.configure(text=f"Paste Bridge: :{port}", fg=DARK_THEME["fg_primary"])
+            self._upload_port = port
+            self._refresh_telemetry_health()
             self.btn_auto_upload.configure(text="Stop Upload", style="Danger.TButton")
 
             def _wait_manual() -> None:
@@ -1882,7 +2790,11 @@ class DisbottApp(tk.Tk):
         self.clipboard_append(script)
         self.update()
         self._schedule_clipboard_clear(script, delay_ms=60000)
-        self._append_log(self.stage_log, "Copied Console paste JS script to clipboard (auto-clears in 60s).")
+        self._append_log(
+            self.telemetry_log,
+            "Copied Console paste JS script to clipboard (auto-clears in 60s).",
+            verbose_msg=f"Copied Console JS bridge script (127.0.0.1:{self._upload_port}, delay={delay_ms}ms).",
+        )
 
     def _on_bot_state_change(self, new_state: str) -> None:
         t = DARK_THEME
@@ -1893,19 +2805,19 @@ class DisbottApp(tk.Tk):
             if new_state == "STARTING":
                 self.btn_bot_toggle.configure(text="Starting Bot...", state="disabled", style="TButton")
                 self._lbl_bot_dot.configure(fg=t["warning"])
-                self._lbl_bot_status.configure(text="Tracker Bot: Starting...", fg=t["warning"])
+                self._lbl_bot_status.configure(text="Starting...", fg=t["warning"])
             elif new_state == "RUNNING":
                 self.btn_bot_toggle.configure(text="Stop Tracker Bot", state="normal", style="Danger.TButton")
                 self._lbl_bot_dot.configure(fg=t["success"])
-                self._lbl_bot_status.configure(text="Tracker Bot: Online", fg=t["fg_primary"])
+                self._lbl_bot_status.configure(text="Bot Online", fg=t["success"])
             elif new_state == "STOPPING":
                 self.btn_bot_toggle.configure(text="Stopping Bot...", state="disabled", style="TButton")
                 self._lbl_bot_dot.configure(fg=t["warning"])
-                self._lbl_bot_status.configure(text="Tracker Bot: Stopping...", fg=t["warning"])
+                self._lbl_bot_status.configure(text="Stopping...", fg=t["warning"])
             else:
                 self.btn_bot_toggle.configure(text="Start Tracker Bot", state="normal", style="Success.TButton")
                 self._lbl_bot_dot.configure(fg=t["fg_muted"])
-                self._lbl_bot_status.configure(text="Tracker Bot: Offline", fg=t["fg_secondary"])
+                self._lbl_bot_status.configure(text="Bot Offline", fg=t["fg_secondary"])
                 if self.bot_runner.last_error:
                     messagebox.showerror("Tracker Bot Error", self.bot_runner.last_error)
 
@@ -1914,16 +2826,16 @@ class DisbottApp(tk.Tk):
     def _toggle_bot(self) -> None:
         if self.bot_runner.is_active:
             self._on_bot_state_change("STOPPING")
-            self._append_log(self.settings_log, "[Bot] Closing Discord gateway connection...")
+            self._append_log(self.telemetry_log, "[Bot] Closing Discord gateway connection...")
 
             def _stop_worker() -> None:
                 stopped = self.bot_runner.stop(
                     timeout=8.0,
-                    status_cb=lambda m: self._append_log(self.settings_log, m),
+                    status_cb=lambda m: self._append_log(self.telemetry_log, m),
                     state_cb=self._on_bot_state_change,
                 )
                 if not stopped:
-                    self._append_log(self.settings_log, "[Bot] Warning: gateway close timed out.")
+                    self._append_log(self.telemetry_log, "[Bot] Warning: gateway close timed out.")
                     self._on_bot_state_change("STOPPED")
 
             threading.Thread(target=_stop_worker, daemon=True).start()
@@ -1937,26 +2849,27 @@ class DisbottApp(tk.Tk):
         try:
             self.bot_runner.start(
                 self.config_obj,
-                status_cb=lambda m: self._append_log(self.settings_log, m),
+                status_cb=lambda m: self._append_log(self.telemetry_log, m),
                 state_cb=self._on_bot_state_change,
             )
-            self._append_log(self.settings_log, "[Bot] Connecting to Discord gateway...")
+            self._append_log(self.telemetry_log, "[Bot] Connecting to Discord gateway...")
         except DisbottError as exc:
-            self._append_log(self.settings_log, exc.format_report())
+            self._append_log(self.telemetry_log, exc.format_report())
             messagebox.showerror(exc.code, exc.format_report())
 
     def _stop_upload_server(self) -> None:
-        t = DARK_THEME
         self.browser_runner.stop()
         if self.upload_server is not None:
             self.upload_server.stop()
             self.upload_server = None
+        self._upload_port = None
         if hasattr(self, "btn_auto_upload"):
-            self.btn_auto_upload.configure(text="Start Automated Upload", style="Success.TButton")
-        if hasattr(self, "_lbl_srv_dot"):
-            self._lbl_srv_dot.configure(fg=t["fg_muted"])
-        if hasattr(self, "_lbl_srv_status"):
-            self._lbl_srv_status.configure(text="Paste Bridge: Idle", fg=t["fg_secondary"])
+            try:
+                if self.btn_auto_upload.winfo_exists():
+                    self.btn_auto_upload.configure(text="Start Automated Upload", style="Success.TButton")
+            except tk.TclError:
+                pass
+        self._refresh_telemetry_health()
 
     def _resolve_upload_manifest_ui(self) -> tuple[StagingManifest | None, Path | None]:
         manifest = self.last_staging_manifest
@@ -2010,10 +2923,9 @@ class DisbottApp(tk.Tk):
         return res["ok"]
 
     def _toggle_auto_upload(self) -> None:
-        t = DARK_THEME
         if self.upload_server is not None or self.browser_runner.is_running:
             self._stop_upload_server()
-            self._append_log(self.stage_log, "Stopped automated Discord upload.")
+            self._append_log(self.telemetry_log, "Stopped automated Discord upload.")
             return
 
         target_url = self.config_obj.resolved_discord_url()
@@ -2046,8 +2958,8 @@ class DisbottApp(tk.Tk):
                 manifest_path,
                 bot_data_dir=self.config_obj.resolved_bot_data_dir(),
                 skip_uploaded=bool(self.var_skip_uploaded.get()),
-                status_cb=lambda m: self._append_log(self.stage_log, m),
-                progress_cb=lambda p: self._safe_after(lambda val=p: self.stage_progress.configure(value=val)),
+                status_cb=lambda m: self._append_log(self.telemetry_log, m),
+                progress_cb=lambda p: self._safe_after(lambda val=p: self._set_stage_progress(val)),
             )
             port = server.start()
         except DisbottError as exc:
@@ -2055,13 +2967,20 @@ class DisbottApp(tk.Tk):
             return
 
         self.upload_server = server
-        self.stage_progress["value"] = 0
+        self._upload_port = port
+        self._set_stage_progress(0)
+        self.var_backup_progress_title.set(f"Uploading: {manifest.archive_filename}")
+        self.var_backup_progress_detail.set(
+            f"LocalUploadServer 127.0.0.1:{port} • Playwright Forum upload"
+            if self.ui_mode == "advanced"
+            else "Uploading chunks via Discord Web..."
+        )
         self.btn_auto_upload.configure(text="Stop Upload", style="Danger.TButton")
-        self._lbl_srv_dot.configure(fg=t["success"])
-        self._lbl_srv_status.configure(text=f"Paste Bridge: :{port}", fg=t["fg_primary"])
+        self._refresh_telemetry_health()
         self._append_log(
-            self.stage_log,
-            f"Starting agent-free Playwright upload to {safe_url} (bridge 127.0.0.1:{port})...",
+            self.telemetry_log,
+            f"Starting automated Discord Web upload for {manifest.archive_filename}...",
+            verbose_msg=f"LocalUploadServer listening on 127.0.0.1:{port} -> {safe_url}",
         )
 
         def _worker() -> None:
@@ -2071,21 +2990,24 @@ class DisbottApp(tk.Tk):
                     server,
                     safe_url,
                     delay_ms=delay_ms,
-                    status_cb=lambda m: self._append_log(self.stage_log, m),
+                    status_cb=lambda m: self._append_log(self.telemetry_log, m),
                     login_prompt_cb=self._prompt_discord_login_ui,
                 )
                 err = server.error_message
             except DisbottError as exc:
                 err = exc.format_report()
-                self._append_log(self.stage_log, err)
+                self._append_log(self.telemetry_log, err)
             except Exception as exc:
                 err = str(exc)
-                self._append_log(self.stage_log, f"Browser upload failed: {err}")
+                self._append_log(self.telemetry_log, f"Browser upload failed: {err}")
 
             def _finish() -> None:
                 if self.upload_server is server:
                     self._stop_upload_server()
-                if err:
+                if not err:
+                    self.var_backup_progress_title.set(f"Upload complete: {manifest.archive_filename}")
+                    self.var_backup_progress_detail.set("All chunks transmitted to Discord.")
+                else:
                     messagebox.showerror("Automated Upload Error", err)
 
             self._safe_after(_finish)
