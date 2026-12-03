@@ -53,6 +53,19 @@ from .theme import (
 from .uploader import LocalUploadServer, discover_staging_manifests, resolve_staging_manifest
 
 
+_MAX_LOG_LINES = 1000
+
+
+def _trim_text_lines(widget: tk.Text, max_lines: int = _MAX_LOG_LINES) -> None:
+    """Drop the oldest lines so a long-running log panel never grows without bound."""
+    try:
+        line_count = int(widget.index("end-1c").split(".")[0])
+        if line_count > max_lines:
+            widget.delete("1.0", f"{line_count - max_lines + 1}.0")
+    except (tk.TclError, ValueError):
+        pass
+
+
 class _NavRouter:
     """Lightweight tab router compatible with ttk.Notebook.select(tab_frame)."""
 
@@ -127,6 +140,7 @@ class DisbottApp(tk.Tk):
         self._auth_frame: tk.Frame | None = None
         self._dashboard_shell: tk.Frame | None = None
         self._nav_items: dict[tk.Widget, tk.Label] = {}
+        self._nav_bars: dict[tk.Widget, tk.Frame] = {}
         self._active_tab: tk.Widget | None = None
         self.ui_mode: str = "simplified"
         self._layout_mode: str = ""
@@ -411,6 +425,7 @@ class DisbottApp(tk.Tk):
             if hasattr(self, attr):
                 delattr(self, attr)
         self._nav_items.clear()
+        self._nav_bars.clear()
         self._active_tab = None
         self._layout_mode = ""
         self._logs_expanded = False
@@ -582,7 +597,7 @@ class DisbottApp(tk.Tk):
         tab_bar.pack(fill="x")
         self._tab_strip = WrapButtonBar(tab_bar, bg=t["bg_card"], hgap=6, vgap=6)
         self._tab_strip.pack(fill="x")
-        tk.Frame(self._workspace_card, bg=t["border"], height=1).pack(fill="x", pady=(8, 12))
+        tk.Frame(self._workspace_card, bg=t["border"], height=1).pack(fill="x", pady=(0, self._px(12)))
 
         self._content_host = ScrollableFrame(self._workspace_card, bg=t["bg_card"])
         self._content_host.pack(fill="both", expand=True)
@@ -628,33 +643,42 @@ class DisbottApp(tk.Tk):
         )
 
     def _add_workspace_tab(self, tab_frame: tk.Widget, label: str) -> None:
+        """Underline-style tab: text + 2px indicator bar (accent when selected)."""
         t = DARK_THEME
+        cell = tk.Frame(self._tab_strip, bg=t["bg_card"], cursor="hand2")
         btn = tk.Label(
-            self._tab_strip,
+            cell,
             text=label,
             bg=t["bg_card"],
             fg=t["fg_secondary"],
-            font=("Segoe UI", 9, "bold"),
-            padx=12,
-            pady=6,
+            font=("Segoe UI", 10, "bold"),
+            padx=self._px(12),
+            pady=self._px(6),
             cursor="hand2",
         )
+        btn.pack(fill="x")
+        bar = tk.Frame(cell, bg=t["bg_card"], height=max(2, self._px(2)))
+        bar.pack(fill="x")
         self._nav_items[tab_frame] = btn
+        self._nav_bars[tab_frame] = bar
 
         def _click(_e: tk.Event[tk.Misc]) -> None:
             self._select_tab(tab_frame)
 
         def _enter(_e: tk.Event[tk.Misc]) -> None:
             if self._active_tab is not tab_frame:
-                btn.configure(bg=t["bg_hover"], fg=t["fg_primary"])
+                btn.configure(fg=t["fg_primary"])
+                bar.configure(bg=t["border"])
 
         def _leave(_e: tk.Event[tk.Misc]) -> None:
             if self._active_tab is not tab_frame:
-                btn.configure(bg=t["bg_card"], fg=t["fg_secondary"])
+                btn.configure(fg=t["fg_secondary"])
+                bar.configure(bg=t["bg_card"])
 
-        btn.bind("<Button-1>", _click)
-        btn.bind("<Enter>", _enter)
-        btn.bind("<Leave>", _leave)
+        for w in (cell, btn, bar):
+            w.bind("<Button-1>", _click)
+        cell.bind("<Enter>", _enter)
+        cell.bind("<Leave>", _leave)
 
     def _select_tab(self, tab_frame: tk.Widget) -> None:
         t = DARK_THEME
@@ -664,10 +688,11 @@ class DisbottApp(tk.Tk):
         tab_frame.pack(fill="both", expand=True, padx=(0, 6))
 
         for tab, btn in self._nav_items.items():
-            if tab is tab_frame:
-                btn.configure(bg=t["accent"], fg="#ffffff")
-            else:
-                btn.configure(bg=t["bg_card"], fg=t["fg_secondary"])
+            selected = tab is tab_frame
+            btn.configure(fg=t["fg_primary"] if selected else t["fg_secondary"])
+            bar = self._nav_bars.get(tab)
+            if bar is not None:
+                bar.configure(bg=t["accent"] if selected else t["bg_card"])
 
         self._content_host.scroll_to_top()
         self._content_host.refresh()
@@ -1567,6 +1592,7 @@ class DisbottApp(tk.Tk):
                 tag = self._classify_log_tag(message)
                 widget.configure(state="normal")
                 widget.insert("end", message + "\n", tag)
+                _trim_text_lines(widget)
                 widget.see("end")
                 widget.configure(state="disabled")
                 return
@@ -1576,8 +1602,8 @@ class DisbottApp(tk.Tk):
             simple_line = f"[{ts}] {message}"
             adv_line = f"[{ts}] {verbose_msg or message}"
             self._log_entries.append((simple_line, tag, adv_line, verbose))
-            if len(self._log_entries) > 1000:
-                self._log_entries = self._log_entries[-1000:]
+            if len(self._log_entries) > _MAX_LOG_LINES + 200:
+                del self._log_entries[: len(self._log_entries) - _MAX_LOG_LINES]
 
             is_adv = self.ui_mode == "advanced"
             if verbose and not is_adv:
@@ -1586,6 +1612,7 @@ class DisbottApp(tk.Tk):
             target = self.telemetry_log if hasattr(self, "telemetry_log") else widget
             target.configure(state="normal")
             target.insert("end", line + "\n", tag)
+            _trim_text_lines(target)
             target.see("end")
             target.configure(state="disabled")
 

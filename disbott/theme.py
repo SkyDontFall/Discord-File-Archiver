@@ -129,7 +129,7 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         bordercolor=t["border"],
         lightcolor=t["bg_input"],
         darkcolor=t["bg_input"],
-        padding=(px(8), px(5)),
+        padding=(px(8), px(7)),
         relief="flat",
     )
     style.map(
@@ -225,13 +225,16 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         bordercolor=t["accent"],
         lightcolor=t["accent"],
         darkcolor=t["accent"],
-        borderwidth=0,
-        padding=(px(14), px(7)),
+        borderwidth=1,
+        padding=(px(14), px(6)),
         font=("Segoe UI", 9, "bold"),
     )
     style.map(
         "Accent.TButton",
         background=[("disabled", "#2c3259"), ("pressed", "#3c45a5"), ("active", t["accent_hover"])],
+        bordercolor=[("disabled", "#2c3259"), ("pressed", "#3c45a5"), ("active", t["accent_hover"])],
+        lightcolor=[("disabled", "#2c3259"), ("pressed", "#3c45a5"), ("active", t["accent_hover"])],
+        darkcolor=[("disabled", "#2c3259"), ("pressed", "#3c45a5"), ("active", t["accent_hover"])],
         foreground=[("disabled", t["fg_muted"])],
     )
 
@@ -241,13 +244,18 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         background=t["success"],
         foreground="#ffffff",
         bordercolor=t["success"],
-        borderwidth=0,
-        padding=(px(14), px(7)),
+        lightcolor=t["success"],
+        darkcolor=t["success"],
+        borderwidth=1,
+        padding=(px(14), px(6)),
         font=("Segoe UI", 9, "bold"),
     )
     style.map(
         "Success.TButton",
         background=[("disabled", "#1b442d"), ("pressed", "#197740"), ("active", t["success_hover"])],
+        bordercolor=[("disabled", "#1b442d"), ("pressed", "#197740"), ("active", t["success_hover"])],
+        lightcolor=[("disabled", "#1b442d"), ("pressed", "#197740"), ("active", t["success_hover"])],
+        darkcolor=[("disabled", "#1b442d"), ("pressed", "#197740"), ("active", t["success_hover"])],
         foreground=[("disabled", t["fg_muted"])],
     )
 
@@ -257,13 +265,18 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         background=t["danger"],
         foreground="#ffffff",
         bordercolor=t["danger"],
-        borderwidth=0,
-        padding=(px(14), px(7)),
+        lightcolor=t["danger"],
+        darkcolor=t["danger"],
+        borderwidth=1,
+        padding=(px(14), px(6)),
         font=("Segoe UI", 9, "bold"),
     )
     style.map(
         "Danger.TButton",
         background=[("disabled", "#4d1f23"), ("pressed", "#b9282c"), ("active", t["danger_hover"])],
+        bordercolor=[("disabled", "#4d1f23"), ("pressed", "#b9282c"), ("active", t["danger_hover"])],
+        lightcolor=[("disabled", "#4d1f23"), ("pressed", "#b9282c"), ("active", t["danger_hover"])],
+        darkcolor=[("disabled", "#4d1f23"), ("pressed", "#b9282c"), ("active", t["danger_hover"])],
         foreground=[("disabled", t["fg_muted"])],
     )
 
@@ -621,20 +634,28 @@ class WrapButtonBar(tk.Frame):
         self._last_width = avail
         self._last_count = len(children)
 
+        # Pass 1: split children into rows that fit the available width.
+        rows: list[list[tuple[tk.Misc, int, int]]] = [[]]
         x = 0
-        y = 0
-        row_h = 0
         for child in children:
             req_w = max(child.winfo_reqwidth(), 1)
             req_h = max(child.winfo_reqheight(), 1)
             if x > 0 and x + req_w > avail:
-                y += row_h + self._vgap
+                rows.append([])
                 x = 0
-                row_h = 0
-            child.place(x=x, y=y)
+            rows[-1].append((child, req_w, req_h))
             x += req_w + self._hgap
-            row_h = max(row_h, req_h)
-        self.configure(height=y + row_h + self._vgap)
+
+        # Pass 2: place each row, vertically centring shorter widgets (checkboxes next to entries).
+        y = 0
+        for row in rows:
+            row_h = max(h for _c, _w, h in row)
+            x = 0
+            for child, req_w, req_h in row:
+                child.place(x=x, y=y + (row_h - req_h) // 2)
+                x += req_w + self._hgap
+            y += row_h + self._vgap
+        self.configure(height=max(1, y - self._vgap))
 
 
 class ScrollableFrame(tk.Frame):
