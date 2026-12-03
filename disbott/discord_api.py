@@ -269,6 +269,34 @@ class DiscordRestClient:
         mid = _validate_snowflake(message_id, "message_id")
         return self._request_json("GET", f"/channels/{cid}/messages/{mid}")
 
+    def list_channel_messages(self, channel_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        """List recent messages in a Discord channel or thread (capped 1..100)."""
+        cid = _validate_snowflake(channel_id, "channel_id")
+        capped = min(max(1, int(limit)), 100)
+        data = self._request_json("GET", f"/channels/{cid}/messages?limit={capped}")
+        return list(data) if isinstance(data, list) else []
+
+    def list_forum_threads(self, guild_id: str, forum_channel_id: str) -> list[dict[str, Any]]:
+        """Return active and public archived threads belonging to forum_channel_id."""
+        gid = _validate_snowflake(guild_id, "guild_id")
+        fid = _validate_snowflake(forum_channel_id, "forum_channel_id")
+        seen: dict[str, dict[str, Any]] = {}
+        try:
+            active = self._request_json("GET", f"/guilds/{gid}/threads/active")
+            for th in (active or {}).get("threads", []):
+                if str(th.get("parent_id", "")) == fid and th.get("id"):
+                    seen[str(th["id"])] = th
+        except DiscordAPIError as exc:
+            _LOG.warning("Active thread listing failed for guild %s: %s", gid, exc)
+        try:
+            archived = self._request_json("GET", f"/channels/{fid}/threads/archived/public?limit=50")
+            for th in (archived or {}).get("threads", []):
+                if th.get("id"):
+                    seen[str(th["id"])] = th
+        except DiscordAPIError as exc:
+            _LOG.warning("Archived thread listing failed for forum %s: %s", fid, exc)
+        return list(seen.values())
+
     def resolve_attachment_url(
         self,
         channel_id: str,

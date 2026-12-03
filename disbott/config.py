@@ -104,6 +104,7 @@ class AppConfig:
     discord_channel_url: str = ""
     discord_bot_token: str = ""
     private_title_mode: bool = False
+    ui_mode: str = "simplified"
     idle_lock_minutes: int = 15
     lock_on_minimize: bool = False
     lock_on_session_lock: bool = True
@@ -145,6 +146,7 @@ class AppConfig:
         """Persist configuration to config.json, DPAPI-encrypting the bot token on Windows."""
         data = asdict(self)
         data.pop("base_dir", None)
+        data["ui_mode"] = "advanced" if str(self.ui_mode).strip().lower() == "advanced" else "simplified"
         token = data.pop("discord_bot_token", "")
         if token:
             register_secret(token)
@@ -186,6 +188,8 @@ class AppConfig:
                 f"https://discord.com/channels/{cfg.discord_guild_id}/{cfg.discord_channel_id}"
             )
         cfg.private_title_mode = bool(raw.get("private_title_mode", False))
+        raw_ui_mode = str(raw.get("ui_mode", "simplified")).strip().lower()
+        cfg.ui_mode = "advanced" if raw_ui_mode == "advanced" else "simplified"
         cfg.idle_lock_minutes = max(1, int(raw.get("idle_lock_minutes", 15)))
         cfg.lock_on_minimize = bool(raw.get("lock_on_minimize", False))
         cfg.lock_on_session_lock = bool(raw.get("lock_on_session_lock", True))
