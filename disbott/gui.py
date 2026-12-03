@@ -1831,8 +1831,9 @@ class DisbottApp(tk.Tk):
             self.var_backup_progress_pct.set(f"{val}%")
 
     def _start_staging(self) -> None:
-        src = Path(self.var_src_path.get().strip())
-        if not str(src) or not src.exists():
+        raw_src = self.var_src_path.get().strip()
+        src = Path(raw_src) if raw_src else None
+        if src is None or not src.exists():
             messagebox.showwarning("Missing Source", "Please choose an existing file or folder first.")
             return
         try:
