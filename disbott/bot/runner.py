@@ -8,7 +8,7 @@ import logging
 import os
 from pathlib import Path
 import threading
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 from ..config import AppConfig
 from ..exceptions import DiscordAuthError, DisbottError
@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .discord_bot import DisbottTrackerBot
 
 _LOG = logging.getLogger("disbott.bot.runner")
+_R = TypeVar("_R")
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -130,6 +131,28 @@ class BotRunner:
     @property
     def is_active(self) -> bool:
         return self.state in ("STARTING", "RUNNING", "STOPPING")
+
+    def call_with_store(self, fn: Callable[[Any], _R], *, timeout: float = 120.0) -> tuple[bool, _R | None]:
+        """Run fn(store) on the running bot's event loop under its lock.
+
+        The bot keeps tracker_state.json in memory and rewrites the whole file on every change,
+        so other writers must go through it or their updates are overwritten. Returns
+        (True, result) when the bot ran it, or (False, None) when no bot is running.
+        """
+        with self._lock:
+            loop = self._loop
+            client = self._client
+        store = getattr(client, "store", None)
+        bot_lock = getattr(client, "_lock", None)
+        if loop is None or store is None or bot_lock is None or not loop.is_running():
+            return False, None
+
+        async def _job() -> _R:
+            async with bot_lock:
+                return fn(store)
+
+        future = asyncio.run_coroutine_threadsafe(_job(), loop)
+        return True, future.result(timeout=timeout)
 
     def _set_state(
         self,

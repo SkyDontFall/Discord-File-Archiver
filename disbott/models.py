@@ -8,11 +8,14 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any
+import threading
+import time
+from typing import Any, Callable, TypeVar
 
 from .dpapi import protect_secret, unprotect_secret
 from .exceptions import ManifestError
 
+_T = TypeVar("_T")
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
@@ -44,13 +47,31 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+# On Windows, replacing or reading a file fails with PermissionError while another handle has it
+# open (e.g. the upload server polling tracker_state.json, or antivirus scanning a fresh write).
+# Those locks last milliseconds, so retry with backoff instead of losing the write/read.
+_WIN_LOCK_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 1.0, 1.0)
+
+
+def _retry_on_windows_lock(action: Callable[[], _T]) -> _T:
+    for delay in _WIN_LOCK_RETRY_DELAYS:
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(delay)
+    return action()
+
+
 def save_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    """Write JSON atomically using a temporary file and os.replace."""
+    """Write JSON atomically using a unique temporary file and os.replace (retried on Windows locks)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     text = json.dumps(payload, indent=2, ensure_ascii=False)
-    tmp_path.write_text(text, encoding="utf-8")
-    os.replace(tmp_path, path)
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        _retry_on_windows_lock(lambda: os.replace(tmp_path, path))
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def load_json_dict(path: Path) -> dict[str, Any]:
@@ -62,7 +83,7 @@ def load_json_dict(path: Path) -> dict[str, Any]:
             remediation="Verify the file path and ensure the manifest has been exported.",
         )
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_retry_on_windows_lock(lambda: path.read_text(encoding="utf-8")))
     except json.JSONDecodeError as exc:
         raise ManifestError(
             f"Corrupted JSON manifest '{path}': {exc}",

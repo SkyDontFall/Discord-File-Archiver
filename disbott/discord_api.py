@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
-from urllib.parse import quote
+from typing import Any, Iterator
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -18,6 +18,7 @@ from .exceptions import (
 from .logging_utils import register_secret
 from .retry import RetryPolicy, execute_with_retry
 
+_DISCORD_CDN_HOSTS = frozenset({"cdn.discordapp.com", "media.discordapp.net"})
 _LOG = logging.getLogger("disbott.discord_api")
 _BASE_URL = "https://discord.com/api/v10"
 
@@ -269,12 +270,38 @@ class DiscordRestClient:
         mid = _validate_snowflake(message_id, "message_id")
         return self._request_json("GET", f"/channels/{cid}/messages/{mid}")
 
-    def list_channel_messages(self, channel_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
-        """List recent messages in a Discord channel or thread (capped 1..100)."""
+    def list_channel_messages(
+        self,
+        channel_id: str,
+        *,
+        limit: int = 100,
+        before: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List messages in a Discord channel or thread (newest first, capped 1..100 per call)."""
         cid = _validate_snowflake(channel_id, "channel_id")
         capped = min(max(1, int(limit)), 100)
-        data = self._request_json("GET", f"/channels/{cid}/messages?limit={capped}")
+        path = f"/channels/{cid}/messages?limit={capped}"
+        if before:
+            path += f"&before={_validate_snowflake(before, 'before')}"
+        data = self._request_json("GET", path)
         return list(data) if isinstance(data, list) else []
+
+    def iter_channel_messages(self, channel_id: str, *, max_messages: int = 10_000) -> Iterator[dict[str, Any]]:
+        """Yield every message in a channel/thread (newest first), paging 100 at a time."""
+        before: str | None = None
+        yielded = 0
+        while yielded < max_messages:
+            page = self.list_channel_messages(channel_id, limit=100, before=before)
+            if not page:
+                return
+            for msg in page:
+                yield msg
+                yielded += 1
+            if len(page) < 100:
+                return
+            before = str(page[-1].get("id") or "")
+            if not before:
+                return
 
     def list_forum_threads(self, guild_id: str, forum_channel_id: str) -> list[dict[str, Any]]:
         """Return active and public archived threads belonging to forum_channel_id."""
@@ -288,14 +315,47 @@ class DiscordRestClient:
                     seen[str(th["id"])] = th
         except DiscordAPIError as exc:
             _LOG.warning("Active thread listing failed for guild %s: %s", gid, exc)
-        try:
-            archived = self._request_json("GET", f"/channels/{fid}/threads/archived/public?limit=50")
-            for th in (archived or {}).get("threads", []):
+        # Forum posts auto-archive after inactivity, so older backups live here. Page through all of them.
+        before: str | None = None
+        for _page in range(200):
+            path = f"/channels/{fid}/threads/archived/public?limit=100"
+            if before:
+                path += f"&before={quote(before, safe='')}"
+            try:
+                archived = self._request_json("GET", path) or {}
+            except DiscordAPIError as exc:
+                _LOG.warning("Archived thread listing failed for forum %s: %s", fid, exc)
+                break
+            threads = archived.get("threads", []) or []
+            for th in threads:
                 if th.get("id"):
                     seen[str(th["id"])] = th
-        except DiscordAPIError as exc:
-            _LOG.warning("Archived thread listing failed for forum %s: %s", fid, exc)
+            stamps = [
+                str((th.get("thread_metadata") or {}).get("archive_timestamp") or "")
+                for th in threads
+            ]
+            stamps = [st for st in stamps if st]
+            if not archived.get("has_more") or not stamps or min(stamps) == before:
+                break
+            before = min(stamps)
         return list(seen.values())
+
+    def fetch_attachment_bytes(self, url: str, *, max_bytes: int = 5 * 1024 * 1024) -> bytes:
+        """Download a small Discord attachment (e.g. a .staging.json) from the Discord CDN."""
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in _DISCORD_CDN_HOSTS:
+            raise DiscordAPIError(f"Refusing non-Discord attachment URL host: {parsed.hostname}", retryable=False)
+        try:
+            with requests.get(url, stream=True, timeout=self.timeout) as resp:
+                resp.raise_for_status()
+                buf = bytearray()
+                for block in resp.iter_content(chunk_size=64 * 1024):
+                    buf.extend(block)
+                    if len(buf) > max_bytes:
+                        raise DiscordAPIError("Attachment is larger than expected; skipping.", retryable=False)
+                return bytes(buf)
+        except requests.RequestException as exc:
+            raise DiscordAPIError(f"Failed to download attachment: {exc}", retryable=True) from exc
 
     def resolve_attachment_url(
         self,
