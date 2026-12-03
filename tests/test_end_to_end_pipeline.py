@@ -61,6 +61,13 @@ class FakeBitwarden:
         self.items[item_id] = item
         return item
 
+    def archive_item_exists(self, archive_filename: str) -> bool:
+        target = archive_filename.lower()
+        return any(
+            item["login"]["username"].lower() == target or item["name"].lower() == target
+            for item in self.items.values()
+        )
+
     def update_item_notes(self, item_id: str, notes: str) -> dict[str, Any]:
         self.items[item_id]["notes"] = notes
         return self.items[item_id]

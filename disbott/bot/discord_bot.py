@@ -142,10 +142,21 @@ class DisbottTrackerBot(discord.Client):
                     staging = StagingManifest.from_dict(json.loads(raw_bytes.decode("utf-8")))
                     existing = self.store.archives.get(staging.archive_name.lower())
                     if existing is not None and existing.expected_chunks:
-                        _LOG.warning(
-                            "Ignoring duplicate staging manifest upload for '%s' (already registered).",
-                            staging.archive_name,
-                        )
+                        if (
+                            staging.bitwarden_item_id
+                            and existing.bitwarden_item_id
+                            and staging.bitwarden_item_id != existing.bitwarden_item_id
+                        ):
+                            _LOG.error(
+                                "Staging manifest for '%s' belongs to a DIFFERENT backup than the one already "
+                                "tracked under that name; ignoring it. Re-stage the source to get a unique name.",
+                                staging.archive_name,
+                            )
+                        else:
+                            _LOG.warning(
+                                "Ignoring duplicate staging manifest upload for '%s' (already registered).",
+                                staging.archive_name,
+                            )
                         continue
                     self.store.register_staging_manifest(
                         staging,
