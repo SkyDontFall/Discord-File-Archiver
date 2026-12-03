@@ -1,0 +1,38 @@
+# Python / Virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# Runtime & Local State (may contain encrypted tokens, auth, or session data)
+config.json
+auth.json
+bot_data/
+browser_profile/
+logs/
+*.log
+staging/
+restore/
+scratch/
+
+# Backup Archives & Manifests
+*.staging.json
+*.index.json
+*.7z
+*.7z.*
+
+# Secrets & Environment
+.env
+.env.*
+*.key
+*.pem
+
+# OS / Editor
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/

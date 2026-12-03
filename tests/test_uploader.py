@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+import requests
+
+from disbott.bot.tracker import ArchiveTrackerStore
+from disbott.models import StagingChunk, StagingManifest
+from disbott.uploader import (
+    LocalUploadServer,
+    discover_staging_manifests,
+    generate_discord_paste_script,
+    resolve_staging_manifest,
+)
+
+_NODE = shutil.which("node")
+_JS_HARNESS = Path(__file__).parent / "test_uploader_js_dom.mjs"
+
+
+def _create_sample_staging(tmp_path: Path) -> tuple[StagingManifest, Path]:
+    job_dir = tmp_path / "staging" / "demo"
+    job_dir.mkdir(parents=True)
+
+    c1 = job_dir / "demo.7z.001"
+    c2 = job_dir / "demo.7z.002"
+    c1.write_bytes(b"chunk-one-bytes")
+    c2.write_bytes(b"chunk-two-bytes")
+
+    manifest = StagingManifest(
+        archive_name="demo",
+        archive_filename="demo.7z",
+        original_name="source.bin",
+        original_size=30,
+        original_sha256=None,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=2,
+        bitwarden_item_name="demo.7z",
+        bitwarden_item_id="bw-demo-1",
+        staging_dir=str(job_dir),
+        chunks=[
+            StagingChunk(index=1, filename="demo.7z.001", size=c1.stat().st_size, sha256="a" * 64),
+            StagingChunk(index=2, filename="demo.7z.002", size=c2.stat().st_size, sha256="b" * 64),
+        ],
+    )
+    manifest_path = job_dir / "demo.staging.json"
+    manifest.save(manifest_path)
+    return manifest, manifest_path
+
+
+def test_resolve_and_discover_staging_manifests(tmp_path: Path) -> None:
+    manifest, manifest_path = _create_sample_staging(tmp_path)
+    loaded, resolved_path = resolve_staging_manifest(manifest_path.parent)
+    assert resolved_path == manifest_path
+    assert loaded.archive_filename == manifest.archive_filename
+
+    discovered = discover_staging_manifests(tmp_path / "staging")
+    assert len(discovered) == 1
+    assert discovered[0][1] == manifest_path
+
+
+def test_generate_discord_paste_script_contains_owo_paste_and_real_upload_checks() -> None:
+    script = generate_discord_paste_script(port=45678, token="tok_abc", delay_ms=1200)
+    assert '[data-slate-editor="true"][data-slate-node="value"][role="textbox"]:not([aria-label*="Search" i])' in script
+    assert "new DataTransfer()" in script
+    assert "new ClipboardEvent('paste'" in script
+    assert "new KeyboardEvent('keydown'" in script
+    assert "isMessageStillUploading" in script
+    assert "detectDiscordError" in script
+    assert "showDirectoryPicker" in script
+    assert "/bot-confirm" in script
+
+
+def test_local_upload_server_manifest_skip_uploaded_and_bot_confirm(tmp_path: Path) -> None:
+    manifest, manifest_path = _create_sample_staging(tmp_path)
+    bot_data = tmp_path / "bot_data"
+    store = ArchiveTrackerStore(bot_data / "tracker_state.json")
+    store.register_staging_manifest(manifest, guild_id="1", channel_id="2")
+    store.record_uploaded_attachment(
+        filename="demo.7z.001",
+        size=manifest.chunks[0].size,
+        message_id="msg-1",
+        channel_id="2",
+        guild_id="1",
+        attachment_url="https://cdn.example/1",
+    )
+
+    events: list[str] = []
+    progress_vals: list[float] = []
+    server = LocalUploadServer(
+        manifest,
+        manifest_path,
+        bot_data_dir=bot_data,
+        skip_uploaded=True,
+        status_cb=events.append,
+        progress_cb=progress_vals.append,
+    )
+    port = server.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        hdrs = {"Origin": "https://discord.com"}
+        assert requests.get(f"{base}/manifest", headers=hdrs, timeout=5).status_code == 403
+        assert requests.get(f"{base}/manifest", params={"token": server.token}, timeout=5).status_code == 403
+
+        opt = requests.options(f"{base}/manifest", headers=hdrs, timeout=5)
+        assert opt.status_code == 204
+        assert opt.headers.get("Access-Control-Allow-Private-Network") == "true"
+
+        res = requests.get(f"{base}/manifest", params={"token": server.token}, headers=hdrs, timeout=5)
+        assert res.status_code == 200
+        body = res.json()
+        assert body["thread_id"] == "2"
+        assert body["resume_url"] == "https://discord.com/channels/1/2"
+        files = body["files"]
+        assert [(f["name"], f["already_uploaded"]) for f in files] == [
+            ("demo.staging.json", True),
+            ("demo.7z.001", True),
+            ("demo.7z.002", False),
+        ]
+
+        c1 = requests.get(
+            f"{base}/bot-confirm",
+            params={"token": server.token, "filename": "demo.7z.001"},
+            headers=hdrs,
+            timeout=5,
+        ).json()
+        c2 = requests.get(
+            f"{base}/bot-confirm",
+            params={"token": server.token, "filename": "demo.7z.002"},
+            headers=hdrs,
+            timeout=5,
+        ).json()
+        assert c1["confirmed"] is True
+        assert c2["confirmed"] is False
+
+        f_res = requests.get(f"{base}/files/demo.7z.002", params={"token": server.token}, headers=hdrs, timeout=5)
+        assert f_res.status_code == 200
+        assert f_res.content == b"chunk-two-bytes"
+        assert requests.get(f"{base}/files/../secret.txt", params={"token": server.token}, headers=hdrs, timeout=5).status_code == 404
+    finally:
+        server.stop()
+
+
+@pytest.mark.skipif(_NODE is None, reason="Node.js is not installed")
+def test_js_paste_script_dom_lifecycle_waits_for_real_upload_completion(tmp_path: Path) -> None:
+    manifest, manifest_path = _create_sample_staging(tmp_path)
+    bot_data = tmp_path / "bot_data"
+    store = ArchiveTrackerStore(bot_data / "tracker_state.json")
+    store.register_staging_manifest(manifest, guild_id="1", channel_id="2")
+    # Mark chunk 001 uploaded so resume skips 001 + .staging.json and sends only 002 (or test 2 files)
+    # Leave all 3 files pending to verify sequential completion waiting across multiple files!
+    events: list[str] = []
+    server = LocalUploadServer(
+        manifest,
+        manifest_path,
+        skip_uploaded=False,
+        status_cb=events.append,
+    )
+    server.start()
+    try:
+        js_file = tmp_path / "paste.js"
+        js_file.write_text(server.build_paste_script(delay_ms=50), encoding="utf-8")
+
+        proc = subprocess.run(
+            [_NODE, str(_JS_HARNESS), str(js_file), "upload_success"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"Node harness failed: {proc.stderr}\n{proc.stdout}"
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert out["ok"] is True
+        assert len(out["uploadTimings"]) == 3
+        # Each file must wait >= 200ms while fake Discord message progressbar is active!
+        assert all(t["elapsedMs"] >= 180 for t in out["uploadTimings"])
+        assert server.done_event.wait(timeout=2)
+        assert server.error_message is None
+        assert any("Verified sent (3/3): demo.7z.002" in e for e in events)
+    finally:
+        server.stop()
+
+
+@pytest.mark.skipif(_NODE is None, reason="Node.js is not installed")
+def test_js_paste_script_detects_discord_size_error_modal_and_hud_stop(tmp_path: Path) -> None:
+    manifest, manifest_path = _create_sample_staging(tmp_path)
+
+    # 1. Size error modal aborts cleanly and notifies Python
+    server1 = LocalUploadServer(manifest, manifest_path, skip_uploaded=False)
+    server1.start()
+    try:
+        js1 = tmp_path / "paste_err.js"
+        js1.write_text(server1.build_paste_script(delay_ms=50), encoding="utf-8")
+        proc1 = subprocess.run(
+            [_NODE, str(_JS_HARNESS), str(js1), "error_modal"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert proc1.returncode == 0, proc1.stderr
+        assert server1.done_event.wait(timeout=2)
+        assert server1.error_message is not None and "too powerful" in server1.error_message
+    finally:
+        server1.stop()
+
+    # 2. HUD Stop button aborts active upload cleanly and notifies Python
+    server2 = LocalUploadServer(manifest, manifest_path, skip_uploaded=False)
+    server2.start()
+    try:
+        js2 = tmp_path / "paste_stop.js"
+        js2.write_text(server2.build_paste_script(delay_ms=50), encoding="utf-8")
+        proc2 = subprocess.run(
+            [_NODE, str(_JS_HARNESS), str(js2), "hud_stop"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert proc2.returncode == 0, proc2.stderr
+        assert server2.done_event.wait(timeout=2)
+        assert server2.stopped_by_user is True
+    finally:
+        server2.stop()
+
+
+@pytest.mark.skipif(_NODE is None, reason="Node.js is not installed")
+def test_js_paste_script_creates_forum_post_and_uploads_inside_thread(tmp_path: Path) -> None:
+    manifest, manifest_path = _create_sample_staging(tmp_path)
+    server = LocalUploadServer(manifest, manifest_path, skip_uploaded=False)
+    server.start()
+    try:
+        js_file = tmp_path / "paste_forum.js"
+        js_file.write_text(server.build_paste_script(delay_ms=50), encoding="utf-8")
+
+        proc = subprocess.run(
+            [_NODE, str(_JS_HARNESS), str(js_file), "forum_post"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"Node harness failed: {proc.stderr}\n{proc.stdout}"
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert out["ok"] is True
+        assert out["forumTitle"] == "source.bin"
+        assert len(out["uploadTimings"]) == 3
+        assert server.done_event.wait(timeout=2)
+        assert server.error_message is None
+    finally:
+        server.stop()

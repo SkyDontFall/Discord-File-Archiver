@@ -1,0 +1,289 @@
+"""Phase 1 orchestrator: Bitwarden secret -> 7-Zip split encryption -> verify -> staging manifest."""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+import re
+import secrets
+import shutil
+import sys
+from typing import Callable
+
+from .bitwarden import BitwardenClient
+from .config import AppConfig
+from .dpapi import protect_secret, unprotect_secret
+from .exceptions import ArchiveIntegrityError, DisbottError, SevenZipError
+from .hashing import compute_directory_size, compute_sha256, format_bytes
+from .models import StagingChunk, StagingManifest, save_json_atomic, utc_now_iso
+from .preflight import check_disk_space
+from .retry import RetryPolicy, execute_with_retry
+from .sevenzip import SevenZipClient
+
+_LOG = logging.getLogger("disbott.staging")
+
+
+def sanitize_archive_name(name: str) -> str:
+    """Normalize an archive base name so it matches Discord CDN filenames (spaces -> '_')."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\s]+', "_", name.strip())
+    cleaned = re.sub(r"_+", "_", cleaned)
+    cleaned = re.sub(r"\.7z$", "", cleaned, flags=re.IGNORECASE).strip(" ._")
+    return cleaned or "DisbottArchive"
+
+
+def _record_private_title_mapping(bot_data_dir: Path, archive_name: str, real_name: str) -> None:
+    """Persist local DPAPI-protected obfuscated-to-real archive title mapping."""
+    map_path = bot_data_dir / "private_titles.json"
+    mapping: dict[str, str] = {}
+    if map_path.is_file():
+        try:
+            raw = json.loads(map_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and "dpapi_titles" in raw:
+                mapping = json.loads(unprotect_secret(str(raw["dpapi_titles"])))
+            elif isinstance(raw, dict):
+                mapping = {str(k): str(v) for k, v in raw.items()}
+        except Exception:
+            mapping = {}
+    mapping[archive_name] = real_name
+    if sys.platform == "win32":
+        payload = {"protected": "dpapi", "dpapi_titles": protect_secret(json.dumps(mapping, ensure_ascii=False))}
+    else:
+        payload = mapping
+    save_json_atomic(map_path, payload)
+
+
+def prepare_and_stage(
+    source_path: Path,
+    config: AppConfig,
+    *,
+    archive_name: str | None = None,
+    private_title_mode: bool | None = None,
+    bw_client: BitwardenClient | None = None,
+    sz_client: SevenZipClient | None = None,
+    volume_spec: str | None = None,
+    status_cb: Callable[[str], None] | None = None,
+    progress_cb: Callable[[int], None] | None = None,
+) -> tuple[StagingManifest, Path]:
+    """
+    Encrypt and split source_path into staging chunks with Bitwarden credential backup.
+
+    Sequence:
+    1. Validate source existence and pre-flight disk space (>= 1.25x source size).
+    2. Ensure Bitwarden is unlocked, generate a password, and store the vault item
+       with username = '<archive_name>.7z'.
+    3. Run 7-Zip encryption with -mhe=on and -v{chunk_size_mb}m via stdin password.
+    4. Verify archive integrity via '7z t' (with retry on transient errors, rollback on fatal).
+    5. Compute SHA-256 of source (if single file) and every generated chunk.
+    6. Write '<archive_name>.staging.json' and update Bitwarden item notes with metadata.
+    """
+    def emit(msg: str) -> None:
+        _LOG.info(msg)
+        if status_cb is not None:
+            status_cb(msg)
+
+    if not source_path.exists():
+        raise SevenZipError(
+            f"Source path does not exist: {source_path}",
+            code="ERR_SOURCE_MISSING",
+            remediation="Select an existing file or folder to encrypt.",
+        )
+
+    use_private_title = config.private_title_mode if private_title_mode is None else bool(private_title_mode)
+    if use_private_title:
+        base_name = f"vault_{secrets.token_hex(6)}"
+        public_original_name = base_name
+    else:
+        base_name = sanitize_archive_name(archive_name or source_path.stem)
+        public_original_name = source_path.name
+    archive_filename = f"{base_name}.7z"
+    job_staging_dir = config.resolved_staging_dir() / base_name
+    archive_base_path = job_staging_dir / archive_filename
+    manifest_path = job_staging_dir / f"{base_name}.staging.json"
+
+    is_dir = source_path.is_dir()
+    source_size = compute_directory_size(source_path)
+
+    log_label = base_name if use_private_title else source_path.name
+    emit(f"Pre-flight: Checking disk space for {log_label} ({format_bytes(source_size)})...")
+    check_disk_space(config.resolved_staging_dir(), source_size, safety_factor=1.25)
+
+    sz = sz_client or SevenZipClient(config.resolve_sevenzip())
+    bw = bw_client or BitwardenClient(config.resolve_bitwarden())
+    bw.ensure_unlocked()
+
+    emit("Bitwarden: Generating encryption secret and creating vault entry...")
+    password = bw.generate_password(length=config.password_length)
+    initial_notes = (
+        f"Disbott Encrypted Archive\n"
+        f"Archive File: {archive_filename}\n"
+        f"Source Name: {source_path.name}\n"
+        f"Source Size: {source_size} bytes ({format_bytes(source_size)})\n"
+        f"Status: ENCRYPTING\n"
+        f"Created: {utc_now_iso()}\n"
+    )
+    bw_item = bw.create_archive_item(
+        archive_filename=archive_filename,
+        password=password,
+        notes=initial_notes,
+        item_name=archive_filename,
+    )
+    bw_item_id = str(bw_item.get("id", ""))
+
+    volumes: list[Path] = []
+    try:
+        emit(f"7-Zip: Encrypting & splitting into {volume_spec or f'{config.chunk_size_mb}m'} chunks...")
+
+        def _compress_and_verify() -> list[Path]:
+            created = sz.create_split_archive(
+                source_path=source_path,
+                archive_base_path=archive_base_path,
+                password=password,
+                volume_size_mb=config.chunk_size_mb,
+                compression_level=config.compression_level,
+                volume_spec=volume_spec,
+                progress_cb=progress_cb,
+            )
+            emit(f"7-Zip: Running integrity test (7z t) across {len(created)} volume(s)...")
+            sz.test_archive(created[0], password)
+            return created
+
+        volumes = execute_with_retry(
+            _compress_and_verify,
+            policy=RetryPolicy(max_attempts=2, base_delay=2.0),
+            operation_name="7z create & test",
+            should_retry=lambda e: isinstance(e, ArchiveIntegrityError) or (
+                isinstance(e, DisbottError) and e.retryable
+            ),
+        )
+    except Exception as exc:
+        emit(f"Encryption failed; cleaning up partial staging files and rolling back Bitwarden item...")
+        _cleanup_staging_dir(job_staging_dir)
+        if bw_item_id:
+            try:
+                bw.delete_item(bw_item_id)
+            except Exception as rollback_exc:
+                _LOG.error("Rollback deletion of Bitwarden item %s failed: %s", bw_item_id, rollback_exc)
+                try:
+                    bw.update_item_notes(
+                        bw_item_id,
+                        f"[FAILED_ENCRYPTION] {archive_filename}\nError: {exc}\n",
+                    )
+                except Exception:
+                    pass
+        raise
+
+    emit("Hashing: Computing SHA-256 checksums for staging chunks...")
+    original_sha256: str | None = None
+    if not is_dir:
+        original_sha256 = compute_sha256(source_path)
+
+    staging_chunks: list[StagingChunk] = []
+    for idx, vol in enumerate(volumes, start=1):
+        chunk_hash = compute_sha256(vol)
+        staging_chunks.append(
+            StagingChunk(
+                index=idx,
+                filename=vol.name,
+                size=vol.stat().st_size,
+                sha256=chunk_hash,
+            )
+        )
+
+    manifest = StagingManifest(
+        archive_name=base_name,
+        archive_filename=archive_filename,
+        original_name=public_original_name,
+        original_size=source_size,
+        original_sha256=original_sha256,
+        is_directory=is_dir,
+        chunk_size_mb=config.chunk_size_mb,
+        total_chunks=len(staging_chunks),
+        bitwarden_item_name=archive_filename,
+        bitwarden_item_id=bw_item_id or None,
+        staging_dir=str(job_staging_dir),
+        private_title=use_private_title,
+        chunks=staging_chunks,
+    )
+    manifest.save(manifest_path)
+    if use_private_title:
+        _record_private_title_mapping(config.resolved_bot_data_dir(), base_name, source_path.name)
+
+    final_notes = (
+        f"Disbott Encrypted Archive (VERIFIED)\n"
+        f"Archive File: {archive_filename}\n"
+        f"Source Name: {source_path.name}\n"
+        f"Source Size: {source_size} bytes ({format_bytes(source_size)})\n"
+        f"Source SHA-256: {original_sha256 or 'N/A (directory)'}\n"
+        f"Total Chunks: {len(staging_chunks)} ({config.chunk_size_mb} MB split)\n"
+        f"Staging Manifest: {manifest_path.name}\n"
+        f"Created: {manifest.created_at}\n"
+    )
+    if bw_item_id:
+        try:
+            bw.update_item_notes(bw_item_id, final_notes)
+        except Exception as exc:
+            _LOG.warning("Failed to update Bitwarden item notes after staging: %s", exc)
+
+    emit(f"Staging complete! {len(staging_chunks)} chunk(s) ready in {job_staging_dir}")
+    return manifest, manifest_path
+
+
+def _cleanup_staging_dir(job_dir: Path) -> None:
+    """Remove partial encrypted volumes when staging fails."""
+    if job_dir.exists():
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+
+def verify_staging_against_index(index: "IndexManifest", staging_root: Path) -> tuple[bool, list[str]]:
+    """Verify every staged chunk exists in an IndexManifest without gaps or size mismatches."""
+    from .models import IndexManifest
+
+    if not isinstance(index, IndexManifest):
+        raise TypeError("index must be an IndexManifest")
+
+    problems: list[str] = []
+    if not index.verified_complete:
+        problems.append("Index manifest is not marked verified_complete.")
+    if index.missing_indices:
+        missing_names = ", ".join(f"{index.archive_filename}.{i:03d}" for i in index.missing_indices)
+        problems.append(f"Missing segments on Discord: {missing_names}")
+
+    job_dir = staging_root / index.archive_name
+    indexed_by_name = {c.filename: c for c in index.chunks}
+    if job_dir.exists():
+        for entry in sorted(job_dir.iterdir()):
+            if entry.is_file() and entry.name.startswith(index.archive_filename + "."):
+                rec = indexed_by_name.get(entry.name)
+                if rec is None:
+                    problems.append(f"Staged file '{entry.name}' is missing from the Discord index.")
+                elif rec.size != entry.stat().st_size:
+                    problems.append(
+                        f"Size mismatch for '{entry.name}': local={entry.stat().st_size} vs discord={rec.size}"
+                    )
+                elif rec.status != "VERIFIED":
+                    problems.append(f"Chunk '{entry.name}' has non-verified status: {rec.status}")
+
+    return len(problems) == 0, problems
+
+
+def cleanup_verified_staging(index: "IndexManifest", staging_root: Path) -> Path:
+    """Safely delete local staging folder only after verifying 100% completeness against index."""
+    ok, problems = verify_staging_against_index(index, staging_root)
+    if not ok:
+        raise DisbottError(
+            "Refusing to delete staging files because Discord index verification failed:\n"
+            + "\n".join(f"- {p}" for p in problems),
+            code="ERR_STAGING_CLEANUP_BLOCKED",
+            remediation="Upload any missing or corrupted segments and re-export the index before cleaning staging.",
+        )
+    root_resolved = staging_root.resolve()
+    job_dir = (root_resolved / index.archive_name).resolve()
+    if job_dir == root_resolved or not job_dir.is_relative_to(root_resolved):
+        raise DisbottError(
+            f"Refusing to delete staging directory outside staging root: {job_dir}",
+            code="ERR_UNSAFE_PATH",
+        )
+    _cleanup_staging_dir(job_dir)
+    return job_dir
+

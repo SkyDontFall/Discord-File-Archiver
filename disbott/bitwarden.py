@@ -1,0 +1,355 @@
+"""Bitwarden CLI wrapper using BW_SESSION in process environment and Base64 stdin payloads."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import subprocess
+from typing import Any
+
+from .exceptions import BitwardenAuthError, BitwardenError, BitwardenSyncError, MissingDependencyError
+from .logging_utils import register_secret, scrub_text
+from .retry import RetryPolicy, execute_with_retry
+
+_LOG = logging.getLogger("disbott.bitwarden")
+_ITEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,127}$")
+
+
+def _validate_bw_item_id(item_id: str) -> str:
+    if not _ITEM_ID_RE.match(item_id):
+        raise BitwardenError(
+            f"Invalid Bitwarden item ID format: '{item_id}'",
+            code="ERR_BW_INVALID_ID",
+        )
+    return item_id
+
+
+@dataclass(frozen=True)
+class BitwardenStatus:
+    status: str  # "unauthenticated" | "locked" | "unlocked"
+    user_email: str | None = None
+    server_url: str | None = None
+
+
+class BitwardenClient:
+    """Wrapper around official Bitwarden CLI (bw.exe) for secret generation and storage."""
+
+    def __init__(self, exe_path: Path | None, session_key: str | None = None) -> None:
+        if exe_path is None or not exe_path.is_file():
+            raise MissingDependencyError(
+                "Bitwarden CLI (bw.exe) was not found.",
+                remediation=(
+                    "Install Bitwarden CLI via 'winget install Bitwarden.CLI' or place bw.exe "
+                    "in ./tools/bw.exe, then log in using 'bw login'."
+                ),
+            )
+        self.exe_path = exe_path
+        self.session_key = session_key or os.environ.get("BW_SESSION") or None
+        if self.session_key:
+            register_secret(self.session_key)
+
+    def _run_bw(
+        self,
+        args: list[str],
+        *,
+        stdin_text: str | None = None,
+        extra_env: dict[str, str] | None = None,
+        timeout: int = 45,
+    ) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        if self.session_key:
+            env["BW_SESSION"] = self.session_key
+        if extra_env:
+            env.update(extra_env)
+
+        if self.exe_path.suffix.lower() in (".cmd", ".bat"):
+            cmd = ["cmd.exe", "/c", str(self.exe_path), *args]
+        else:
+            cmd = [str(self.exe_path), *args]
+
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            return subprocess.run(
+                cmd,
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=timeout,
+                creationflags=creationflags,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise BitwardenSyncError(
+                f"Bitwarden CLI command timed out after {timeout}s.",
+                retryable=True,
+                remediation="Check internet connectivity and Bitwarden server availability.",
+            ) from exc
+
+    def status(self) -> BitwardenStatus:
+        """Query current Bitwarden CLI login and lock status."""
+        res = self._run_bw(["status"], timeout=20)
+        if res.returncode != 0:
+            raise BitwardenError(
+                f"Failed to query Bitwarden status: {scrub_text(res.stderr.strip())}",
+                remediation="Verify Bitwarden CLI installation by running 'bw --version'.",
+            )
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError as exc:
+            raise BitwardenError(
+                f"Unexpected non-JSON output from 'bw status': {res.stdout}",
+            ) from exc
+        return BitwardenStatus(
+            status=str(data.get("status", "unauthenticated")),
+            user_email=data.get("userEmail"),
+            server_url=data.get("serverUrl"),
+        )
+
+    def unlock(self, master_password: str) -> str:
+        """Unlock the Bitwarden vault using a transient env variable and store the session key."""
+        if not master_password:
+            raise BitwardenAuthError(
+                "Master password cannot be empty.",
+                remediation="Enter your Bitwarden master password.",
+            )
+        register_secret(master_password)
+        transient_env = {"BW_MASTER_PASS": master_password}
+        try:
+            res = self._run_bw(
+                ["unlock", "--passwordenv", "BW_MASTER_PASS", "--raw"],
+                extra_env=transient_env,
+                timeout=45,
+            )
+        finally:
+            transient_env.clear()
+        if res.returncode != 0:
+            err = scrub_text(res.stderr.strip() or res.stdout.strip())
+            raise BitwardenAuthError(
+                f"Bitwarden unlock failed: {err}",
+                remediation="Verify your master password and ensure you are logged in ('bw login').",
+            )
+        session = res.stdout.strip()
+        if not session:
+            raise BitwardenAuthError("Bitwarden unlock returned an empty session key.")
+        register_secret(session)
+        self.session_key = session
+        return session
+
+    def ensure_unlocked(self) -> BitwardenStatus:
+        """Assert the Bitwarden vault is logged in and unlocked before executing operations."""
+        st = self.status()
+        if st.status == "unauthenticated":
+            raise BitwardenAuthError(
+                "Bitwarden CLI is not logged in.",
+                remediation="Open a terminal and run 'bw login' before using Disbott.",
+            )
+        if st.status == "locked":
+            raise BitwardenAuthError(
+                "Bitwarden vault is locked.",
+                remediation="Unlock your vault in the Pre-flight/Settings tab or set BW_SESSION.",
+            )
+        return st
+
+    def sync(self) -> None:
+        """Synchronize the local Bitwarden vault with the server using retry policy."""
+        self.ensure_unlocked()
+
+        def _do_sync() -> None:
+            res = self._run_bw(["sync"], timeout=60)
+            if res.returncode != 0:
+                err = scrub_text(res.stderr.strip() or res.stdout.strip())
+                raise BitwardenSyncError(
+                    f"Bitwarden sync failed: {err}",
+                    retryable=True,
+                    remediation="Check network access and retry 'bw sync'.",
+                )
+
+        execute_with_retry(_do_sync, policy=RetryPolicy(max_attempts=3, base_delay=2.0), operation_name="bw sync")
+
+    def generate_password(self, length: int = 32) -> str:
+        """Generate a cryptographically strong password via Bitwarden CLI."""
+        safe_length = max(12, min(128, int(length)))
+        res = self._run_bw(
+            [
+                "generate",
+                "--length",
+                str(safe_length),
+                "--uppercase",
+                "--lowercase",
+                "--number",
+                "--special",
+            ],
+            timeout=20,
+        )
+        if res.returncode != 0:
+            err = scrub_text(res.stderr.strip() or res.stdout.strip())
+            raise BitwardenError(
+                f"Password generation failed: {err}",
+                remediation="Verify Bitwarden CLI is accessible and try again.",
+            )
+        password = res.stdout.strip()
+        if len(password) < 12:
+            raise BitwardenError("Generated password is unexpectedly short or empty.")
+        register_secret(password)
+        return password
+
+    def create_archive_item(
+        self,
+        archive_filename: str,
+        password: str,
+        notes: str,
+        *,
+        item_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Store output filename as login username and generated password in Bitwarden."""
+        self.ensure_unlocked()
+        register_secret(password)
+        target_name = item_name or archive_filename
+        payload = {
+            "organizationId": None,
+            "collectionIds": None,
+            "folderId": None,
+            "type": 1,
+            "name": target_name,
+            "notes": notes,
+            "favorite": False,
+            "login": {
+                "username": archive_filename,
+                "password": password,
+            },
+        }
+        encoded = self._encode_payload(payload)
+        res = self._run_bw(["create", "item"], stdin_text=encoded, timeout=45)
+        if res.returncode != 0:
+            err = scrub_text(res.stderr.strip() or res.stdout.strip())
+            raise BitwardenError(
+                f"Failed to create Bitwarden item '{target_name}': {err}",
+                remediation="Ensure vault is unlocked and synced, then retry.",
+            )
+        try:
+            created = json.loads(res.stdout)
+        except json.JSONDecodeError as exc:
+            raise BitwardenError(f"Invalid JSON returned by 'bw create item': {exc}") from exc
+
+        _LOG.info("Created Bitwarden item '%s' (id=%s)", target_name, created.get("id"))
+        self.sync()
+        return created
+
+    def update_item_notes(self, item_id: str, notes: str) -> dict[str, Any]:
+        """Update an existing Bitwarden item's notes field without altering credentials."""
+        self.ensure_unlocked()
+        safe_id = _validate_bw_item_id(item_id)
+        get_res = self._run_bw(["get", "item", safe_id], timeout=30)
+        if get_res.returncode != 0:
+            raise BitwardenError(
+                f"Failed to fetch Bitwarden item {safe_id} for update: {scrub_text(get_res.stderr.strip())}",
+            )
+        item = json.loads(get_res.stdout)
+        item["notes"] = notes
+        encoded = self._encode_payload(item)
+        edit_res = self._run_bw(["edit", "item", safe_id], stdin_text=encoded, timeout=45)
+        if edit_res.returncode != 0:
+            raise BitwardenError(
+                f"Failed to update Bitwarden item {safe_id}: {scrub_text(edit_res.stderr.strip())}",
+            )
+        updated = json.loads(edit_res.stdout)
+        self.sync()
+        return updated
+
+    def delete_item(self, item_id: str) -> None:
+        """Delete a Bitwarden item (used when rolling back failed staging jobs)."""
+        self.ensure_unlocked()
+        safe_id = _validate_bw_item_id(item_id)
+        res = self._run_bw(["delete", "item", safe_id], timeout=30)
+        if res.returncode != 0:
+            raise BitwardenError(
+                f"Failed to delete Bitwarden item {safe_id}: {scrub_text(res.stderr.strip())}",
+            )
+        self.sync()
+
+    def get_archive_credentials(
+        self,
+        archive_filename: str,
+        *,
+        item_name: str | None = None,
+        item_id: str | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """Look up the Bitwarden login item by exact ID or archive_filename and return (item, password)."""
+        self.ensure_unlocked()
+        if archive_filename.startswith("-"):
+            raise BitwardenError("Archive filename must not start with '-'.", code="ERR_BW_INVALID_QUERY")
+        # Best effort sync so items created on other devices are found
+        try:
+            self.sync()
+        except BitwardenSyncError as exc:
+            _LOG.warning("Pre-lookup Bitwarden sync failed, searching local cache: %s", exc)
+
+        if item_id:
+            safe_id = _validate_bw_item_id(item_id)
+            by_id = self._run_bw(["get", "item", safe_id], timeout=30)
+            if by_id.returncode == 0:
+                try:
+                    found = json.loads(by_id.stdout)
+                    pw = (found.get("login") or {}).get("password")
+                    if pw:
+                        register_secret(pw)
+                        return found, pw
+                except json.JSONDecodeError:
+                    pass
+            _LOG.warning("Exact Bitwarden item_id lookup (%s) failed; falling back to username search.", item_id)
+
+        search_term = archive_filename
+        res = self._run_bw(["list", "items", "--search", search_term], timeout=45)
+        if res.returncode != 0:
+            raise BitwardenError(
+                f"Bitwarden search failed for '{search_term}': {scrub_text(res.stderr.strip())}",
+            )
+        items = json.loads(res.stdout)
+
+        matches: list[dict[str, Any]] = []
+        for item in items:
+            login = item.get("login") or {}
+            username = login.get("username")
+            name = item.get("name")
+            if username == archive_filename or (item_name and name == item_name):
+                matches.append(item)
+
+        if not matches and item_name and item_name != archive_filename:
+            res2 = self._run_bw(["list", "items", "--search", item_name], timeout=45)
+            if res2.returncode == 0:
+                for item in json.loads(res2.stdout):
+                    login = item.get("login") or {}
+                    if item.get("name") == item_name or login.get("username") == archive_filename:
+                        matches.append(item)
+
+        if not matches:
+            raise BitwardenError(
+                f"No Bitwarden vault entry found for archive '{archive_filename}'.",
+                code="ERR_BW_ITEM_NOT_FOUND",
+                remediation=(
+                    f"Ensure a Login item exists in Bitwarden with Username '{archive_filename}' "
+                    "and run 'bw sync'."
+                ),
+            )
+
+        selected = matches[-1]
+        password = (selected.get("login") or {}).get("password")
+        if not password:
+            raise BitwardenError(
+                f"Bitwarden item '{selected.get('name')}' does not contain a password.",
+                code="ERR_BW_EMPTY_PASSWORD",
+            )
+        register_secret(password)
+        return selected, password
+
+    @staticmethod
+    def _encode_payload(payload: dict[str, Any]) -> str:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return base64.b64encode(raw).decode("ascii")
