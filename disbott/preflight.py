@@ -77,7 +77,7 @@ def run_preflight_checks(
                     "Bitwarden CLI",
                     False,
                     f"Vault status is '{st.status}' ({bw.exe_path})",
-                    "Unlock Bitwarden in Settings/Pre-flight or run 'bw login' / 'bw unlock'.",
+                    "Run 'bw login' / 'bw unlock --raw' in your terminal and provide BW_SESSION in Settings or your environment.",
                 )
             )
         else:

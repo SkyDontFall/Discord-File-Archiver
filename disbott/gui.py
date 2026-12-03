@@ -962,40 +962,51 @@ class DisbottApp(tk.Tk):
 
         self._safe_after(_write)
 
-    def _prompt_bw_master_password(self) -> str | None:
-        """Show a masked modal to read the Bitwarden master password and clear its StringVar immediately."""
+    def _prompt_bw_session_key(self) -> str | None:
+        """Show a masked modal instructing the user to unlock via Bitwarden CLI and paste BW_SESSION."""
         t = DARK_THEME
         win = tk.Toplevel(self)
-        win.title("Unlock Bitwarden Vault")
-        win.geometry("430x170")
+        win.title("Unlock Bitwarden Vault via CLI")
+        win.geometry("480x235")
         win.resizable(False, False)
         win.transient(self)
         win.grab_set()
         apply_dark_titlebar(win)
 
-        var_master = tk.StringVar()
+        var_session = tk.StringVar()
         result: dict[str, str | None] = {"value": None}
 
         body = ttk.Frame(win, padding=16)
         body.pack(fill="both", expand=True)
         ttk.Label(
             body,
-            text="Bitwarden vault is locked. Enter your Bitwarden Master Password:",
+            text=(
+                "Bitwarden vault is locked. Disbott never asks for or stores your "
+                "Bitwarden Master Password.\n\n"
+                "Please unlock your vault in PowerShell / Terminal using the Bitwarden CLI:\n"
+                "    bw unlock --raw\n\n"
+                "Then paste the BW_SESSION key below:"
+            ),
             style="Card.TLabel",
-            wraplength=390,
+            wraplength=440,
         ).pack(anchor="w", pady=(0, 10))
-        entry = ttk.Entry(body, textvariable=var_master, show="•")
+        entry = ttk.Entry(body, textvariable=var_session, show="•")
         entry.pack(fill="x", pady=(0, 12))
 
         def _ok(_e: tk.Event[tk.Misc] | None = None) -> None:
-            result["value"] = var_master.get()
-            var_master.set("")
+            result["value"] = var_session.get()
+            var_session.set("")
             win.destroy()
 
         def _cancel(_e: tk.Event[tk.Misc] | None = None) -> None:
             result["value"] = None
-            var_master.set("")
+            var_session.set("")
             win.destroy()
+
+        def _copy_cmd() -> None:
+            self.clipboard_clear()
+            self.clipboard_append("bw unlock --raw")
+            self.update()
 
         entry.bind("<Return>", _ok)
         win.bind("<Escape>", _cancel)
@@ -1003,7 +1014,8 @@ class DisbottApp(tk.Tk):
 
         bar = tk.Frame(body, bg=t["bg_app"])
         bar.pack(fill="x")
-        ttk.Button(bar, text="Unlock", command=_ok, style="Accent.TButton").pack(side="right")
+        ttk.Button(bar, text="Copy CLI Command", command=_copy_cmd).pack(side="left")
+        ttk.Button(bar, text="Verify Session", command=_ok, style="Accent.TButton").pack(side="right")
         ttk.Button(bar, text="Cancel", command=_cancel).pack(side="right", padx=(0, 8))
 
         try:
@@ -1011,7 +1023,7 @@ class DisbottApp(tk.Tk):
         except tk.TclError:
             pass
         self.wait_window(win)
-        var_master.set("")
+        var_session.set("")
         return result["value"]
 
     def _ensure_bw_unlocked_ui(self) -> BitwardenClient | None:
@@ -1024,13 +1036,13 @@ class DisbottApp(tk.Tk):
             )
             return None
         if st.status == "locked":
-            master = self._prompt_bw_master_password()
-            if not master:
+            session_key = self._prompt_bw_session_key()
+            if not session_key:
                 return None
             try:
-                bw.unlock(master)
+                bw.set_session_key(session_key)
             finally:
-                master = ""
+                session_key = ""
         self.bw_client = bw
         return bw
 

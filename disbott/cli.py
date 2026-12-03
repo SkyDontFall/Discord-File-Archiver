@@ -47,9 +47,17 @@ def _unlock_bw_interactively(config: AppConfig) -> BitwardenClient:
             remediation="Run 'bw login' in PowerShell first, then re-run Disbott.",
         )
     if st.status == "locked":
-        master = getpass("Bitwarden vault is locked. Enter Master Password: ")
-        bw.unlock(master)
-        _CONSOLE.print("[green]✔ Bitwarden vault unlocked for this session.[/green]")
+        _CONSOLE.print(
+            "[yellow]Bitwarden vault is locked.[/yellow] Disbott does not prompt for or use your "
+            "Bitwarden master password.\n"
+            "Unlock your vault using the Bitwarden CLI in another terminal:\n"
+            "  [bold cyan]bw unlock --raw[/bold cyan]\n"
+            "Or set BW_SESSION in your shell before running Disbott:\n"
+            "  [bold cyan]$env:BW_SESSION = (bw unlock --raw)[/bold cyan]"
+        )
+        session_key = getpass("Paste BW_SESSION key from 'bw unlock --raw': ")
+        bw.set_session_key(session_key)
+        _CONSOLE.print("[green]✔ Bitwarden session verified for this run.[/green]")
     return bw
 
 

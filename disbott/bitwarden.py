@@ -112,35 +112,21 @@ class BitwardenClient:
             server_url=data.get("serverUrl"),
         )
 
-    def unlock(self, master_password: str) -> str:
-        """Unlock the Bitwarden vault using a transient env variable and store the session key."""
-        if not master_password:
+    def set_session_key(self, session_key: str) -> BitwardenStatus:
+        """Store a user-supplied BW_SESSION key and verify the vault is unlocked."""
+        cleaned = session_key.strip()
+        if not cleaned:
             raise BitwardenAuthError(
-                "Master password cannot be empty.",
-                remediation="Enter your Bitwarden master password.",
+                "Bitwarden session key cannot be empty.",
+                remediation="Run 'bw unlock --raw' in your terminal and paste the BW_SESSION key.",
             )
-        register_secret(master_password)
-        transient_env = {"BW_MASTER_PASS": master_password}
+        register_secret(cleaned)
+        self.session_key = cleaned
         try:
-            res = self._run_bw(
-                ["unlock", "--passwordenv", "BW_MASTER_PASS", "--raw"],
-                extra_env=transient_env,
-                timeout=45,
-            )
-        finally:
-            transient_env.clear()
-        if res.returncode != 0:
-            err = scrub_text(res.stderr.strip() or res.stdout.strip())
-            raise BitwardenAuthError(
-                f"Bitwarden unlock failed: {err}",
-                remediation="Verify your master password and ensure you are logged in ('bw login').",
-            )
-        session = res.stdout.strip()
-        if not session:
-            raise BitwardenAuthError("Bitwarden unlock returned an empty session key.")
-        register_secret(session)
-        self.session_key = session
-        return session
+            return self.ensure_unlocked()
+        except Exception:
+            self.session_key = None
+            raise
 
     def ensure_unlocked(self) -> BitwardenStatus:
         """Assert the Bitwarden vault is logged in and unlocked before executing operations."""
@@ -153,7 +139,10 @@ class BitwardenClient:
         if st.status == "locked":
             raise BitwardenAuthError(
                 "Bitwarden vault is locked.",
-                remediation="Unlock your vault in the Pre-flight/Settings tab or set BW_SESSION.",
+                remediation=(
+                    "Unlock your vault with the Bitwarden CLI ('bw unlock --raw') and "
+                    "provide BW_SESSION in Settings or your environment."
+                ),
             )
         return st
 
