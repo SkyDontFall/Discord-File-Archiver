@@ -2770,7 +2770,11 @@ class DisbottApp(tk.Tk):
                 status_cb=lambda m: self._append_log(self.telemetry_log, m),
                 progress_cb=lambda p: self._safe_after(lambda val=p: self._set_stage_progress(val)),
             )
-            port = server.start()
+            try:
+                port = server.start()
+            except DisbottError as exc:
+                messagebox.showerror(exc.code, exc.format_report())
+                return
             self.upload_server = server
             self._upload_port = port
             self._refresh_telemetry_health()

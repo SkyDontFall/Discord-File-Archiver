@@ -263,6 +263,27 @@ class BitwardenClient:
             )
         self.sync()
 
+    def archive_item_exists(self, archive_filename: str) -> bool:
+        """Return True if any vault Login item already uses archive_filename as its username or name."""
+        self.ensure_unlocked()
+        if archive_filename.startswith("-"):
+            raise BitwardenError("Archive filename must not start with '-'.", code="ERR_BW_INVALID_QUERY")
+        try:
+            self.sync()
+        except BitwardenSyncError as exc:
+            _LOG.warning("Bitwarden sync before name check failed, checking local cache: %s", exc)
+        res = self._run_bw(["list", "items", "--search", archive_filename], timeout=45)
+        if res.returncode != 0:
+            raise BitwardenError(
+                f"Bitwarden search failed for '{archive_filename}': {scrub_text(res.stderr.strip())}",
+            )
+        target = archive_filename.lower()
+        for item in json.loads(res.stdout or "[]"):
+            username = str((item.get("login") or {}).get("username") or "").lower()
+            if username == target or str(item.get("name") or "").lower() == target:
+                return True
+        return False
+
     def get_archive_credentials(
         self,
         archive_filename: str,

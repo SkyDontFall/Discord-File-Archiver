@@ -181,6 +181,16 @@ class IndexChunk:
     status: str = "VERIFIED"  # VERIFIED | SIZE_MISMATCH | MISSING
 
 
+def _optional_non_negative_int(value: Any) -> int | None:
+    """Parse an optional byte count from JSON (older index files omit it)."""
+    if value is None:
+        return None
+    parsed = int(value)
+    if parsed < 0:
+        raise ValueError("Byte count must not be negative")
+    return parsed
+
+
 @dataclass
 class IndexManifest:
     """Exportable Discord index mapping all archive segments to Discord messages."""
@@ -194,6 +204,7 @@ class IndexManifest:
     channel_id: str
     original_name: str | None = None
     original_sha256: str | None = None
+    original_size: int | None = None
     chunk_size_mb: int = 950
     bitwarden_item_id: str | None = None
     chunks: list[IndexChunk] = field(default_factory=list)
@@ -230,6 +241,7 @@ class IndexManifest:
                 archive_filename=archive_filename,
                 original_name=original_name,
                 original_sha256=data.get("original_sha256"),
+                original_size=_optional_non_negative_int(data.get("original_size")),
                 chunk_size_mb=int(data.get("chunk_size_mb", 950)),
                 total_chunks=data.get("total_chunks"),
                 bitwarden_item_name=str(
