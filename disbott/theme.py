@@ -44,6 +44,25 @@ def enable_high_dpi() -> None:
         pass
 
 
+def ui_scale(widget: tk.Misc) -> float:
+    """Return the Windows display scale factor (1.0, 1.25, 1.5, ...) for pixel-based layout values.
+
+    Tk scales point-sized fonts with the monitor DPI, but raw pixel values (window geometry,
+    paddings, row heights, breakpoints) do not scale. Multiply those by this factor so layouts
+    keep their proportions at 125% / 150% / 200% Windows display scaling.
+    """
+    try:
+        dpi = float(widget.winfo_fpixels("1i"))
+    except tk.TclError:
+        return 1.0
+    return max(1.0, round((dpi / 96.0) * 4) / 4)
+
+
+def scaled(widget: tk.Misc, value: int | float) -> int:
+    """Scale a 96-DPI pixel value to the current display scale."""
+    return int(round(value * ui_scale(widget)))
+
+
 def apply_dark_titlebar(window: tk.Misc) -> None:
     """Apply Windows 10/11 immersive dark mode to the native window titlebar."""
     window.configure(bg=DARK_THEME["bg_app"])
@@ -73,6 +92,10 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
     t = DARK_THEME
     style = ttk.Style(root)
     style.theme_use("clam")
+    sc = ui_scale(root)
+
+    def px(value: int) -> int:
+        return int(round(value * sc))
 
     root.option_add("*Font", ("Segoe UI", 9))
     root.option_add("*TCombobox*Listbox.background", t["bg_input"])
@@ -104,14 +127,16 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         foreground=t["fg_primary"],
         insertcolor=t["fg_primary"],
         bordercolor=t["border"],
-        lightcolor=t["border_focus"],
-        darkcolor=t["border"],
-        padding=(8, 6),
+        lightcolor=t["bg_input"],
+        darkcolor=t["bg_input"],
+        padding=(px(8), px(7)),
         relief="flat",
     )
     style.map(
         "TEntry",
         bordercolor=[("focus", t["border_focus"]), ("!focus", t["border"])],
+        lightcolor=[("focus", t["border_focus"]), ("!focus", t["bg_input"])],
+        darkcolor=[("focus", t["border_focus"]), ("!focus", t["bg_input"])],
         fieldbackground=[("disabled", t["bg_sidebar"])],
         foreground=[("disabled", t["fg_muted"])],
     )
@@ -124,6 +149,8 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         indicatorbackground=t["bg_input"],
         indicatorforeground=t["accent"],
         focuscolor=t["bg_card"],
+        indicatorsize=px(13),
+        indicatormargin=(0, 0, px(6), 0),
         font=("Segoe UI", 9),
     )
     style.map(
@@ -140,6 +167,8 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         indicatorbackground=t["bg_card"],
         indicatorforeground=t["accent"],
         focuscolor=t["bg_input"],
+        indicatorsize=px(13),
+        indicatormargin=(0, 0, px(6), 0),
         font=("Segoe UI", 9),
     )
     style.map(
@@ -160,7 +189,7 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         focuscolor=t["border_focus"],
         borderwidth=1,
         relief="flat",
-        padding=(12, 6),
+        padding=(px(12), px(6)),
         font=("Segoe UI", 9),
     )
     style.map(
@@ -171,20 +200,20 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
 
     style.configure(
         "Compact.TButton",
-        background=t["bg_card"],
+        background=t["bg_hover"],
         foreground=t["fg_primary"],
         bordercolor=t["border"],
-        lightcolor=t["bg_card"],
-        darkcolor=t["bg_card"],
+        lightcolor=t["bg_hover"],
+        darkcolor=t["bg_hover"],
         focuscolor=t["border_focus"],
         borderwidth=1,
         relief="flat",
-        padding=(8, 2),
-        font=("Consolas", 8),
+        padding=(px(10), px(4)),
+        font=("Segoe UI", 9),
     )
     style.map(
         "Compact.TButton",
-        background=[("disabled", t["bg_sidebar"]), ("pressed", t["bg_active_nav"]), ("active", t["bg_hover"])],
+        background=[("disabled", t["bg_sidebar"]), ("pressed", t["bg_active_nav"]), ("active", "#323950")],
         foreground=[("disabled", t["fg_muted"])],
     )
 
@@ -196,13 +225,16 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         bordercolor=t["accent"],
         lightcolor=t["accent"],
         darkcolor=t["accent"],
-        borderwidth=0,
-        padding=(14, 7),
+        borderwidth=1,
+        padding=(px(14), px(6)),
         font=("Segoe UI", 9, "bold"),
     )
     style.map(
         "Accent.TButton",
         background=[("disabled", "#2c3259"), ("pressed", "#3c45a5"), ("active", t["accent_hover"])],
+        bordercolor=[("disabled", "#2c3259"), ("pressed", "#3c45a5"), ("active", t["accent_hover"])],
+        lightcolor=[("disabled", "#2c3259"), ("pressed", "#3c45a5"), ("active", t["accent_hover"])],
+        darkcolor=[("disabled", "#2c3259"), ("pressed", "#3c45a5"), ("active", t["accent_hover"])],
         foreground=[("disabled", t["fg_muted"])],
     )
 
@@ -212,13 +244,18 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         background=t["success"],
         foreground="#ffffff",
         bordercolor=t["success"],
-        borderwidth=0,
-        padding=(14, 7),
+        lightcolor=t["success"],
+        darkcolor=t["success"],
+        borderwidth=1,
+        padding=(px(14), px(6)),
         font=("Segoe UI", 9, "bold"),
     )
     style.map(
         "Success.TButton",
         background=[("disabled", "#1b442d"), ("pressed", "#197740"), ("active", t["success_hover"])],
+        bordercolor=[("disabled", "#1b442d"), ("pressed", "#197740"), ("active", t["success_hover"])],
+        lightcolor=[("disabled", "#1b442d"), ("pressed", "#197740"), ("active", t["success_hover"])],
+        darkcolor=[("disabled", "#1b442d"), ("pressed", "#197740"), ("active", t["success_hover"])],
         foreground=[("disabled", t["fg_muted"])],
     )
 
@@ -228,13 +265,18 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         background=t["danger"],
         foreground="#ffffff",
         bordercolor=t["danger"],
-        borderwidth=0,
-        padding=(14, 7),
+        lightcolor=t["danger"],
+        darkcolor=t["danger"],
+        borderwidth=1,
+        padding=(px(14), px(6)),
         font=("Segoe UI", 9, "bold"),
     )
     style.map(
         "Danger.TButton",
         background=[("disabled", "#4d1f23"), ("pressed", "#b9282c"), ("active", t["danger_hover"])],
+        bordercolor=[("disabled", "#4d1f23"), ("pressed", "#b9282c"), ("active", t["danger_hover"])],
+        lightcolor=[("disabled", "#4d1f23"), ("pressed", "#b9282c"), ("active", t["danger_hover"])],
+        darkcolor=[("disabled", "#4d1f23"), ("pressed", "#b9282c"), ("active", t["danger_hover"])],
         foreground=[("disabled", t["fg_muted"])],
     )
 
@@ -247,7 +289,7 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         bordercolor=t["border"],
         lightcolor=t["border"],
         darkcolor=t["border"],
-        rowheight=28,
+        rowheight=px(28),
         font=("Segoe UI", 9),
     )
     style.map(
@@ -263,7 +305,7 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         lightcolor=t["bg_header"],
         darkcolor=t["bg_header"],
         relief="flat",
-        padding=(8, 6),
+        padding=(px(8), px(6)),
         font=("Segoe UI", 9, "bold"),
     )
     style.map(
@@ -271,22 +313,34 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         background=[("active", t["bg_hover"])],
     )
 
-    # Scrollbars
+    # Scrollbars: slim arrowless thumb (no dated clam arrows/grip)
+    style.layout(
+        "Vertical.TScrollbar",
+        [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})],
+    )
+    style.layout(
+        "Horizontal.TScrollbar",
+        [("Horizontal.Scrollbar.trough", {"sticky": "we", "children": [("Horizontal.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})]})],
+    )
     for orient in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
         style.configure(
             orient,
             background=t["bg_hover"],
-            troughcolor=t["bg_input"],
-            bordercolor=t["bg_input"],
-            arrowcolor=t["fg_secondary"],
+            troughcolor=t["bg_card"],
+            bordercolor=t["bg_card"],
             lightcolor=t["bg_hover"],
             darkcolor=t["bg_hover"],
+            gripcount=0,
             relief="flat",
-            width=10,
+            borderwidth=0,
+            width=px(8),
+            arrowsize=px(8),
         )
         style.map(
             orient,
-            background=[("active", "#3a425c"), ("pressed", t["accent"])],
+            background=[("pressed", t["accent"]), ("active", "#3a425c")],
+            lightcolor=[("pressed", t["accent"]), ("active", "#3a425c")],
+            darkcolor=[("pressed", t["accent"]), ("active", "#3a425c")],
         )
 
     # Progressbar
@@ -297,7 +351,7 @@ def configure_dark_styles(root: tk.Tk) -> ttk.Style:
         bordercolor=t["border"],
         lightcolor=t["accent"],
         darkcolor=t["accent"],
-        thickness=8,
+        thickness=px(6),
     )
 
     return style
@@ -321,12 +375,12 @@ def make_card(
         highlightbackground=t["border"],
         highlightthickness=1,
         bd=0,
-        padx=padx,
-        pady=pady,
+        padx=scaled(parent, padx),
+        pady=scaled(parent, pady),
     )
     if title:
         hdr = tk.Frame(card, bg=card_bg)
-        hdr.pack(fill="x", pady=(0, 8))
+        hdr.pack(fill="x", pady=(0, scaled(parent, 8)))
         tk.Label(
             hdr,
             text=title,
@@ -430,7 +484,7 @@ class Tooltip:
                 fg=t["fg_primary"],
                 font=("Segoe UI", 8),
                 justify="left",
-                wraplength=300,
+                wraplength=scaled(self.widget, 300),
             ).pack()
 
             win.update_idletasks()
@@ -489,8 +543,9 @@ def make_log_console(parent: tk.Misc, height: int = 7, *, pady: int = 8) -> tk.T
         selectforeground="#ffffff",
         relief="flat",
         bd=0,
-        padx=10,
-        pady=pady,
+        highlightthickness=0,
+        padx=scaled(parent, 10),
+        pady=scaled(parent, pady),
         font=("Consolas", 9),
     )
     sb = ttk.Scrollbar(wrap, orient="vertical", command=txt.yview)
@@ -579,20 +634,28 @@ class WrapButtonBar(tk.Frame):
         self._last_width = avail
         self._last_count = len(children)
 
+        # Pass 1: split children into rows that fit the available width.
+        rows: list[list[tuple[tk.Misc, int, int]]] = [[]]
         x = 0
-        y = 0
-        row_h = 0
         for child in children:
             req_w = max(child.winfo_reqwidth(), 1)
             req_h = max(child.winfo_reqheight(), 1)
             if x > 0 and x + req_w > avail:
-                y += row_h + self._vgap
+                rows.append([])
                 x = 0
-                row_h = 0
-            child.place(x=x, y=y)
+            rows[-1].append((child, req_w, req_h))
             x += req_w + self._hgap
-            row_h = max(row_h, req_h)
-        self.configure(height=y + row_h + self._vgap)
+
+        # Pass 2: place each row, vertically centring shorter widgets (checkboxes next to entries).
+        y = 0
+        for row in rows:
+            row_h = max(h for _c, _w, h in row)
+            x = 0
+            for child, req_w, req_h in row:
+                child.place(x=x, y=y + (row_h - req_h) // 2)
+                x += req_w + self._hgap
+            y += row_h + self._vgap
+        self.configure(height=max(1, y - self._vgap))
 
 
 class ScrollableFrame(tk.Frame):
@@ -607,8 +670,8 @@ class ScrollableFrame(tk.Frame):
         self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=self.scrollbar.set)
 
-        self.scrollbar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
+        self._scrollbar_shown = False
 
         self.body = tk.Frame(self.canvas, bg=bg_color, bd=0, highlightthickness=0)
         self._win_id = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
@@ -621,6 +684,24 @@ class ScrollableFrame(tk.Frame):
     def _sync_scrollregion(self, _event: tk.Event[tk.Misc] | None = None) -> None:
         try:
             self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except tk.TclError:
+            pass
+        self._update_scrollbar_visibility()
+
+    def _update_scrollbar_visibility(self) -> None:
+        """Show the scrollbar only while the content is taller than the viewport."""
+        try:
+            view_h = self.canvas.winfo_height()
+            if view_h <= 1:
+                return
+            needs = self.body.winfo_reqheight() > view_h + 1
+            if needs and not self._scrollbar_shown:
+                self.scrollbar.pack(side="right", fill="y", before=self.canvas)
+                self._scrollbar_shown = True
+            elif not needs and self._scrollbar_shown:
+                self.scrollbar.pack_forget()
+                self._scrollbar_shown = False
+                self.canvas.yview_moveto(0.0)
         except tk.TclError:
             pass
 
@@ -656,7 +737,7 @@ class ScrollableFrame(tk.Frame):
             pass
 
     def _on_mousewheel(self, event: tk.Event[tk.Misc]) -> None:
-        if isinstance(event.widget, (tk.Text, ttk.Treeview)):
+        if isinstance(event.widget, (tk.Text, ttk.Treeview)) or not self._scrollbar_shown:
             return
         delta = getattr(event, "delta", 0)
         if delta:

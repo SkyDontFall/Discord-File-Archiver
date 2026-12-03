@@ -47,8 +47,23 @@ from .theme import (
     enable_high_dpi,
     make_card,
     make_log_console,
+    scaled,
+    ui_scale,
 )
 from .uploader import LocalUploadServer, discover_staging_manifests, resolve_staging_manifest
+
+
+_MAX_LOG_LINES = 1000
+
+
+def _trim_text_lines(widget: tk.Text, max_lines: int = _MAX_LOG_LINES) -> None:
+    """Drop the oldest lines so a long-running log panel never grows without bound."""
+    try:
+        line_count = int(widget.index("end-1c").split(".")[0])
+        if line_count > max_lines:
+            widget.delete("1.0", f"{line_count - max_lines + 1}.0")
+    except (tk.TclError, ValueError):
+        pass
 
 
 class _NavRouter:
@@ -125,6 +140,7 @@ class DisbottApp(tk.Tk):
         self._auth_frame: tk.Frame | None = None
         self._dashboard_shell: tk.Frame | None = None
         self._nav_items: dict[tk.Widget, tk.Label] = {}
+        self._nav_bars: dict[tk.Widget, tk.Frame] = {}
         self._active_tab: tk.Widget | None = None
         self.ui_mode: str = "simplified"
         self._layout_mode: str = ""
@@ -132,8 +148,9 @@ class DisbottApp(tk.Tk):
         self._log_entries: list[tuple[str, tuple[str, ...], str, bool]] = []
 
         self.title("Disbott — 7-Zip + Bitwarden + Discord Archive Manager")
-        self.geometry("1160x780")
-        self.minsize(640, 480)
+        self._ui_scale = ui_scale(self)
+        self.minsize(self._px(640), self._px(480))
+        self.geometry(self._fit_to_screen(1160, 780))
 
         configure_dark_styles(self)
         apply_dark_titlebar(self)
@@ -146,6 +163,24 @@ class DisbottApp(tk.Tk):
         self.bind("<Unmap>", self._on_window_unmap, add="+")
         self._pump_ui_queue()
         self._schedule_security_tick()
+
+    def _px(self, value: int | float) -> int:
+        """Scale a 96-DPI pixel value to the current Windows display scale."""
+        return int(round(value * getattr(self, "_ui_scale", 1.0)))
+
+    def _fit_to_screen(self, width: int, height: int, *, margin: float = 0.92) -> str:
+        """Return a scaled 'WxH' geometry clamped to the screen so windows never open off-screen."""
+        w = self._px(width)
+        h = self._px(height)
+        try:
+            w = min(w, int(self.winfo_screenwidth() * margin))
+            h = min(h, int(self.winfo_screenheight() * margin) - self._px(40))  # leave room for the taskbar
+        except tk.TclError:
+            pass
+        return f"{max(w, 320)}x{max(h, 240)}"
+
+    def _dialog_geometry(self, width: int, height: int) -> str:
+        return self._fit_to_screen(width, height, margin=0.85)
 
     def _record_activity(self, _event: tk.Event[tk.Misc] | None = None) -> None:
         self._last_activity_ts = time.monotonic()
@@ -201,11 +236,11 @@ class DisbottApp(tk.Tk):
             padx=24,
             pady=20,
         )
-        card.place(relx=0.5, rely=0.5, anchor="center", width=500)
+        card.place(relx=0.5, rely=0.5, anchor="center", width=self._px(500))
 
         def _resize_auth_card(event: tk.Event[tk.Misc]) -> None:
             if event.width > 1:
-                target_w = max(360, min(520, event.width - 48))
+                target_w = max(self._px(360), min(self._px(520), event.width - self._px(48)))
                 card.place_configure(width=target_w)
 
         host.bind("<Configure>", _resize_auth_card, add="+")
@@ -224,7 +259,7 @@ class DisbottApp(tk.Tk):
                     "Your dashboard, credentials, and automations stay locked until unlocked."
                 ),
                 style="CardMuted.TLabel",
-                wraplength=440,
+                wraplength=self._px(440),
             )
             desc_lbl.pack(fill="x", pady=(0, 12))
             bind_auto_wrap(desc_lbl, card, pad=48)
@@ -236,7 +271,7 @@ class DisbottApp(tk.Tk):
                 card,
                 text="Enter your Disbott app password to unlock the Bento vault dashboard.",
                 style="CardMuted.TLabel",
-                wraplength=440,
+                wraplength=self._px(440),
             )
             desc_lbl.pack(fill="x", pady=(0, 12))
             bind_auto_wrap(desc_lbl, card, pad=48)
@@ -268,7 +303,7 @@ class DisbottApp(tk.Tk):
             fg=t["danger"],
             font=("Segoe UI", 9, "bold"),
             anchor="w",
-            wraplength=440,
+            wraplength=self._px(440),
             justify="left",
         )
         status_lbl.pack(fill="x", pady=(8, 4))
@@ -390,6 +425,7 @@ class DisbottApp(tk.Tk):
             if hasattr(self, attr):
                 delattr(self, attr)
         self._nav_items.clear()
+        self._nav_bars.clear()
         self._active_tab = None
         self._layout_mode = ""
         self._logs_expanded = False
@@ -426,7 +462,7 @@ class DisbottApp(tk.Tk):
             text="Bento",
             bg="#1d2442",
             fg=t["fg_accent"],
-            font=("Consolas", 8, "bold"),
+            font=("Segoe UI", 8, "bold"),
             padx=8,
             pady=2,
         )
@@ -516,19 +552,19 @@ class DisbottApp(tk.Tk):
 
         self.btn_qa_discord = ttk.Button(
             self._qa_btns,
-            text="↗ Open Discord Web",
+            text="Open Discord Web",
             command=self._open_discord_web_ui,
             style="Compact.TButton",
         )
         self.btn_qa_bw = ttk.Button(
             self._qa_btns,
-            text="🔑 BW: Locked",
+            text="BW: Locked",
             command=self._quick_bw_action_ui,
             style="Compact.TButton",
         )
         self.btn_qa_lock = ttk.Button(
             self._qa_btns,
-            text="🔒 Lock App",
+            text="Lock App",
             command=lambda: self.lock_app("Locked manually."),
             style="Compact.TButton",
         )
@@ -561,7 +597,7 @@ class DisbottApp(tk.Tk):
         tab_bar.pack(fill="x")
         self._tab_strip = WrapButtonBar(tab_bar, bg=t["bg_card"], hgap=6, vgap=6)
         self._tab_strip.pack(fill="x")
-        tk.Frame(self._workspace_card, bg=t["border"], height=1).pack(fill="x", pady=(8, 12))
+        tk.Frame(self._workspace_card, bg=t["border"], height=1).pack(fill="x", pady=(0, self._px(12)))
 
         self._content_host = ScrollableFrame(self._workspace_card, bg=t["bg_card"])
         self._content_host.pack(fill="both", expand=True)
@@ -607,33 +643,42 @@ class DisbottApp(tk.Tk):
         )
 
     def _add_workspace_tab(self, tab_frame: tk.Widget, label: str) -> None:
+        """Underline-style tab: text + 2px indicator bar (accent when selected)."""
         t = DARK_THEME
+        cell = tk.Frame(self._tab_strip, bg=t["bg_card"], cursor="hand2")
         btn = tk.Label(
-            self._tab_strip,
+            cell,
             text=label,
             bg=t["bg_card"],
             fg=t["fg_secondary"],
-            font=("Segoe UI", 9, "bold"),
-            padx=12,
-            pady=6,
+            font=("Segoe UI", 10, "bold"),
+            padx=self._px(12),
+            pady=self._px(6),
             cursor="hand2",
         )
+        btn.pack(fill="x")
+        bar = tk.Frame(cell, bg=t["bg_card"], height=max(2, self._px(2)))
+        bar.pack(fill="x")
         self._nav_items[tab_frame] = btn
+        self._nav_bars[tab_frame] = bar
 
         def _click(_e: tk.Event[tk.Misc]) -> None:
             self._select_tab(tab_frame)
 
         def _enter(_e: tk.Event[tk.Misc]) -> None:
             if self._active_tab is not tab_frame:
-                btn.configure(bg=t["bg_hover"], fg=t["fg_primary"])
+                btn.configure(fg=t["fg_primary"])
+                bar.configure(bg=t["border"])
 
         def _leave(_e: tk.Event[tk.Misc]) -> None:
             if self._active_tab is not tab_frame:
-                btn.configure(bg=t["bg_card"], fg=t["fg_secondary"])
+                btn.configure(fg=t["fg_secondary"])
+                bar.configure(bg=t["bg_card"])
 
-        btn.bind("<Button-1>", _click)
-        btn.bind("<Enter>", _enter)
-        btn.bind("<Leave>", _leave)
+        for w in (cell, btn, bar):
+            w.bind("<Button-1>", _click)
+        cell.bind("<Enter>", _enter)
+        cell.bind("<Leave>", _leave)
 
     def _select_tab(self, tab_frame: tk.Widget) -> None:
         t = DARK_THEME
@@ -643,10 +688,11 @@ class DisbottApp(tk.Tk):
         tab_frame.pack(fill="both", expand=True, padx=(0, 6))
 
         for tab, btn in self._nav_items.items():
-            if tab is tab_frame:
-                btn.configure(bg=t["accent"], fg="#ffffff")
-            else:
-                btn.configure(bg=t["bg_card"], fg=t["fg_secondary"])
+            selected = tab is tab_frame
+            btn.configure(fg=t["fg_primary"] if selected else t["fg_secondary"])
+            bar = self._nav_bars.get(tab)
+            if bar is not None:
+                bar.configure(bg=t["accent"] if selected else t["bg_card"])
 
         self._content_host.scroll_to_top()
         self._content_host.refresh()
@@ -671,8 +717,8 @@ class DisbottApp(tk.Tk):
 
     def _layout_bento_grid(self, width: int, height: int) -> None:
         """Apply wide (>=1024px: 2/3 + 1/3) or stacked (<1024px: 1fr / 268px) Bento layout."""
-        is_wide = width >= 1024
-        stacked_h = 268
+        is_wide = width >= self._px(1024)
+        stacked_h = self._px(268)
         target_key = "wide" if is_wide else "stacked"
         if target_key == self._layout_mode:
             if not is_wide and height > 1:
@@ -728,7 +774,7 @@ class DisbottApp(tk.Tk):
             text="Bot Offline",
             bg=t["bg_card"],
             fg=t["fg_secondary"],
-            font=("Consolas", 8, "bold"),
+            font=("Segoe UI", 9, "bold"),
         )
         self._lbl_bot_status.pack(side="left")
         attach_tooltip(
@@ -784,7 +830,7 @@ class DisbottApp(tk.Tk):
 
         self.btn_expand_logs = ttk.Button(
             logs_hdr,
-            text="⛶ Expand Logs",
+            text="Expand Logs",
             command=self._toggle_expand_logs,
             style="Compact.TButton",
         )
@@ -831,7 +877,7 @@ class DisbottApp(tk.Tk):
             text=value,
             bg=t["bg_input"],
             fg=fg_color,
-            font=("Consolas", 10, "bold"),
+            font=("Segoe UI", 10, "bold"),
             anchor="center" if center else "w",
         )
         val_lbl.pack(fill="x", pady=(2, 0))
@@ -843,12 +889,12 @@ class DisbottApp(tk.Tk):
             self._logs_box.pack_forget()
             self._logs_box.place(in_=self._bento_grid, relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0)
             self._logs_box.lift()
-            self.btn_expand_logs.configure(text="✕ Back to Dashboard")
+            self.btn_expand_logs.configure(text="Back to Dashboard")
             self._tip_expand_logs.set_text("Restore Pipeline Logs back to the Live Telemetry panel.")
         else:
             self._logs_box.place_forget()
             self._logs_box.pack(in_=self._telemetry_logs_slot, fill="both", expand=True)
-            self.btn_expand_logs.configure(text="⛶ Expand Logs")
+            self.btn_expand_logs.configure(text="Expand Logs")
             self._tip_expand_logs.set_text(
                 "Expand Pipeline Logs to fill the Disbott window (click 'Back to Dashboard' to restore)."
             )
@@ -968,6 +1014,29 @@ class DisbottApp(tk.Tk):
         ttk.Label(delay_box, text="Paste Delay (ms):", style="SubCardMuted.TLabel").pack(side="left", padx=(0, 6))
         ttk.Entry(delay_box, textvariable=self.var_paste_delay, width=7).pack(side="left")
 
+        # Action bar (directly under the form so the primary action is visible without scrolling)
+        actions = WrapButtonBar(frame, bg=t["bg_card"], hgap=6, vgap=6)
+        actions.pack(fill="x", pady=(0, 10))
+        self.btn_run_stage = ttk.Button(
+            actions,
+            text="Encrypt & Stage (with Bitwarden)",
+            command=self._start_staging,
+            style="Accent.TButton",
+        )
+        self.btn_auto_upload = ttk.Button(
+            actions,
+            text="Start Automated Upload",
+            command=self._toggle_auto_upload,
+            style="Success.TButton",
+        )
+        self.btn_copy_script = ttk.Button(
+            actions,
+            text="Copy Console JS (Fallback)",
+            command=self._copy_active_paste_script,
+        )
+        self.btn_open_staging = ttk.Button(actions, text="Open Staging Folder", command=self._open_staging_folder)
+        ttk.Button(actions, text="Console Paste Guide", command=self._show_paste_guide)
+
         # Advanced-only technical strip
         self._backup_adv_strip = make_card(frame, bg=t["bg_input"], padx=12, pady=8)
         adv_grid = tk.Frame(self._backup_adv_strip, bg=t["bg_input"])
@@ -993,7 +1062,7 @@ class DisbottApp(tk.Tk):
             textvariable=self.var_backup_progress_title,
             bg=t["bg_input"],
             fg=t["fg_primary"],
-            font=("Consolas", 9, "bold"),
+            font=("Segoe UI", 10, "bold"),
             anchor="w",
         ).pack(side="left")
         tk.Label(
@@ -1001,7 +1070,7 @@ class DisbottApp(tk.Tk):
             textvariable=self.var_backup_progress_pct,
             bg=t["bg_input"],
             fg=t["fg_accent"],
-            font=("Consolas", 9, "bold"),
+            font=("Segoe UI", 10, "bold"),
             anchor="e",
         ).pack(side="right")
         self.stage_progress = ttk.Progressbar(self._backup_progress_card, mode="determinate", maximum=100)
@@ -1011,7 +1080,7 @@ class DisbottApp(tk.Tk):
             textvariable=self.var_backup_progress_detail,
             bg=t["bg_input"],
             fg=t["fg_secondary"],
-            font=("Consolas", 8),
+            font=("Segoe UI", 9),
             anchor="w",
         ).pack(fill="x")
 
@@ -1032,29 +1101,6 @@ class DisbottApp(tk.Tk):
         self.stage_tree.tag_configure("even", background="#151923")
         self.stage_tree.tag_configure("odd", background="#11141c")
         attach_treeview(checklist_box, self.stage_tree)
-
-        # Action bar
-        actions = WrapButtonBar(frame, bg=t["bg_card"], hgap=6, vgap=6)
-        actions.pack(fill="x", pady=(0, 2))
-        self.btn_run_stage = ttk.Button(
-            actions,
-            text="Encrypt & Stage (with Bitwarden)",
-            command=self._start_staging,
-            style="Accent.TButton",
-        )
-        self.btn_auto_upload = ttk.Button(
-            actions,
-            text="Start Automated Upload",
-            command=self._toggle_auto_upload,
-            style="Success.TButton",
-        )
-        self.btn_copy_script = ttk.Button(
-            actions,
-            text="Copy Console JS (Fallback)",
-            command=self._copy_active_paste_script,
-        )
-        self.btn_open_staging = ttk.Button(actions, text="Open Staging Folder", command=self._open_staging_folder)
-        ttk.Button(actions, text="Console Paste Guide", command=self._show_paste_guide)
 
     # ------------------------------------------------------------------ View 2: Retrieve
     def _build_restore_tab(self) -> None:
@@ -1207,7 +1253,7 @@ class DisbottApp(tk.Tk):
         ttk.Button(idx_tools, text="Load Latest Bot Index", command=self._load_latest_bot_index_to_tab2)
         ttk.Button(idx_tools, text="Inspect Live Tracker", command=self._inspect_live_tracker_ui)
         ttk.Button(idx_tools, text="Open Selected Message", command=self._open_selected_chunk_url)
-        ttk.Button(idx_tools, text="Send to Retrieve ->", command=self._send_index_to_restore, style="Success.TButton")
+        ttk.Button(idx_tools, text="Send to Retrieve →", command=self._send_index_to_restore, style="Success.TButton")
         ttk.Button(idx_tools, text="Verify & Clear Staging", command=self._cleanup_staging_action)
 
         self.var_index_summary = tk.StringVar(value="Import a <archive>.index.json or run Scan / Inspect Live Tracker.")
@@ -1270,9 +1316,9 @@ class DisbottApp(tk.Tk):
         ):
             r = tk.Frame(sum_card, bg=t["bg_input"])
             r.pack(fill="x", pady=2)
-            lbl_w = tk.Label(r, text=label, bg=t["bg_input"], fg=t["fg_secondary"], font=("Consolas", 8), anchor="w")
+            lbl_w = tk.Label(r, text=label, bg=t["bg_input"], fg=t["fg_secondary"], font=("Segoe UI", 9), anchor="w")
             lbl_w.pack(side="left")
-            val_w = tk.Label(r, textvariable=var, bg=t["bg_input"], fg=t["fg_accent"], font=("Consolas", 8, "bold"), anchor="e")
+            val_w = tk.Label(r, textvariable=var, bg=t["bg_input"], fg=t["fg_accent"], font=("Segoe UI", 9, "bold"), anchor="e")
             val_w.pack(side="right")
             attach_tooltip(r, tip_txt)
             attach_tooltip(val_w, tip_txt)
@@ -1387,7 +1433,7 @@ class DisbottApp(tk.Tk):
         is_adv = self.ui_mode == "advanced"
 
         if hasattr(self, "btn_qa_bw"):
-            self.btn_qa_bw.configure(text="🔑 BW: Unlocked" if bw_active else "🔑 BW: Locked")
+            self.btn_qa_bw.configure(text="BW: Unlocked" if bw_active else "BW: Locked")
         if hasattr(self, "_lbl_tel_bw"):
             self._lbl_tel_bw.configure(
                 text="UNLOCKED" if bw_active else "LOCKED",
@@ -1546,6 +1592,7 @@ class DisbottApp(tk.Tk):
                 tag = self._classify_log_tag(message)
                 widget.configure(state="normal")
                 widget.insert("end", message + "\n", tag)
+                _trim_text_lines(widget)
                 widget.see("end")
                 widget.configure(state="disabled")
                 return
@@ -1555,8 +1602,8 @@ class DisbottApp(tk.Tk):
             simple_line = f"[{ts}] {message}"
             adv_line = f"[{ts}] {verbose_msg or message}"
             self._log_entries.append((simple_line, tag, adv_line, verbose))
-            if len(self._log_entries) > 1000:
-                self._log_entries = self._log_entries[-1000:]
+            if len(self._log_entries) > _MAX_LOG_LINES + 200:
+                del self._log_entries[: len(self._log_entries) - _MAX_LOG_LINES]
 
             is_adv = self.ui_mode == "advanced"
             if verbose and not is_adv:
@@ -1565,6 +1612,7 @@ class DisbottApp(tk.Tk):
             target = self.telemetry_log if hasattr(self, "telemetry_log") else widget
             target.configure(state="normal")
             target.insert("end", line + "\n", tag)
+            _trim_text_lines(target)
             target.see("end")
             target.configure(state="disabled")
 
@@ -1605,7 +1653,7 @@ class DisbottApp(tk.Tk):
             t = DARK_THEME
             win = tk.Toplevel(self)
             win.title("Bitwarden CLI Session")
-            win.geometry("400x175")
+            win.geometry(self._dialog_geometry(400, 175))
             win.resizable(False, False)
             win.transient(self)
             win.grab_set()
@@ -1617,7 +1665,7 @@ class DisbottApp(tk.Tk):
                 body,
                 text="Bitwarden CLI session (BW_SESSION) is currently unlocked for this Disbott session.",
                 style="Card.TLabel",
-                wraplength=360,
+                wraplength=self._px(360),
             ).pack(anchor="w", pady=(0, 14))
 
             bar = tk.Frame(body, bg=t["bg_app"])
@@ -1649,7 +1697,7 @@ class DisbottApp(tk.Tk):
         t = DARK_THEME
         win = tk.Toplevel(self)
         win.title("Unlock Bitwarden Vault via CLI")
-        win.geometry("480x235")
+        win.geometry(self._dialog_geometry(480, 235))
         win.resizable(False, False)
         win.transient(self)
         win.grab_set()
@@ -1670,7 +1718,7 @@ class DisbottApp(tk.Tk):
                 "Then paste the BW_SESSION key below:"
             ),
             style="Card.TLabel",
-            wraplength=440,
+            wraplength=self._px(440),
         ).pack(anchor="w", pady=(0, 10))
         entry = ttk.Entry(body, textvariable=var_session, show="•")
         entry.pack(fill="x", pady=(0, 12))
@@ -2361,7 +2409,7 @@ class DisbottApp(tk.Tk):
         t = DARK_THEME
         win = tk.Toplevel(self)
         win.title("Change Disbott App Password")
-        win.geometry("440x240")
+        win.geometry(self._dialog_geometry(440, 240))
         win.resizable(False, False)
         win.transient(self)
         win.grab_set()
@@ -2600,7 +2648,7 @@ class DisbottApp(tk.Tk):
         t = DARK_THEME
         win = tk.Toplevel(self)
         win.title(f"Select Server & Forum Channel — {info['bot_username']}")
-        win.geometry("780x460")
+        win.geometry(self._dialog_geometry(780, 460))
         win.transient(self)
         win.grab_set()
         apply_dark_titlebar(win)
@@ -2676,7 +2724,7 @@ class DisbottApp(tk.Tk):
         t = DARK_THEME
         win = tk.Toplevel(self)
         win.title(title)
-        win.geometry("780x540")
+        win.geometry(self._dialog_geometry(780, 540))
         win.transient(self)
         apply_dark_titlebar(win)
 
@@ -2703,6 +2751,7 @@ class DisbottApp(tk.Tk):
             selectbackground=t["accent"],
             relief="flat",
             bd=0,
+            highlightthickness=0,
         )
         sb = ttk.Scrollbar(txt_box, orient="vertical", command=txt.yview)
         txt.configure(yscrollcommand=sb.set)
