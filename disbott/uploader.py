@@ -19,7 +19,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .bot.tracker import ArchiveTrackerStore, parse_chunk_filename
-from .exceptions import DisbottError
+from .exceptions import BrowserUploadError, DisbottError
 from .models import StagingManifest, validate_safe_filename
 
 _LOG = logging.getLogger("disbott.uploader")
@@ -774,10 +774,38 @@ class LocalUploadServer:
         t.daemon = True
         t.start()
 
+    def _check_archive_name_conflict(self) -> None:
+        """Refuse to upload if the tracker already holds a *different* archive under this name.
+
+        Both archives would share chunk filenames, so the new chunks would be skipped as
+        "already uploaded" and the index would keep the old archive's Bitwarden password.
+        """
+        if self.bot_data_dir is None:
+            return
+        state_file = self.bot_data_dir / "tracker_state.json"
+        if not state_file.is_file():
+            return
+        try:
+            entry = ArchiveTrackerStore(state_file).archives.get(self.manifest.archive_name.lower())
+        except Exception:
+            return
+        if entry is None:
+            return
+        new_id = self.manifest.bitwarden_item_id
+        old_id = entry.bitwarden_item_id
+        if new_id and old_id and new_id != old_id:
+            raise BrowserUploadError(
+                f"An earlier backup named '{self.manifest.archive_name}' was already uploaded with a different "
+                "password. Uploading this one would be skipped as a duplicate.",
+                code="ERR_ARCHIVE_NAME_CONFLICT",
+                remediation="Encrypt & Stage the source again so it gets a unique archive name, then upload that.",
+            )
+
     def start(self) -> int:
         """Start the localhost server in a background daemon thread and return the bound port."""
         if self._server is not None:
             return self.port
+        self._check_archive_name_conflict()
 
         parent = self
 

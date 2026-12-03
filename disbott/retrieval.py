@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Callable
 
@@ -83,10 +84,29 @@ def retrieve_and_restore(
         if existing.is_file() and existing.stat().st_size == c.size:
             already_present_bytes += c.size
     remaining_download_bytes = max(0, total_download_bytes - already_present_bytes)
-    needed_disk_bytes = remaining_download_bytes + total_download_bytes
+    # Extraction writes the *uncompressed* data, which can be far larger than the downloaded
+    # chunks for compressible sources. Older index files lack original_size; fall back to the
+    # compressed size there (the old behaviour) and say so.
+    if index.original_size is not None:
+        extract_bytes = max(index.original_size, 0)
+    else:
+        extract_bytes = total_download_bytes
+        emit("Note: this index has no original size; disk check assumes the data did not compress.")
+    needed_disk_bytes = remaining_download_bytes + extract_bytes
 
-    emit(f"Pre-flight: Checking disk space (~{format_bytes(needed_disk_bytes)} needed for remaining chunks + extraction)...")
-    check_disk_space(restore_root, needed_disk_bytes, safety_factor=1.05)
+    restore_root.mkdir(parents=True, exist_ok=True)
+    extracted_dir.mkdir(parents=True, exist_ok=True)
+    same_drive = os.stat(restore_root).st_dev == os.stat(extracted_dir).st_dev
+    if same_drive:
+        emit(f"Pre-flight: Checking disk space (~{format_bytes(needed_disk_bytes)} needed for remaining chunks + extraction)...")
+        check_disk_space(restore_root, needed_disk_bytes, safety_factor=1.05)
+    else:
+        emit(
+            f"Pre-flight: Checking disk space (~{format_bytes(remaining_download_bytes)} for downloads, "
+            f"~{format_bytes(extract_bytes)} on the output drive for extraction)..."
+        )
+        check_disk_space(restore_root, remaining_download_bytes, safety_factor=1.05)
+        check_disk_space(extracted_dir, extract_bytes, safety_factor=1.05)
 
     sz = sz_client or SevenZipClient(config.resolve_sevenzip())
     bw = bw_client or BitwardenClient(config.resolve_bitwarden())

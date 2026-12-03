@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 from datetime import datetime
 import os
 from pathlib import Path
@@ -1934,35 +1935,78 @@ class DisbottApp(tk.Tk):
                 else:
                     channel_ids = [cid]
 
-                store = ArchiveTrackerStore(self.config_obj.resolved_bot_data_dir() / "tracker_state.json")
+                # 1) Read everything from Discord first (network, no tracker lock held).
                 scanned_msgs = 0
-                touched: set[str] = set()
+                manifests: list[tuple[StagingManifest, str]] = []
+                chunk_records: list[dict[str, object]] = []
                 for target_cid in channel_ids:
-                    msgs = dc.list_channel_messages(target_cid, limit=100)
-                    for msg in msgs:
+                    for msg in dc.iter_channel_messages(target_cid):
                         scanned_msgs += 1
                         msg_id = str(msg.get("id", ""))
                         uploaded_at = str(msg.get("timestamp", "")) or None
                         for att in msg.get("attachments", []):
                             fname = str(att.get("filename", ""))
-                            if parse_chunk_filename(fname) is not None and att.get("url"):
-                                res = store.record_uploaded_attachment(
-                                    filename=fname,
-                                    size=int(att.get("size", 0)),
-                                    message_id=msg_id,
-                                    channel_id=target_cid,
-                                    guild_id=resolved_gid,
-                                    attachment_url=str(att["url"]),
-                                    uploaded_at=uploaded_at,
+                            if not att.get("url"):
+                                continue
+                            if fname.lower().endswith(".staging.json") and int(att.get("size", 0) or 0) <= 5 * 1024 * 1024:
+                                try:
+                                    raw = dc.fetch_attachment_bytes(str(att["url"]))
+                                    manifests.append(
+                                        (StagingManifest.from_dict(json.loads(raw.decode("utf-8"))), target_cid)
+                                    )
+                                except Exception as exc:  # one unreadable manifest must not abort the scan
+                                    self._append_log(self.telemetry_log, f"[Bot] Skipped unreadable {fname}: {exc}")
+                            elif parse_chunk_filename(fname) is not None:
+                                chunk_records.append(
+                                    {
+                                        "filename": fname,
+                                        "size": int(att.get("size", 0)),
+                                        "message_id": msg_id,
+                                        "channel_id": target_cid,
+                                        "guild_id": resolved_gid,
+                                        "attachment_url": str(att["url"]),
+                                        "uploaded_at": uploaded_at,
+                                    }
                                 )
-                                if res is not None:
-                                    touched.add(res[0].archive_name)
+
+                # 2) Apply to the tracker. Manifests first so chunk sizes are checked against them.
+                conflicts: list[str] = []
+
+                def _apply(store: ArchiveTrackerStore) -> tuple[set[str], dict[str, IndexManifest]]:
+                    touched_names: set[str] = set()
+                    # Oldest first, so the original backup wins a name if two ever collide
+                    for manifest, thread_cid in reversed(manifests):
+                        outcome = store.ingest_staging_manifest(
+                            manifest, guild_id=resolved_gid, channel_id=thread_cid
+                        )
+                        if outcome == "conflict":
+                            conflicts.append(manifest.archive_name)
+                        elif outcome == "registered":
+                            touched_names.add(manifest.archive_name)
+                    for rec in reversed(chunk_records):
+                        res = store.record_uploaded_attachment(**rec)  # type: ignore[arg-type]
+                        if res is not None:
+                            touched_names.add(res[0].archive_name)
+                    built = {n: store.build_index_manifest(n) for n in touched_names}
+                    return touched_names, {n: m for n, m in built.items() if m is not None}
+
+                # The running bot owns tracker_state.json; writing a second copy here would be overwritten.
+                via_bot, result = self.bot_runner.call_with_store(_apply)
+                if not via_bot:
+                    result = _apply(ArchiveTrackerStore(self.config_obj.resolved_bot_data_dir() / "tracker_state.json"))
+                assert result is not None
+                touched, indexes = result
 
                 def _done() -> None:
                     self._refresh_bot_kpis()
+                    for name in conflicts:
+                        self._append_log(
+                            self.telemetry_log,
+                            f"[Bot] Warning: '{name}' on Discord is a different backup than the one tracked under that name; skipped its manifest.",
+                        )
                     if touched:
-                        first_key = sorted(touched)[0].lower()
-                        idx = store.build_index_manifest(first_key)
+                        first_key = sorted(touched)[0]
+                        idx = indexes.get(first_key)
                         if idx is not None:
                             self.loaded_index = idx
                             self.loaded_index_path = None
@@ -2819,7 +2863,11 @@ class DisbottApp(tk.Tk):
                 status_cb=lambda m: self._append_log(self.telemetry_log, m),
                 progress_cb=lambda p: self._safe_after(lambda val=p: self._set_stage_progress(val)),
             )
-            port = server.start()
+            try:
+                port = server.start()
+            except DisbottError as exc:
+                messagebox.showerror(exc.code, exc.format_report())
+                return
             self.upload_server = server
             self._upload_port = port
             self._refresh_telemetry_health()

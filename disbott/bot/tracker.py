@@ -55,6 +55,7 @@ class TrackedArchive:
     total_chunks: int | None = None
     original_name: str | None = None
     original_sha256: str | None = None
+    original_size: int | None = None
     chunk_size_mb: int = 950
     bitwarden_item_name: str = ""
     bitwarden_item_id: str | None = None
@@ -166,6 +167,7 @@ class ArchiveTrackerStore:
         entry.total_chunks = manifest.total_chunks
         entry.original_name = manifest.original_name
         entry.original_sha256 = manifest.original_sha256
+        entry.original_size = manifest.original_size
         entry.chunk_size_mb = manifest.chunk_size_mb
         entry.bitwarden_item_name = manifest.bitwarden_item_name
         entry.bitwarden_item_id = manifest.bitwarden_item_id
@@ -180,6 +182,30 @@ class ArchiveTrackerStore:
         entry.updated_at = utc_now_iso()
         self.save()
         return entry
+
+    def ingest_staging_manifest(
+        self,
+        manifest: StagingManifest,
+        *,
+        guild_id: str = "",
+        channel_id: str = "",
+    ) -> str:
+        """Register a .staging.json seen on Discord. Returns 'registered', 'duplicate' or 'conflict'.
+
+        'conflict' means a *different* backup (different Bitwarden item) is already tracked under the
+        same name; it is never merged into the existing record.
+        """
+        existing = self.archives.get(manifest.archive_name.lower())
+        if existing is not None and existing.expected_chunks:
+            if (
+                manifest.bitwarden_item_id
+                and existing.bitwarden_item_id
+                and manifest.bitwarden_item_id != existing.bitwarden_item_id
+            ):
+                return "conflict"
+            return "duplicate"
+        self.register_staging_manifest(manifest, guild_id=guild_id, channel_id=channel_id)
+        return "registered"
 
     def register_total_chunks(
         self,
@@ -358,6 +384,7 @@ class ArchiveTrackerStore:
             archive_filename=entry.archive_filename,
             original_name=entry.original_name,
             original_sha256=entry.original_sha256,
+            original_size=entry.original_size,
             chunk_size_mb=entry.chunk_size_mb,
             total_chunks=entry.total_chunks,
             bitwarden_item_name=entry.bitwarden_item_name,
