@@ -1,0 +1,84 @@
+# Disbott Knowledge Base & Info Wiki
+
+> **Purpose:** Concise reference of architectural invariants, platform gotchas, security boundaries, and module layout for future agents. Update when behavior, invariants, or architecture change.
+
+---
+
+## 1. Architecture & Strict Role Separation
+
+Disbott backs up large files/folders on Windows to a private Discord channel (using Discord Nitro's 1 GB upload perk) with zero-trust **7-Zip** + **Bitwarden** encryption, without risking account bans from user-token self-botting.
+
+1. **Python Local App (`disbott`)** — Local orchestrator:
+   - Creates Bitwarden Login items (`username = <archive_name>.7z`) via `bw.exe`, encrypts/splits via `7z.exe` (`-t7z -mhe=on -v{chunk_size_mb}m`) into `staging/<archive_name>/`, and verifies with `7z t`.
+   - Runs `LocalUploadServer` on `127.0.0.1:<ephemeral_port>` to serve manifests/files and receive status from the browser JS.
+   - Imports `<archive_name>.index.json`, cleans verified staging files, and handles retrieval + Bitwarden lookup + `7z x`.
+2. **Browser DevTools JS (`Ctrl+Shift+I`)** — Uploader (`disbott/uploader.py`):
+   - Pasted by the user into **Discord Web** (`https://discord.com/app`; Desktop disables DevTools by default).
+   - Uses `ClipboardEvent('paste')` + `KeyboardEvent('keydown', Enter)` on the user's own Nitro session.
+3. **Official Discord Tracker Bot (`DisbottTrackerBot`)** — Passive observer:
+   - Uses an official **Bot Token** (`Message Content Intent` enabled). Never clicks UI or uploads chunks.
+   - Listens to `on_message` / `on_raw_message_delete` (including Forum posts/threads via `parent_id`), tracks `.staging.json` and `.7z.NNN` chunks, flags gaps/duplicates/size mismatches, and exports `<archive_name>.index.json`.
+
+---
+
+## 2. Python <-> Browser JS Handoff
+
+- **Inbound (`JS -> Python`)**:
+  - `GET /manifest?token=...`: ordered `[.staging.json, .7z.001, ...]` with `already_uploaded` cross-checked against `bot_data/tracker_state.json`.
+  - `GET /files/<filename>?token=...`: streams bytes to build `new File([blob], name)` for `DataTransfer` paste. Floating HUD also offers **Pick Staging Folder** (`window.showDirectoryPicker()`) for zero-copy disk reads.
+- **Upload Completion Invariant**: Pressing `Enter` clears Discord's composer tray in <200ms while large files are still uploading in `[id^="chat-messages-"]`. JS must snapshot message IDs before `Enter`, watch for error modals (`"Your files are too powerful"`, `"Upload failed"`, rate limits), wait until the new message has no `[role="progressbar"]` / `"Uploading"` / Cancel button, and poll `GET /bot-confirm`.
+- **Forum Channels**: If in a Forum channel (`type=15`/`16`), JS clicks `New Post`, fills the title with `original_name` (falling back to `archive_filename`), posts the starter file, and uploads remaining chunks inside the created thread. Discovery (`gui.py`/`cli.py`) and `preflight.py` enforce Forum channels (`type=15`/`16`).
+- **Outbound (`JS -> Python`)**: `POST /status?token=...` drives GUI/CLI progress and logs.
+
+---
+
+## 3. Platform, CLI & Security Invariants
+
+1. **7-Zip `stdin` Password Asymmetry**:
+   - `7z a` (create): pass bare `-p` flag and send `password + "\n"` via `stdin`.
+   - `7z t` / `7z x` (test/extract): **omit `-p` completely** and send `password + "\n"` via `stdin` (passing `-p` sets an empty password and fails with exit code `2`). Always use `-mhe=on`.
+2. **Windows `.venv` Shim (`venvlauncher.exe`)**:
+   - `.venv\Scripts\python.exe` spawns a child `python.exe`; `Popen.terminate()` only kills the shim and orphans the bot.
+   - `BotRunner` (`disbott/bot/runner.py`) runs the bot in-process on a daemon `asyncio` thread with graceful `await client.close()`, guarded by `BotProcessLock` (`bot_data/bot.pid`).
+   - `BotRunner` imports `discord` lazily inside `_thread_main()` so `run_gui.py` / `run_bot.py` can re-exec into `.venv` before importing third-party packages.
+3. **Discord Limits & CDN**:
+   - `https://discord.com/app` CSP `connect-src` allows `http://127.0.0.1:*`.
+   - Default `chunk_size_mb = 950` (950 MiB = ~996 MB, safely under Discord's 1,000,000,000-byte decimal 1 GB limit).
+   - CDN URLs expire (~24h); retrieval refreshes links via `GET /channels/{channel_id}/messages/{message_id}` using the Bot Token.
+   - Discord Embed fields max out at 1,024 chars (`_join_bounded` caps at <= 950).
+   - `sanitize_archive_name()` normalizes spaces to `_` to match Discord CDN's filename renaming.
+4. **Bitwarden CLI (`bw.exe`)**:
+   - Unlock via `bw unlock --passwordenv BW_MASTER_PASS --raw`; pass `BW_SESSION` in subprocess `env` (never CLI args).
+   - Lookup prefers `bitwarden_item_id` (from `.staging.json` / `.index.json`), falling back to `login.username == "<archive>.7z"`.
+5. **Security & Secrets**:
+   - Bot token is encrypted in `config.json` via Windows DPAPI (`disbott/dpapi.py`); `logging_utils.py` scrubs secrets from `logs/`.
+   - Strict filename/path-traversal validation (`validate_safe_filename`, `.is_relative_to()`), `LocalUploadServer` `Host`/CORS/body-size checks, and CLI `--` / scheme guards are enforced and tested in `tests/test_security.py`.
+
+---
+
+## 4. Module Map
+
+| File | Responsibility |
+|---|---|
+| `disbott/config.py`, `dpapi.py`, `auth.py` | Config persistence, trusted binary discovery, DPAPI token encryption, Argon2id app auth gate |
+| `disbott/exceptions.py`, `retry.py`, `logging_utils.py` | Typed errors, backoff/429 retry, secret & CDN-URL scrubbing logs |
+| `disbott/models.py`, `hashing.py` | Atomic JSON manifests (`StagingManifest`, `IndexManifest`, `RetrievalState`), path-stripped `.staging.json`, 8 MB SHA-256 |
+| `disbott/sevenzip.py`, `bitwarden.py`, `preflight.py` | 7-Zip & Bitwarden CLI wrappers (`stdin`/env secret safety), Forum/thread pre-flight gates |
+| `disbott/staging.py` | Phase 1: Bitwarden item -> 7z split -> `7z t` verify -> hashes -> `.staging.json` + Private Title Mode + rollback |
+| `disbott/uploader.py`, `browser_runner.py` | Hardened `LocalUploadServer` HTTP bridge + Playwright `BrowserUploadRunner` + sequential 1-file-per-message Forum paste JS |
+| `disbott/bot/tracker.py`, `discord_bot.py`, `runner.py` | Passive Tracker Bot, DPAPI `tracker_state.json`, gap/duplicate/deletion tracking, `.index.json` export, `BotRunner` |
+| `disbott/discord_api.py`, `downloader.py`, `retrieval.py` | Guild/channel/forum/thread discovery, fresh CDN URLs, resumable `Range` downloads, SHA-256 verify, `7z x` |
+| `disbott/gui.py`, `theme.py`, `cli.py`, `run_gui.py`, `run_bot.py` | Auth-gated Dark-mode Tkinter UI (`_NavRouter` + 4 views), Rich CLI (`python -m disbott`), `.venv` launchers |
+| `tests/` | `pytest` suite (incl. `test_auth.py`, `test_browser_runner.py`, `test_security.py`, `tests/test_uploader_js_dom.mjs`) |
+
+---
+
+## 5. Session Log
+
+- **2026-11-26 / 2026-11-27**: Initial build (staging, passive tracker bot, retrieval, DPAPI, CLI/GUI); fixed `venvlauncher.exe` orphan bug with in-process `BotRunner`; hardened JS upload completion detection & HUD; fixed 7-Zip `stdin` `-p` asymmetry, embed 950-char cap, and 950 MiB safe chunk default.
+- **2026-11-27 (Later)**: Added Discord guild/channel discovery & URL parsing, `.venv` auto-re-exec launchers (`run_gui.py`, `run_bot.py`, `Launch_Disbott.bat`) with lazy `discord` import, space-to-`_` archive sanitization, and `tests/test_security.py` hardening.
+- **2026-11-27 (Evening–Night)**: Redesigned GUI to dark-mode sidebar (`disbott/theme.py`, `gui.py`); added Forum (`type=15`/`16`) & thread support in `discord_api.py`, `discord_bot.py` (`parent_id` matching, `Send Messages in Threads` permission), and `uploader.py` (auto `New Post` creation).
+- **2026-11-27 (Wiki Audit)**: Condensed `docs/WIKI.md` to remove redundant task-level UI details and keep only durable architecture, platform invariants, and module references.
+- **2026-11-27 (Responsive GUI)**: Added `WrapButtonBar`, `ScrollableFrame`, and `bind_auto_wrap` to `disbott/theme.py`, lowered `minsize` to `640x480`, and added collapsible sidebar (`<780px`) + wrapping action bars/labels in `disbott/gui.py`.
+- **2026-12-03 (Forum-First Enforcement & Source Title)**: Added `forum_only` filtering in `discord_api.py` (used by `gui.py` and `cli.py`), Forum channel enforcement in `preflight.py`, and `original_name` exposure in `LocalUploadServer` `/manifest` so Forum post titles use the exact source folder/file name.
+- **2026-12-03 (Auth Gate, Playwright Browser Runner & Security Hardening)**: Added Argon2id/scrypt + DPAPI `auth.json` gate (`disbott/auth.py`) with brute-force lockout and idle/minimize/session auto-lock in `gui.py` and CLI/`run_bot.py`; added masked Bitwarden unlock modal, primary Discord Forum link input + thread-parent resolution (`discord_api.py`, `preflight.py`), and agent-free Playwright `BrowserUploadRunner` (`disbott/browser_runner.py`) with Discord login verification and existing-thread resume; hardened `LocalUploadServer` (`127.0.0.1` Host + strict Discord Origin on `GET`/`POST`/`OPTIONS` + idle/completion shutdown), stripped local paths from `.staging.json`, added Private Title Mode, DPAPI-encrypted `tracker_state.json`/`RetrievalState`, CWD binary exclusion in `find_executable()`, and CDN/token log scrubbing.

@@ -1,0 +1,432 @@
+"""Discord Archive Tracker Bot built on discord.py."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Callable
+
+import discord
+from discord import app_commands
+
+from ..config import AppConfig
+from ..exceptions import DiscordAuthError
+from ..logging_utils import configure_logging
+from ..models import StagingManifest
+from .tracker import ArchiveEvaluation, ArchiveTrackerStore, TrackedArchive, parse_chunk_filename
+
+_LOG = logging.getLogger("disbott.bot")
+
+
+class DisbottTrackerBot(discord.Client):
+    """Official Discord Bot that monitors uploaded archive chunks and exports index manifests."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        on_ready_cb: Callable[[str], None] | None = None,
+    ) -> None:
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.guilds = True
+        super().__init__(intents=intents)
+
+        self.config = config
+        self.on_ready_cb = on_ready_cb
+        self.bot_data_dir = config.resolved_bot_data_dir()
+        self.indexes_dir = self.bot_data_dir / "indexes"
+        self.store = ArchiveTrackerStore(self.bot_data_dir / "tracker_state.json")
+        self.tree = app_commands.CommandTree(self)
+        self._lock = asyncio.Lock()
+        self._register_commands()
+
+    async def setup_hook(self) -> None:
+        if self.config.discord_guild_id:
+            try:
+                guild = discord.Object(id=int(self.config.discord_guild_id))
+                self.tree.copy_global_to(guild=guild)
+                await self.tree.sync(guild=guild)
+                _LOG.info("Synced slash commands to guild %s", self.config.discord_guild_id)
+                return
+            except Exception as exc:
+                _LOG.warning("Guild command sync failed (%s); falling back to global sync.", exc)
+        await self.tree.sync()
+
+    async def on_ready(self) -> None:
+        msg = f"[Bot] Online as {self.user} | Watching channel ID: {self.config.discord_channel_id or 'ALL'}"
+        _LOG.info("Discord Tracker Bot online as %s (id=%s)", self.user, getattr(self.user, "id", "?"))
+        print(msg)
+        if self.on_ready_cb is not None:
+            try:
+                self.on_ready_cb(msg)
+            except Exception:
+                pass
+
+    def _channel_matches(
+        self,
+        channel_id: int,
+        guild_id: int | None = None,
+        parent_id: int | None = None,
+    ) -> bool:
+        if self.config.discord_guild_id and guild_id is not None:
+            if str(guild_id) != str(self.config.discord_guild_id):
+                return False
+        if not self.config.discord_channel_id:
+            return True
+        target = str(self.config.discord_channel_id)
+        if str(channel_id) == target:
+            return True
+        if parent_id is not None and str(parent_id) == target:
+            return True
+        return False
+
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        channel = self.get_channel(payload.channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(payload.channel_id)
+            except Exception:
+                channel = None
+        parent_id = getattr(channel, "parent_id", None)
+        if not self._channel_matches(payload.channel_id, payload.guild_id, parent_id=parent_id):
+            return
+        async with self._lock:
+            affected = self.store.remove_message_chunks(str(payload.message_id))
+        if not affected:
+            return
+
+        if channel is not None and hasattr(channel, "send"):
+            for archive_name in affected:
+                try:
+                    _LOG.warning(
+                        "Discord message %s was deleted; marked segment(s) of '%s' missing.",
+                        payload.message_id,
+                        archive_name,
+                    )
+                    await self._publish_status_update(channel, archive_name)  # type: ignore[arg-type]
+                except Exception as exc:
+                    _LOG.warning("Failed to refresh status after delete for '%s': %s", archive_name, exc)
+
+    async def on_message(self, message: discord.Message) -> None:
+        if message.author.bot:
+            return
+        guild_id = message.guild.id if message.guild else None
+        parent_id = getattr(message.channel, "parent_id", None)
+        if not self._channel_matches(message.channel.id, guild_id, parent_id=parent_id):
+            return
+        if not message.attachments:
+            return
+
+        async with self._lock:
+            touched_archives = await self._ingest_message_attachments(message)
+
+        for archive_name in touched_archives:
+            try:
+                await self._publish_status_update(message.channel, archive_name)
+            except Exception as exc:
+                _LOG.warning("Failed to publish status update for '%s': %s", archive_name, exc)
+
+    async def _ingest_message_attachments(self, message: discord.Message) -> set[str]:
+        touched: set[str] = set()
+        guild_id = str(message.guild.id) if message.guild else "@me"
+        channel_id = str(message.channel.id)
+        msg_id = str(message.id)
+        uploaded_at = message.created_at.isoformat()
+
+        for att in message.attachments:
+            if att.filename.lower().endswith(".staging.json") and att.size <= 5 * 1024 * 1024:
+                try:
+                    raw_bytes = await att.read()
+                    staging = StagingManifest.from_dict(json.loads(raw_bytes.decode("utf-8")))
+                    existing = self.store.archives.get(staging.archive_name.lower())
+                    if existing is not None and existing.expected_chunks:
+                        _LOG.warning(
+                            "Ignoring duplicate staging manifest upload for '%s' (already registered).",
+                            staging.archive_name,
+                        )
+                        continue
+                    self.store.register_staging_manifest(
+                        staging,
+                        guild_id=guild_id,
+                        channel_id=channel_id,
+                    )
+                    touched.add(staging.archive_name)
+                    _LOG.info("Registered staging manifest for '%s' (%d chunks)", staging.archive_name, staging.total_chunks)
+                except Exception as exc:
+                    _LOG.warning("Failed to parse uploaded staging manifest %s: %s", att.filename, exc)
+                continue
+
+            if parse_chunk_filename(att.filename) is not None:
+                res = self.store.record_uploaded_attachment(
+                    filename=att.filename,
+                    size=att.size,
+                    message_id=msg_id,
+                    channel_id=channel_id,
+                    guild_id=guild_id,
+                    attachment_url=att.url,
+                    uploaded_at=uploaded_at,
+                )
+                if res is not None:
+                    entry, chunk = res
+                    touched.add(entry.archive_name)
+                    _LOG.info("Recorded chunk %s -> %s", chunk.filename, chunk.message_url)
+
+        return touched
+
+    async def _publish_status_update(
+        self,
+        channel: discord.abc.Messageable,
+        archive_name: str,
+    ) -> None:
+        ev = self.store.evaluate(archive_name)
+        entry = self.store.archives.get(archive_name.lower())
+        if ev is None or entry is None:
+            return
+
+        embed = _build_status_embed(entry, ev)
+
+        # Try updating existing live status message in the channel if we have one
+        updated = False
+        if entry.status_message_id and hasattr(channel, "fetch_message"):
+            try:
+                old_msg = await channel.fetch_message(int(entry.status_message_id))
+                await old_msg.edit(embed=embed)
+                updated = True
+            except Exception:
+                updated = False
+
+        if not updated:
+            sent = await channel.send(embed=embed)
+            entry.status_message_id = str(sent.id)
+            self.store.save()
+
+        if ev.is_complete and not entry.auto_exported:
+            index_path = self.store.export_index_file(archive_name, self.indexes_dir)
+            if index_path is not None:
+                entry.auto_exported = True
+                self.store.save()
+                await channel.send(
+                    content=(
+                        f"🎉 All **{ev.expected_total}** segments for `{entry.archive_filename}` are uploaded "
+                        f"and verified! Import the attached index file into Disbott to manage or restore."
+                    ),
+                    file=discord.File(str(index_path), filename=index_path.name),
+                )
+
+    def _register_commands(self) -> None:
+        @self.tree.command(name="track", description="Register expected chunk count for an archive.")
+        @app_commands.describe(
+            archive_name="Archive base name (without .7z)",
+            total_chunks="Total number of split volumes (.001 to .NNN)",
+        )
+        async def cmd_track(interaction: discord.Interaction, archive_name: str, total_chunks: int) -> None:
+            if total_chunks < 1:
+                await interaction.response.send_message("`total_chunks` must be >= 1.", ephemeral=True)
+                return
+            clean_name = archive_name.removesuffix(".7z")
+            async with self._lock:
+                self.store.register_total_chunks(
+                    clean_name,
+                    total_chunks,
+                    guild_id=str(interaction.guild_id or ""),
+                    channel_id=str(interaction.channel_id or ""),
+                )
+                ev = self.store.evaluate(clean_name)
+                entry = self.store.archives.get(clean_name.lower())
+            assert ev is not None and entry is not None
+            await interaction.response.send_message(embed=_build_status_embed(entry, ev))
+            if ev.is_complete and not entry.auto_exported and interaction.channel is not None:
+                index_path = self.store.export_index_file(clean_name, self.indexes_dir)
+                if index_path is not None:
+                    entry.auto_exported = True
+                    self.store.save()
+                    await interaction.followup.send(
+                        content=(
+                            f"🎉 All **{ev.expected_total}** segments for `{entry.archive_filename}` are uploaded "
+                            "and verified!"
+                        ),
+                        file=discord.File(str(index_path), filename=index_path.name),
+                    )
+
+        @self.tree.command(name="status", description="Check uploaded vs missing segments for an archive.")
+        @app_commands.describe(archive_name="Archive base name (leave empty to list all tracked archives)")
+        async def cmd_status(interaction: discord.Interaction, archive_name: str | None = None) -> None:
+            if archive_name:
+                clean = archive_name.removesuffix(".7z")
+                ev = self.store.evaluate(clean)
+                entry = self.store.archives.get(clean.lower())
+                if ev is None or entry is None:
+                    await interaction.response.send_message(
+                        f"No tracked archive named `{clean}` found.", ephemeral=True
+                    )
+                    return
+                await interaction.response.send_message(embed=_build_status_embed(entry, ev))
+                return
+
+            if not self.store.archives:
+                await interaction.response.send_message("No archives are currently tracked.", ephemeral=True)
+                return
+
+            lines: list[str] = []
+            for key, entry in self.store.archives.items():
+                ev = self.store.evaluate(key)
+                if ev:
+                    lines.append(ev.format_summary_text())
+            await interaction.response.send_message("\n\n".join(lines)[:1950])
+
+        @self.tree.command(name="scan", description="Scan channel or thread history to catch previously uploaded chunks.")
+        @app_commands.describe(limit="Number of recent messages per channel/thread to scan (default 200)")
+        async def cmd_scan(interaction: discord.Interaction, limit: int = 200) -> None:
+            await interaction.response.defer(thinking=True)
+            channel = interaction.channel
+            if channel is None:
+                await interaction.followup.send("Cannot read message history in this channel.")
+                return
+
+            per_limit = min(max(1, limit), 1000)
+            touched: set[str] = set()
+            scanned = 0
+            if hasattr(channel, "history"):
+                async with self._lock:
+                    async for msg in channel.history(limit=per_limit):
+                        scanned += 1
+                        if msg.attachments:
+                            touched.update(await self._ingest_message_attachments(msg))
+            elif hasattr(channel, "threads"):
+                threads_to_scan = list(getattr(channel, "threads", []))
+                if hasattr(channel, "archived_threads"):
+                    try:
+                        async for archived in channel.archived_threads(limit=25):
+                            threads_to_scan.append(archived)
+                    except Exception:
+                        pass
+                async with self._lock:
+                    for th in threads_to_scan:
+                        async for msg in th.history(limit=per_limit):
+                            scanned += 1
+                            if msg.attachments:
+                                touched.update(await self._ingest_message_attachments(msg))
+            else:
+                await interaction.followup.send("Cannot read message history in this channel.")
+                return
+
+            if not touched:
+                await interaction.followup.send(f"Scanned {scanned} messages. No `.7z.NNN` chunks found.")
+                return
+
+            summaries = []
+            for name in sorted(touched):
+                ev = self.store.evaluate(name)
+                if ev:
+                    summaries.append(ev.format_summary_text())
+            await interaction.followup.send(
+                f"Scanned **{scanned}** messages.\n\n" + "\n\n".join(summaries)[:1800]
+            )
+
+        @self.tree.command(name="export", description="Export the .index.json location file for an archive.")
+        @app_commands.describe(archive_name="Archive base name (without .7z)")
+        async def cmd_export(interaction: discord.Interaction, archive_name: str) -> None:
+            clean = archive_name.removesuffix(".7z")
+            async with self._lock:
+                ev = self.store.evaluate(clean)
+                out_path = self.store.export_index_file(clean, self.indexes_dir)
+            if out_path is None or ev is None:
+                await interaction.response.send_message(
+                    f"Archive `{clean}` not found. Upload chunks or run `/scan` first.",
+                    ephemeral=True,
+                )
+                return
+
+            note = (
+                "✅ All segments verified!"
+                if ev.is_complete
+                else f"⚠️ Warning: Archive is incomplete ({ev.uploaded_count}/{ev.expected_total or '?'} chunks)."
+            )
+            await interaction.response.send_message(
+                content=f"{note}\nImport `{out_path.name}` into Disbott.",
+                file=discord.File(str(out_path), filename=out_path.name),
+            )
+
+
+def _join_bounded(lines: list[str], *, max_chars: int = 960, overflow_label: str = "more") -> str:
+    """Join lines safely within Discord's 1024-char embed field limit."""
+    out: list[str] = []
+    used = 0
+    for idx, line in enumerate(lines):
+        addition = len(line) + (1 if out else 0)
+        if used + addition > max_chars:
+            remaining = len(lines) - idx
+            out.append(f"... and {remaining} {overflow_label}")
+            break
+        out.append(line)
+        used += addition
+    return "\n".join(out)[:1020]
+
+
+def _build_status_embed(entry: TrackedArchive, ev: ArchiveEvaluation) -> discord.Embed:
+    color = discord.Color.green() if ev.is_complete else discord.Color.orange()
+    total_str = str(ev.expected_total) if ev.expected_total is not None else "?"
+    embed = discord.Embed(
+        title=f"📦 Archive Tracker: {entry.archive_filename}"[:250],
+        color=color,
+    )
+    embed.add_field(
+        name="Progress",
+        value=f"{ev.uploaded_count} / {total_str} chunks uploaded",
+        inline=True,
+    )
+    embed.add_field(
+        name="Status",
+        value="✅ Complete & Verified" if ev.is_complete else "⏳ Waiting for segments",
+        inline=True,
+    )
+    if ev.missing_filenames:
+        missing_lines = [f"• `{f}`" for f in ev.missing_filenames]
+        embed.add_field(
+            name="⚠️ Missing Segments",
+            value=_join_bounded(missing_lines, max_chars=950, overflow_label="more missing"),
+            inline=False,
+        )
+
+    # Show recent uploaded locations bounded to <= 1024 chars
+    recent_lines = []
+    for idx in ev.uploaded_indices[-8:]:
+        rec = entry.recorded_chunks[str(idx)]
+        recent_lines.append(f"• `{rec['filename']}` → [Jump to Message]({rec['message_url']})")
+    if recent_lines:
+        embed.add_field(
+            name="Recent Locations",
+            value=_join_bounded(recent_lines, max_chars=950, overflow_label="more"),
+            inline=False,
+        )
+
+    if ev.duplicate_warnings or ev.size_warnings:
+        warn_lines = ev.duplicate_warnings + ev.size_warnings
+        embed.add_field(
+            name="Warnings",
+            value=_join_bounded(warn_lines, max_chars=950, overflow_label="more warnings"),
+            inline=False,
+        )
+
+    return embed
+
+
+def run_bot(config: AppConfig) -> None:
+    """Start the Discord Tracker Bot blocking event loop (for CLI / run_bot.py)."""
+    configure_logging(config.resolved_logs_dir())
+    if not config.discord_bot_token:
+        raise DiscordAuthError(
+            "Cannot start Discord Tracker Bot without a Bot Token.",
+            remediation="Configure your Discord Bot Token in Settings or config.json first.",
+        )
+    from .runner import BotProcessLock
+
+    pid_lock = BotProcessLock(config.resolved_bot_data_dir() / "bot.pid")
+    pid_lock.acquire()
+    try:
+        client = DisbottTrackerBot(config)
+        client.run(config.discord_bot_token, log_handler=None)
+    finally:
+        pid_lock.release()

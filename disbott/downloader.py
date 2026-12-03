@@ -1,0 +1,158 @@
+"""Resumable streaming chunk downloader with SHA-256 validation and retry policy."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Callable
+from urllib.parse import urlparse
+
+import requests
+
+from .exceptions import ChunkVerificationError, DiscordAPIError, DiscordRateLimitError, ManifestError
+from .hashing import compute_sha256
+from .retry import RetryPolicy, execute_with_retry
+
+_LOG = logging.getLogger("disbott.downloader")
+_DOWNLOAD_BUFFER = 4 * 1024 * 1024  # 4 MB stream buffer
+
+
+def _validate_download_url(url: str) -> str:
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("https", "http") or not parsed.netloc:
+        raise ManifestError(
+            f"Refusing unsafe download URL scheme: '{parsed.scheme}'",
+            code="ERR_UNSAFE_URL",
+            remediation="Ensure chunk attachment URLs are valid https:// Discord CDN links.",
+        )
+    return url
+
+
+def download_chunk_with_resume(
+    url_provider: Callable[[], str],
+    dest_path: Path,
+    *,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
+    timeout: float = 120.0,
+    retry_policy: RetryPolicy | None = None,
+) -> tuple[Path, str]:
+    """
+    Download a large chunk to dest_path with HTTP Range resume and SHA-256 verification.
+
+    Uses a `.part` temporary file while downloading and renames to dest_path once verified.
+    Automatically clears corrupt files and retries if SHA-256 validation fails.
+    """
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest_path.with_suffix(dest_path.suffix + ".part")
+
+    # If the final file already exists on disk, verify it before skipping download.
+    if dest_path.is_file():
+        actual_hash = compute_sha256(dest_path)
+        size_ok = expected_size is None or dest_path.stat().st_size == expected_size
+        hash_ok = expected_sha256 is None or actual_hash.lower() == expected_sha256.lower()
+        if size_ok and hash_ok:
+            _LOG.info("Reusing verified local chunk %s", dest_path.name)
+            return dest_path, actual_hash
+        _LOG.warning("Existing chunk %s failed verification; re-downloading.", dest_path.name)
+        dest_path.unlink(missing_ok=True)
+
+    def _download_and_verify() -> tuple[Path, str]:
+        url = _validate_download_url(url_provider())
+        existing_bytes = part_path.stat().st_size if part_path.is_file() else 0
+        if expected_size is not None and existing_bytes > expected_size:
+            part_path.unlink(missing_ok=True)
+            existing_bytes = 0
+
+        headers: dict[str, str] = {"User-Agent": "Disbott/1.0"}
+        if existing_bytes > 0:
+            headers["Range"] = f"bytes={existing_bytes}-"
+
+        try:
+            with requests.get(url, headers=headers, stream=True, timeout=timeout) as resp:
+                if resp.status_code == 429:
+                    retry_after = float(resp.headers.get("Retry-After", 5.0))
+                    raise DiscordRateLimitError(
+                        f"Rate limited downloading {dest_path.name}",
+                        status_code=429,
+                        retry_after=retry_after,
+                        retryable=True,
+                    )
+                if resp.status_code == 416:
+                    # Range not satisfiable: reset partial file and retry from byte 0
+                    part_path.unlink(missing_ok=True)
+                    raise DiscordAPIError(
+                        f"HTTP 416 Range mismatch for {dest_path.name}; resetting partial file.",
+                        status_code=416,
+                        retryable=True,
+                    )
+                if resp.status_code >= 500:
+                    raise DiscordAPIError(
+                        f"Server error HTTP {resp.status_code} downloading {dest_path.name}",
+                        status_code=resp.status_code,
+                        retryable=True,
+                    )
+                if resp.status_code in (401, 403, 404):
+                    raise DiscordAPIError(
+                        f"Download failed with HTTP {resp.status_code} for {dest_path.name}.",
+                        status_code=resp.status_code,
+                        retryable=False,
+                        remediation=(
+                            "CDN URL may have expired. Configure a Discord Bot Token in Settings "
+                            "so Disbott can automatically refresh attachment URLs from the message ID."
+                        ),
+                    )
+                resp.raise_for_status()
+
+                resuming = resp.status_code == 206 and existing_bytes > 0
+                mode = "ab" if resuming else "wb"
+                downloaded = existing_bytes if resuming else 0
+                total = expected_size
+                if total is None:
+                    content_len = resp.headers.get("Content-Length")
+                    if content_len and content_len.isdigit():
+                        total = downloaded + int(content_len)
+
+                with part_path.open(mode) as out_file:
+                    for block in resp.iter_content(chunk_size=_DOWNLOAD_BUFFER):
+                        if not block:
+                            continue
+                        out_file.write(block)
+                        downloaded += len(block)
+                        if progress_cb is not None and total:
+                            progress_cb(downloaded, total)
+        except requests.RequestException as exc:
+            raise DiscordAPIError(
+                f"Network error downloading {dest_path.name}: {exc}",
+                retryable=True,
+                remediation="Check internet connection; download will automatically resume.",
+            ) from exc
+
+        if expected_size is not None and part_path.stat().st_size != expected_size:
+            actual_sz = part_path.stat().st_size
+            part_path.unlink(missing_ok=True)
+            raise ChunkVerificationError(
+                f"Downloaded size mismatch for {dest_path.name}: expected {expected_size} bytes, got {actual_sz}.",
+                retryable=True,
+                remediation="Chunk was incomplete in transit; retrying download.",
+            )
+
+        actual_hash = compute_sha256(part_path)
+        if expected_sha256 and actual_hash.lower() != expected_sha256.lower():
+            part_path.unlink(missing_ok=True)
+            raise ChunkVerificationError(
+                f"SHA-256 mismatch on downloaded chunk {dest_path.name}.",
+                retryable=True,
+                remediation="Downloaded chunk was corrupted; retrying download.",
+                details={"expected": expected_sha256, "actual": actual_hash},
+            )
+
+        part_path.replace(dest_path)
+        return dest_path, actual_hash
+
+    return execute_with_retry(
+        _download_and_verify,
+        policy=retry_policy or RetryPolicy(max_attempts=5, base_delay=3.0),
+        operation_name=f"Download {dest_path.name}",
+    )

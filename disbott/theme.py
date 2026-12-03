@@ -1,0 +1,510 @@
+"""Modern dark-mode theme, Windows DWM dark titlebar, and reusable UI helpers for Disbott."""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+import tkinter as tk
+from tkinter import ttk
+
+DARK_THEME: dict[str, str] = {
+    "bg_app": "#0f1117",
+    "bg_sidebar": "#141720",
+    "bg_card": "#1a1e29",
+    "bg_input": "#11141c",
+    "bg_header": "#212636",
+    "bg_hover": "#272d3f",
+    "bg_active_nav": "#22283a",
+    "border": "#2a3042",
+    "border_focus": "#5865f2",
+    "accent": "#5865f2",
+    "accent_hover": "#4752c4",
+    "success": "#23a55a",
+    "success_hover": "#1d8a4b",
+    "warning": "#f0b232",
+    "danger": "#f23f43",
+    "danger_hover": "#d83236",
+    "fg_primary": "#f2f3f5",
+    "fg_secondary": "#949ba4",
+    "fg_muted": "#6d7582",
+    "fg_accent": "#8ea1ff",
+    "log_bg": "#0c0e14",
+    "log_fg": "#d6dae2",
+}
+
+
+def enable_high_dpi() -> None:
+    """Enable per-monitor/system DPI awareness on Windows before Tk root creation."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+
+def apply_dark_titlebar(window: tk.Misc) -> None:
+    """Apply Windows 10/11 immersive dark mode to the native window titlebar."""
+    window.configure(bg=DARK_THEME["bg_app"])
+    if sys.platform != "win32":
+        return
+    try:
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        if not hwnd:
+            hwnd = window.winfo_id()
+        value = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10)
+            res = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                ctypes.byref(value),
+                ctypes.sizeof(value),
+            )
+            if res == 0:
+                break
+    except Exception:
+        pass
+
+
+def configure_dark_styles(root: tk.Tk) -> ttk.Style:
+    """Configure a modern dark-mode ttk theme based on 'clam'."""
+    t = DARK_THEME
+    style = ttk.Style(root)
+    style.theme_use("clam")
+
+    root.option_add("*Font", ("Segoe UI", 9))
+    root.option_add("*TCombobox*Listbox.background", t["bg_input"])
+    root.option_add("*TCombobox*Listbox.foreground", t["fg_primary"])
+    root.option_add("*TCombobox*Listbox.selectBackground", t["accent"])
+
+    # Frames & Labels
+    style.configure("TFrame", background=t["bg_app"])
+    style.configure("Sidebar.TFrame", background=t["bg_sidebar"])
+    style.configure("Card.TFrame", background=t["bg_card"])
+
+    style.configure("TLabel", background=t["bg_app"], foreground=t["fg_primary"], font=("Segoe UI", 9))
+    style.configure("Card.TLabel", background=t["bg_card"], foreground=t["fg_primary"], font=("Segoe UI", 9))
+    style.configure("CardMuted.TLabel", background=t["bg_card"], foreground=t["fg_secondary"], font=("Segoe UI", 9))
+    style.configure("CardAccent.TLabel", background=t["bg_card"], foreground=t["fg_accent"], font=("Segoe UI", 9, "bold"))
+    style.configure("PageTitle.TLabel", background=t["bg_app"], foreground=t["fg_primary"], font=("Segoe UI", 15, "bold"))
+    style.configure("PageSub.TLabel", background=t["bg_app"], foreground=t["fg_secondary"], font=("Segoe UI", 9))
+    style.configure("CardTitle.TLabel", background=t["bg_card"], foreground=t["fg_primary"], font=("Segoe UI", 10, "bold"))
+    style.configure("Banner.TLabel", background=t["bg_card"], foreground=t["fg_accent"], font=("Segoe UI", 9, "bold"))
+
+    # Entries
+    style.configure(
+        "TEntry",
+        fieldbackground=t["bg_input"],
+        foreground=t["fg_primary"],
+        insertcolor=t["fg_primary"],
+        bordercolor=t["border"],
+        lightcolor=t["border_focus"],
+        darkcolor=t["border"],
+        padding=(8, 6),
+        relief="flat",
+    )
+    style.map(
+        "TEntry",
+        bordercolor=[("focus", t["border_focus"]), ("!focus", t["border"])],
+        fieldbackground=[("disabled", t["bg_sidebar"])],
+        foreground=[("disabled", t["fg_muted"])],
+    )
+
+    # Checkbuttons
+    style.configure(
+        "Card.TCheckbutton",
+        background=t["bg_card"],
+        foreground=t["fg_primary"],
+        indicatorbackground=t["bg_input"],
+        indicatorforeground=t["accent"],
+        focuscolor=t["bg_card"],
+        font=("Segoe UI", 9),
+    )
+    style.map(
+        "Card.TCheckbutton",
+        background=[("active", t["bg_card"])],
+        indicatorbackground=[("selected", t["accent"]), ("!selected", t["bg_input"])],
+        indicatorforeground=[("selected", "#ffffff")],
+    )
+
+    # Buttons (Secondary default)
+    style.configure(
+        "TButton",
+        background=t["bg_hover"],
+        foreground=t["fg_primary"],
+        bordercolor=t["border"],
+        lightcolor=t["bg_hover"],
+        darkcolor=t["bg_hover"],
+        focuscolor=t["border_focus"],
+        borderwidth=1,
+        relief="flat",
+        padding=(12, 6),
+        font=("Segoe UI", 9),
+    )
+    style.map(
+        "TButton",
+        background=[("disabled", t["bg_sidebar"]), ("pressed", t["bg_active_nav"]), ("active", "#323950")],
+        foreground=[("disabled", t["fg_muted"])],
+    )
+
+    # Primary Accent Button (Blurple)
+    style.configure(
+        "Accent.TButton",
+        background=t["accent"],
+        foreground="#ffffff",
+        bordercolor=t["accent"],
+        lightcolor=t["accent"],
+        darkcolor=t["accent"],
+        borderwidth=0,
+        padding=(14, 7),
+        font=("Segoe UI", 9, "bold"),
+    )
+    style.map(
+        "Accent.TButton",
+        background=[("disabled", "#2c3259"), ("pressed", "#3c45a5"), ("active", t["accent_hover"])],
+        foreground=[("disabled", t["fg_muted"])],
+    )
+
+    # Success Button (Green)
+    style.configure(
+        "Success.TButton",
+        background=t["success"],
+        foreground="#ffffff",
+        bordercolor=t["success"],
+        borderwidth=0,
+        padding=(14, 7),
+        font=("Segoe UI", 9, "bold"),
+    )
+    style.map(
+        "Success.TButton",
+        background=[("disabled", "#1b442d"), ("pressed", "#197740"), ("active", t["success_hover"])],
+        foreground=[("disabled", t["fg_muted"])],
+    )
+
+    # Danger Button (Red)
+    style.configure(
+        "Danger.TButton",
+        background=t["danger"],
+        foreground="#ffffff",
+        bordercolor=t["danger"],
+        borderwidth=0,
+        padding=(14, 7),
+        font=("Segoe UI", 9, "bold"),
+    )
+    style.map(
+        "Danger.TButton",
+        background=[("disabled", "#4d1f23"), ("pressed", "#b9282c"), ("active", t["danger_hover"])],
+        foreground=[("disabled", t["fg_muted"])],
+    )
+
+    # Treeview
+    style.configure(
+        "Treeview",
+        background=t["bg_input"],
+        fieldbackground=t["bg_input"],
+        foreground=t["fg_primary"],
+        bordercolor=t["border"],
+        lightcolor=t["border"],
+        darkcolor=t["border"],
+        rowheight=28,
+        font=("Segoe UI", 9),
+    )
+    style.map(
+        "Treeview",
+        background=[("selected", t["accent"])],
+        foreground=[("selected", "#ffffff")],
+    )
+    style.configure(
+        "Treeview.Heading",
+        background=t["bg_header"],
+        foreground=t["fg_primary"],
+        bordercolor=t["border"],
+        lightcolor=t["bg_header"],
+        darkcolor=t["bg_header"],
+        relief="flat",
+        padding=(8, 6),
+        font=("Segoe UI", 9, "bold"),
+    )
+    style.map(
+        "Treeview.Heading",
+        background=[("active", t["bg_hover"])],
+    )
+
+    # Scrollbars
+    for orient in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+        style.configure(
+            orient,
+            background=t["bg_hover"],
+            troughcolor=t["bg_input"],
+            bordercolor=t["bg_input"],
+            arrowcolor=t["fg_secondary"],
+            lightcolor=t["bg_hover"],
+            darkcolor=t["bg_hover"],
+            relief="flat",
+            width=10,
+        )
+        style.map(
+            orient,
+            background=[("active", "#3a425c"), ("pressed", t["accent"])],
+        )
+
+    # Progressbar
+    style.configure(
+        "Horizontal.TProgressbar",
+        background=t["accent"],
+        troughcolor=t["bg_input"],
+        bordercolor=t["border"],
+        lightcolor=t["accent"],
+        darkcolor=t["accent"],
+        thickness=8,
+    )
+
+    return style
+
+
+def make_card(
+    parent: tk.Misc,
+    title: str | None = None,
+    subtitle: str | None = None,
+    *,
+    padx: int = 14,
+    pady: int = 12,
+) -> tk.Frame:
+    """Create a dark elevated card container with a subtle 1px border."""
+    t = DARK_THEME
+    card = tk.Frame(
+        parent,
+        bg=t["bg_card"],
+        highlightbackground=t["border"],
+        highlightthickness=1,
+        bd=0,
+        padx=padx,
+        pady=pady,
+    )
+    if title:
+        hdr = tk.Frame(card, bg=t["bg_card"])
+        hdr.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            hdr,
+            text=title,
+            bg=t["bg_card"],
+            fg=t["fg_primary"],
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        ).pack(side="left")
+        if subtitle:
+            tk.Label(
+                hdr,
+                text=subtitle,
+                bg=t["bg_card"],
+                fg=t["fg_secondary"],
+                font=("Segoe UI", 8),
+                anchor="e",
+            ).pack(side="right")
+    return card
+
+
+def make_log_console(parent: tk.Misc, height: int = 7) -> tk.Text:
+    """Create a dark terminal-style log console with scrollbar and semantic tags."""
+    t = DARK_THEME
+    wrap = tk.Frame(
+        parent,
+        bg=t["log_bg"],
+        highlightbackground=t["border"],
+        highlightthickness=1,
+        bd=0,
+    )
+    wrap.pack(fill="both", expand=True)
+
+    txt = tk.Text(
+        wrap,
+        height=height,
+        state="disabled",
+        wrap="word",
+        bg=t["log_bg"],
+        fg=t["log_fg"],
+        insertbackground=t["fg_primary"],
+        selectbackground=t["accent"],
+        selectforeground="#ffffff",
+        relief="flat",
+        bd=0,
+        padx=10,
+        pady=8,
+        font=("Consolas", 9),
+    )
+    sb = ttk.Scrollbar(wrap, orient="vertical", command=txt.yview)
+    txt.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y")
+    txt.pack(side="left", fill="both", expand=True)
+
+    txt.tag_configure("ok", foreground="#4ade80")
+    txt.tag_configure("err", foreground="#f87171")
+    txt.tag_configure("warn", foreground="#fbbf24")
+    txt.tag_configure("bot", foreground="#8ea1ff")
+    return txt
+
+
+def attach_treeview(parent: tk.Misc, tree: ttk.Treeview) -> None:
+    """Pack a Treeview with a matching dark vertical scrollbar inside a bordered container."""
+    t = DARK_THEME
+    box = tk.Frame(
+        parent,
+        bg=t["bg_input"],
+        highlightbackground=t["border"],
+        highlightthickness=1,
+        bd=0,
+    )
+    box.pack(fill="both", expand=True)
+    sb = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y")
+    tree.pack(in_=box, side="left", fill="both", expand=True)
+
+
+def bind_auto_wrap(
+    label: tk.Misc,
+    container: tk.Misc | None = None,
+    *,
+    pad: int = 24,
+    min_width: int = 140,
+) -> None:
+    """Dynamically update a label's wraplength when its container resizes."""
+    target = container or label.master
+    if target is None:
+        return
+
+    def _on_configure(event: tk.Event[tk.Misc]) -> None:
+        if event.width > 1:
+            try:
+                label.configure(wraplength=max(min_width, event.width - pad))
+            except tk.TclError:
+                pass
+
+    target.bind("<Configure>", _on_configure, add="+")
+
+
+class WrapButtonBar(tk.Frame):
+    """Flow-layout container that wraps child widgets onto new rows when narrow."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        bg: str | None = None,
+        hgap: int = 6,
+        vgap: int = 6,
+    ) -> None:
+        super().__init__(parent, bg=bg or DARK_THEME["bg_app"], bd=0, highlightthickness=0, height=1)
+        self.pack_propagate(False)
+        self._hgap = hgap
+        self._vgap = vgap
+        self._last_width = 0
+        self._last_count = 0
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<Map>", lambda _e: self.after_idle(self.reflow))
+
+    def _on_configure(self, event: tk.Event[tk.Misc]) -> None:
+        if event.width > 1:
+            self.reflow(event.width)
+
+    def reflow(self, width: int | None = None) -> None:
+        """Reflow child widgets into wrapped rows based on available width."""
+        avail = width if width is not None else self.winfo_width()
+        children = self.winfo_children()
+        if avail <= 1 or not children:
+            return
+        if avail == self._last_width and len(children) == self._last_count:
+            return
+        self._last_width = avail
+        self._last_count = len(children)
+
+        x = 0
+        y = 0
+        row_h = 0
+        for child in children:
+            req_w = max(child.winfo_reqwidth(), 1)
+            req_h = max(child.winfo_reqheight(), 1)
+            if x > 0 and x + req_w > avail:
+                y += row_h + self._vgap
+                x = 0
+                row_h = 0
+            child.place(x=x, y=y)
+            x += req_w + self._hgap
+            row_h = max(row_h, req_h)
+        self.configure(height=y + row_h + self._vgap)
+
+
+class ScrollableFrame(tk.Frame):
+    """Vertically scrollable container that stretches content to match available width."""
+
+    def __init__(self, parent: tk.Misc, *, bg: str | None = None) -> None:
+        t = DARK_THEME
+        bg_color = bg or t["bg_app"]
+        super().__init__(parent, bg=bg_color, bd=0, highlightthickness=0)
+
+        self.canvas = tk.Canvas(self, bg=bg_color, bd=0, highlightthickness=0)
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+
+        self.scrollbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+
+        self.body = tk.Frame(self.canvas, bg=bg_color, bd=0, highlightthickness=0)
+        self._win_id = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
+
+        self.body.bind("<Configure>", self._sync_scrollregion)
+        self.canvas.bind("<Configure>", self._sync_canvas_size)
+        self.canvas.bind("<Enter>", self._bind_mousewheel)
+        self.canvas.bind("<Leave>", self._unbind_mousewheel)
+
+    def _sync_scrollregion(self, _event: tk.Event[tk.Misc] | None = None) -> None:
+        try:
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except tk.TclError:
+            pass
+
+    def _sync_canvas_size(self, event: tk.Event[tk.Misc]) -> None:
+        if event.width <= 1 or event.height <= 1:
+            return
+        try:
+            req_h = self.body.winfo_reqheight()
+            target_h = max(event.height, req_h)
+            self.canvas.itemconfigure(self._win_id, width=event.width, height=target_h)
+            self._sync_scrollregion()
+        except tk.TclError:
+            pass
+
+    def refresh(self) -> None:
+        """Recompute inner window size and scrollregion after tab switches."""
+        try:
+            self.body.update_idletasks()
+            w = self.canvas.winfo_width()
+            h = self.canvas.winfo_height()
+            if w > 1 and h > 1:
+                req_h = self.body.winfo_reqheight()
+                self.canvas.itemconfigure(self._win_id, width=w, height=max(h, req_h))
+            self._sync_scrollregion()
+        except tk.TclError:
+            pass
+
+    def scroll_to_top(self) -> None:
+        """Reset vertical scroll position to the top."""
+        try:
+            self.canvas.yview_moveto(0.0)
+        except tk.TclError:
+            pass
+
+    def _on_mousewheel(self, event: tk.Event[tk.Misc]) -> None:
+        if isinstance(event.widget, (tk.Text, ttk.Treeview)):
+            return
+        delta = getattr(event, "delta", 0)
+        if delta:
+            self.canvas.yview_scroll(int(-1 * (delta / 120)), "units")
+
+    def _bind_mousewheel(self, _event: tk.Event[tk.Misc]) -> None:
+        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+
+    def _unbind_mousewheel(self, _event: tk.Event[tk.Misc]) -> None:
+        self.canvas.unbind_all("<MouseWheel>")
+

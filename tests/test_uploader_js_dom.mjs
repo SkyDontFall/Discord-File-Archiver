@@ -1,0 +1,267 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const [, , scriptPath, mode = 'syntax'] = process.argv;
+if (!scriptPath) {
+  console.error('Usage: node test_uploader_js_dom.mjs <script_path> <mode>');
+  process.exit(2);
+}
+
+const code = fs.readFileSync(scriptPath, 'utf8');
+
+// Always verify syntax cleanly
+new vm.Script(code, { filename: 'disbott_paste_script.js' });
+if (mode === 'syntax') {
+  console.log('SYNTAX_OK');
+  process.exit(0);
+}
+
+function createFakeDom(testMode) {
+  const elements = [];
+  const messages = [
+    { id: 'chat-messages-old1', innerText: 'previous chat message', textContent: 'previous chat message', querySelector: () => null },
+  ];
+  let composerAttachmentEl = null;
+  let dialogErrorEl = null;
+  let msgSeq = 1;
+  let hudEl = null;
+  const uploadTimings = [];
+  let lastPasteAt = 0;
+
+  // Forum-post mode state: starts on Forum overview (no chatBox until New Post clicked)
+  let forumState = testMode === 'forum_post' ? 'overview' : 'thread';
+  let forumTitle = '';
+  const newPostBtn = {
+    innerText: 'New Post',
+    textContent: 'New Post',
+    getAttribute: () => 'New Post',
+    closest: () => null,
+    click() {
+      forumState = 'composing';
+    },
+  };
+  const titleInputEl = {
+    tagName: 'INPUT',
+    value: '',
+    closest: () => null,
+    dispatchEvent(evt) {
+      if (evt && (evt.type === 'input' || evt.type === 'change')) {
+        forumTitle = this.value;
+      }
+    },
+  };
+  const postSubmitBtn = {
+    innerText: 'Post',
+    textContent: 'Post',
+    disabled: false,
+    closest: () => null,
+    click() {
+      assert.ok(forumTitle.trim().length > 0, 'Forum post title must be filled before clicking Post');
+      // Simulate submitting the first message + transitioning into the newly created thread!
+      forumState = 'thread';
+      chatBox.dispatchEvent(new FakeKeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13 }));
+    },
+  };
+
+  class FakeDataTransfer {
+    constructor() {
+      const files = [];
+      this.items = {
+        add(file) { files.push(file); },
+      };
+      this.files = files;
+    }
+  }
+
+  class FakeClipboardEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.clipboardData = init.clipboardData;
+      this.bubbles = !!init.bubbles;
+    }
+  }
+
+  class FakeKeyboardEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.key = init.key;
+      this.code = init.code;
+      this.keyCode = init.keyCode;
+    }
+  }
+
+  class FakeFile {
+    constructor(parts, name, opts = {}) {
+      this.parts = parts;
+      this.name = name;
+      this.type = opts.type || '';
+      this.size = parts.reduce((acc, p) => acc + (p.size ?? p.length ?? 0), 0);
+    }
+  }
+
+  function makeElement(tag) {
+    const children = {};
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: '',
+      style: {},
+      textContent: '',
+      innerText: '',
+      _innerHTML: '',
+      set innerHTML(val) {
+        this._innerHTML = val;
+        // Expose HUD controls by ID
+        for (const idName of ['disbott-count', 'disbott-file', 'disbott-phase', 'disbott-pause', 'disbott-stop', 'disbott-disk']) {
+          children['#' + idName] = makeElement('div');
+          children['#' + idName].id = idName;
+        }
+      },
+      get innerHTML() { return this._innerHTML; },
+      querySelector(sel) { return children[sel] || null; },
+      closest() { return null; },
+      remove() {
+        const idx = elements.indexOf(el);
+        if (idx >= 0) elements.splice(idx, 1);
+      },
+    };
+    return el;
+  }
+
+  const chatBox = {
+    focused: false,
+    focus() { this.focused = true; },
+    dispatchEvent(evt) {
+      if (evt.type === 'paste') {
+        const files = evt.clipboardData?.files || [];
+        assert.equal(files.length, 1, 'Each Discord message must paste strictly one file');
+        const file = files[0];
+        assert.ok(file, 'ClipboardEvent paste must carry a File in DataTransfer.items');
+        lastPasteAt = Date.now();
+        if (testMode === 'error_modal') {
+          dialogErrorEl = {
+            innerText: 'Your files are too powerful! Max file size exceeded.',
+            closest: () => null,
+          };
+          return true;
+        }
+        composerAttachmentEl = {
+          innerText: file.name,
+          textContent: file.name,
+          querySelector: () => null,
+        };
+        return true;
+      }
+      if (evt.type === 'keydown' && evt.key === 'Enter') {
+        if (!composerAttachmentEl) return true;
+        const fname = composerAttachmentEl.innerText;
+        // Discord clears composer immediately while chat message shows an active upload progressbar!
+        composerAttachmentEl = null;
+        const msgId = `chat-messages-new${msgSeq++}`;
+        const progressEl = { role: 'progressbar' };
+        const msgNode = {
+          id: msgId,
+          innerText: `${fname} Uploading...`,
+          textContent: `${fname} Uploading...`,
+          _uploading: true,
+          querySelector(sel) {
+            if (sel.includes('progressbar') && this._uploading) return progressEl;
+            if (sel.includes('a[href*') && !this._uploading) return { href: `https://cdn.discordapp.com/${fname}` };
+            return null;
+          },
+        };
+        messages.push(msgNode);
+
+        if (testMode === 'hud_stop') {
+          setTimeout(() => {
+            const stopBtn = hudEl?.querySelector('#disbott-stop');
+            if (stopBtn && typeof stopBtn.onclick === 'function') {
+              stopBtn.onclick();
+            }
+          }, 80);
+        } else {
+          // Keep message in Uploading state for 220ms before completing!
+          setTimeout(() => {
+            msgNode._uploading = false;
+            msgNode.innerText = `${fname}`;
+            msgNode.textContent = `${fname}`;
+            uploadTimings.push({ fname, elapsedMs: Date.now() - lastPasteAt });
+          }, 220);
+        }
+        return true;
+      }
+      return true;
+    },
+  };
+
+  const document = {
+    body: {
+      appendChild(el) {
+        elements.push(el);
+        if (el.id === 'disbott-hud') hudEl = el;
+      },
+    },
+    createElement(tag) {
+      return makeElement(tag);
+    },
+    querySelector(sel) {
+      if (sel.includes('data-slate-editor="true"')) return forumState === 'overview' ? null : chatBox;
+      if (sel.includes('channelAttachmentArea')) return composerAttachmentEl;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('data-slate-editor="true"')) return forumState === 'overview' ? [] : [chatBox];
+      if (sel === 'button, [role="button"]') return forumState === 'overview' ? [newPostBtn] : [];
+      if (sel.includes('placeholder*="title"')) return forumState === 'composing' ? [titleInputEl] : [];
+      if (sel === 'button[type="submit"], button') return forumState === 'composing' ? [postSubmitBtn] : [];
+      if (sel === '[id^="chat-messages-"]') return messages;
+      if (sel.includes('[role="dialog"]')) return dialogErrorEl ? [dialogErrorEl] : [];
+      return [];
+    },
+  };
+
+  return {
+    document,
+    uploadTimings,
+    getForumTitle: () => forumTitle,
+    FakeDataTransfer,
+    FakeClipboardEvent,
+    FakeKeyboardEvent,
+    FakeFile,
+  };
+}
+
+const dom = createFakeDom(mode);
+const discordFetch = (url, init = {}) => {
+  const headers = Object.assign({}, init.headers || {}, { Origin: 'https://discord.com' });
+  return globalThis.fetch(url, Object.assign({}, init, { headers }));
+};
+const sandbox = {
+  window: {},
+  document: dom.document,
+  DataTransfer: dom.FakeDataTransfer,
+  ClipboardEvent: dom.FakeClipboardEvent,
+  KeyboardEvent: dom.FakeKeyboardEvent,
+  Event: globalThis.Event,
+  File: dom.FakeFile,
+  CSS: { escape: (s) => s },
+  fetch: discordFetch,
+  AbortController: globalThis.AbortController,
+  setTimeout: globalThis.setTimeout,
+  clearTimeout: globalThis.clearTimeout,
+  console,
+  encodeURIComponent,
+  Math,
+  Date,
+  Set,
+  Map,
+  Array,
+  Error,
+  Promise,
+};
+sandbox.window = sandbox;
+
+vm.createContext(sandbox);
+const resultPromise = vm.runInContext(code, sandbox);
+await resultPromise;
+console.log(JSON.stringify({ ok: true, mode, forumTitle: dom.getForumTitle(), uploadTimings: dom.uploadTimings }));

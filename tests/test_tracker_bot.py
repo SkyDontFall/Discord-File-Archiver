@@ -1,0 +1,125 @@
+"""Unit tests for Discord Tracker Bot state, gap detection, duplicates, and index export."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from disbott.bot.discord_bot import DisbottTrackerBot
+from disbott.bot.tracker import ArchiveTrackerStore, parse_chunk_filename
+from disbott.config import AppConfig
+from disbott.models import IndexManifest, StagingChunk, StagingManifest
+
+
+def test_parse_chunk_filename() -> None:
+    assert parse_chunk_filename("files.7z.001") == ("files", 1)
+    assert parse_chunk_filename("my.project.backup.7z.042") == ("my.project.backup", 42)
+    assert parse_chunk_filename("readme.txt") is None
+    assert parse_chunk_filename("files.7z.staging.json") is None
+
+
+def test_tracker_out_of_order_gaps_duplicates_size_mismatch_and_export(tmp_path: Path) -> None:
+    store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
+
+    staging = StagingManifest(
+        archive_name="BigArchive",
+        archive_filename="BigArchive.7z",
+        original_name="big.iso",
+        original_size=3000,
+        original_sha256="orig_sha",
+        is_directory=False,
+        chunk_size_mb=990,
+        total_chunks=3,
+        bitwarden_item_name="BigArchive.7z",
+        bitwarden_item_id="bw-1",
+        staging_dir=str(tmp_path / "staging"),
+        chunks=[
+            StagingChunk(1, "BigArchive.7z.001", 1000, "sha1"),
+            StagingChunk(2, "BigArchive.7z.002", 1000, "sha2"),
+            StagingChunk(3, "BigArchive.7z.003", 950, "sha3"),
+        ],
+    )
+    store.register_staging_manifest(staging, guild_id="111", channel_id="222")
+
+    # Upload 003 and 001 out of order (002 missing)
+    store.record_uploaded_attachment(
+        filename="BigArchive.7z.003",
+        size=950,
+        message_id="3003",
+        channel_id="222",
+        guild_id="111",
+        attachment_url="https://cdn.example/003",
+    )
+    store.record_uploaded_attachment(
+        filename="BigArchive.7z.001",
+        size=1000,
+        message_id="3001",
+        channel_id="222",
+        guild_id="111",
+        attachment_url="https://cdn.example/001",
+    )
+
+    ev_partial = store.evaluate("BigArchive")
+    assert ev_partial is not None
+    assert not ev_partial.is_complete
+    assert ev_partial.missing_indices == [2]
+    assert ev_partial.missing_filenames == ["BigArchive.7z.002"]
+
+    # Upload 002 with wrong size first -> triggers SIZE_MISMATCH
+    store.record_uploaded_attachment(
+        filename="BigArchive.7z.002",
+        size=500,
+        message_id="3002_bad",
+        channel_id="222",
+        guild_id="111",
+        attachment_url="https://cdn.example/002_bad",
+    )
+    ev_bad = store.evaluate("BigArchive")
+    assert ev_bad is not None
+    assert not ev_bad.is_complete
+    assert len(ev_bad.size_warnings) == 1
+
+    # Re-upload 002 with correct size -> becomes VERIFIED, records duplicate link
+    store.record_uploaded_attachment(
+        filename="BigArchive.7z.002",
+        size=1000,
+        message_id="3002_good",
+        channel_id="222",
+        guild_id="111",
+        attachment_url="https://cdn.example/002_good",
+    )
+    ev_done = store.evaluate("BigArchive")
+    assert ev_done is not None
+    assert ev_done.is_complete
+    assert ev_done.missing_indices == []
+    assert len(ev_done.duplicate_warnings) == 1
+
+    # Export and reload across fresh store instance
+    out_file = store.export_index_file("BigArchive", tmp_path / "indexes")
+    assert out_file is not None and out_file.is_file()
+
+    loaded = IndexManifest.load(out_file)
+    assert loaded.verified_complete is True
+    assert [c.index for c in loaded.chunks] == [1, 2, 3]
+    assert loaded.chunks[0].message_url == "https://discord.com/channels/111/222/3001"
+    assert loaded.chunks[1].message_url == "https://discord.com/channels/111/222/3002_good"
+    assert loaded.chunks[1].duplicate_message_urls == ["https://discord.com/channels/111/222/3002_bad"]
+
+
+def test_discord_bot_registers_slash_commands(tmp_path: Path) -> None:
+    cfg = AppConfig(base_dir=tmp_path, discord_channel_id="222")
+    bot = DisbottTrackerBot(cfg)
+    cmd_names = {cmd.name for cmd in bot.tree.get_commands()}
+    assert {"track", "status", "scan", "export"}.issubset(cmd_names)
+
+
+def test_discord_bot_matches_forum_and_thread_parent_id(tmp_path: Path) -> None:
+    cfg = AppConfig(base_dir=tmp_path, discord_guild_id="111", discord_channel_id="222")
+    bot = DisbottTrackerBot(cfg)
+    # Direct channel match
+    assert bot._channel_matches(222, guild_id=111) is True
+    # Thread / Forum post inside configured channel (channel_id is thread ID, parent_id is 222)
+    assert bot._channel_matches(999888, guild_id=111, parent_id=222) is True
+    # Unrelated channel or guild
+    assert bot._channel_matches(999888, guild_id=111, parent_id=333) is False
+    assert bot._channel_matches(222, guild_id=444) is False
+

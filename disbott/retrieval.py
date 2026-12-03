@@ -1,0 +1,174 @@
+"""Phase 4 orchestrator: import index -> download segments -> Bitwarden key -> 7z extract -> verify."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Callable
+
+from .bitwarden import BitwardenClient
+from .config import AppConfig
+from .discord_api import DiscordRestClient
+from .downloader import download_chunk_with_resume
+from .exceptions import DisbottError, ManifestError
+from .hashing import compute_sha256, format_bytes
+from .models import IndexChunk, IndexManifest, RetrievalState
+from .preflight import check_disk_space
+from .sevenzip import SevenZipClient
+
+_LOG = logging.getLogger("disbott.retrieval")
+
+
+def validate_index_completeness(index: IndexManifest) -> None:
+    """Assert that an imported IndexManifest contains every sequential chunk 1..N without gaps."""
+    if not index.chunks:
+        raise ManifestError(
+            f"Index manifest '{index.archive_name}' contains zero chunks.",
+            code="ERR_MANIFEST_EMPTY",
+            remediation="Wait for chunks to be uploaded and re-export the index from Discord (/export).",
+        )
+
+    expected_total = index.total_chunks or max(c.index for c in index.chunks)
+    present_indices = {c.index for c in index.chunks}
+    missing = [i for i in range(1, expected_total + 1) if i not in present_indices]
+    if missing or not index.verified_complete:
+        missing_str = ", ".join(f"{index.archive_filename}.{i:03d}" for i in (missing or index.missing_indices))
+        raise ManifestError(
+            f"Archive '{index.archive_name}' is incomplete; cannot restore until missing chunks are uploaded: {missing_str}",
+            code="ERR_MANIFEST_INCOMPLETE",
+            remediation="Upload the missing segments shown above to Discord, then re-export the index file.",
+            details={"missing_indices": missing or index.missing_indices},
+        )
+
+
+def retrieve_and_restore(
+    index_path: Path,
+    config: AppConfig,
+    *,
+    output_dir: Path | None = None,
+    bw_client: BitwardenClient | None = None,
+    sz_client: SevenZipClient | None = None,
+    discord_client: DiscordRestClient | None = None,
+    status_cb: Callable[[str], None] | None = None,
+    chunk_progress_cb: Callable[[int, int, str], None] | None = None,
+    extract_progress_cb: Callable[[int], None] | None = None,
+) -> Path:
+    """
+    Download all chunks referenced by index_path, fetch secret from Bitwarden, and decrypt.
+
+    Persists RetrievalState so partial multi-GB downloads resume cleanly after interruptions.
+    Returns the final extracted directory path.
+    """
+    def emit(msg: str) -> None:
+        _LOG.info(msg)
+        if status_cb is not None:
+            status_cb(msg)
+
+    emit(f"Loading index manifest: {index_path.name}")
+    index = IndexManifest.load(index_path)
+    validate_index_completeness(index)
+
+    total_download_bytes = sum(c.size for c in index.chunks)
+    base_restore_root = config.resolved_restore_dir().resolve()
+    restore_root = (base_restore_root / index.archive_name).resolve()
+    if not restore_root.is_relative_to(base_restore_root):
+        raise ManifestError("Archive name escapes restore directory.", code="ERR_UNSAFE_PATH")
+    chunks_dir = restore_root / "chunks"
+    extracted_dir = (output_dir or (restore_root / "extracted")).resolve()
+    state_path = restore_root / f"{index.archive_name}.retrieval_state.json"
+
+    already_present_bytes = 0
+    for c in index.chunks:
+        existing = chunks_dir / c.filename
+        if existing.is_file() and existing.stat().st_size == c.size:
+            already_present_bytes += c.size
+    remaining_download_bytes = max(0, total_download_bytes - already_present_bytes)
+    needed_disk_bytes = remaining_download_bytes + total_download_bytes
+
+    emit(f"Pre-flight: Checking disk space (~{format_bytes(needed_disk_bytes)} needed for remaining chunks + extraction)...")
+    check_disk_space(restore_root, needed_disk_bytes, safety_factor=1.05)
+
+    sz = sz_client or SevenZipClient(config.resolve_sevenzip())
+    bw = bw_client or BitwardenClient(config.resolve_bitwarden())
+    bw.ensure_unlocked()
+
+    dc = discord_client
+    if dc is None and config.discord_bot_token:
+        dc = DiscordRestClient(config.discord_bot_token)
+
+    state = RetrievalState.load_or_create(state_path, index.archive_name)
+
+    emit(f"Bitwarden: Looking up secret for '{index.archive_filename}'...")
+    _item, password = bw.get_archive_credentials(
+        index.archive_filename,
+        item_name=index.bitwarden_item_name,
+        item_id=index.bitwarden_item_id,
+    )
+
+    sorted_chunks = sorted(index.chunks, key=lambda c: c.index)
+    downloaded_files: list[Path] = []
+
+    for idx_pos, chunk in enumerate(sorted_chunks, start=1):
+        dest_file = (chunks_dir / chunk.filename).resolve()
+        if not dest_file.is_relative_to(chunks_dir.resolve()):
+            raise ManifestError(f"Chunk path escapes chunks directory: {chunk.filename}", code="ERR_UNSAFE_PATH")
+        if chunk_progress_cb is not None:
+            chunk_progress_cb(idx_pos, len(sorted_chunks), chunk.filename)
+
+        emit(f"Downloading [{idx_pos}/{len(sorted_chunks)}]: {chunk.filename} ({format_bytes(chunk.size)})...")
+        url_provider = _build_url_provider(chunk, dc)
+        saved_path, verified_hash = download_chunk_with_resume(
+            url_provider,
+            dest_file,
+            expected_size=chunk.size if chunk.size > 0 else None,
+            expected_sha256=chunk.sha256,
+        )
+        downloaded_files.append(saved_path)
+        state.completed_chunks[str(chunk.index)] = {
+            "filename": chunk.filename,
+            "path": str(saved_path),
+            "sha256": verified_hash,
+        }
+        state.save(state_path)
+
+    first_volume = chunks_dir / sorted_chunks[0].filename
+    emit(f"7-Zip: Testing encrypted archive integrity on {first_volume.name}...")
+    sz.test_archive(first_volume, password)
+
+    emit(f"7-Zip: Extracting decrypted archive into {extracted_dir}...")
+    sz.extract_archive(first_volume, extracted_dir, password, progress_cb=extract_progress_cb)
+    state.extracted = True
+
+    if index.original_sha256 and index.original_name:
+        restored_file = extracted_dir / index.original_name
+        if restored_file.is_file():
+            emit(f"Verifying restored file SHA-256 for {index.original_name}...")
+            actual_sha = compute_sha256(restored_file)
+            if actual_sha.lower() != index.original_sha256.lower():
+                raise DisbottError(
+                    f"Restored file SHA-256 mismatch for '{index.original_name}'!",
+                    code="ERR_RESTORED_HASH_MISMATCH",
+                    remediation="Re-run retrieval to re-verify downloaded chunks.",
+                    details={"expected": index.original_sha256, "actual": actual_sha},
+                )
+            state.verified_output = True
+
+    state.save(state_path)
+    emit(f"Restoration complete! Files extracted to {extracted_dir}")
+    return extracted_dir
+
+
+def _build_url_provider(chunk: IndexChunk, dc: DiscordRestClient | None) -> Callable[[], str]:
+    """Prefer refreshing fresh signed CDN URL via Discord Bot API, falling back to stored URL."""
+    def _provide() -> str:
+        if dc is not None and chunk.channel_id and chunk.message_id:
+            return dc.resolve_attachment_url(chunk.channel_id, chunk.message_id, chunk.filename)
+        if chunk.attachment_url:
+            return chunk.attachment_url
+        raise ManifestError(
+            f"No attachment URL or Discord message reference available for {chunk.filename}.",
+            code="ERR_MISSING_DOWNLOAD_URL",
+            remediation="Configure your Discord Bot Token in Settings to resolve message attachment URLs.",
+        )
+
+    return _provide

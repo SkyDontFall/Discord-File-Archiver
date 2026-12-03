@@ -1,0 +1,1020 @@
+"""Local HTTP staging bridge + Discord Web DevTools Console paste uploader.
+
+Adapts owo-helper-pro.js's Slate editor ClipboardEvent('paste') + KeyboardEvent('keydown', Enter)
+pattern so uploads run inside the user's own Discord Web DevTools console (Ctrl+Shift+I) while the
+Discord Bot remains strictly passive on the server.
+"""
+
+from __future__ import annotations
+
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+import mimetypes
+from pathlib import Path
+import secrets
+import threading
+from typing import Any, Callable
+from urllib.parse import parse_qs, unquote, urlparse
+
+from .bot.tracker import ArchiveTrackerStore, parse_chunk_filename
+from .exceptions import DisbottError
+from .models import StagingManifest, validate_safe_filename
+
+_LOG = logging.getLogger("disbott.uploader")
+_STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+_MAX_STATUS_BODY_BYTES = 64 * 1024  # 64 KiB
+_ALLOWED_CORS_ORIGINS = frozenset({
+    "https://discord.com",
+    "https://ptb.discord.com",
+    "https://canary.discord.com",
+})
+
+
+def resolve_staging_manifest(target: Path) -> tuple[StagingManifest, Path]:
+    """Resolve a .staging.json path or staging job directory into (StagingManifest, manifest_path)."""
+    if target.is_dir():
+        candidates = sorted(target.glob("*.staging.json"))
+        if not candidates:
+            raise DisbottError(
+                f"No *.staging.json manifest found in directory: {target}",
+                code="ERR_STAGING_MANIFEST_MISSING",
+                remediation="Run 'Encrypt & Stage' first or select the .staging.json file directly.",
+            )
+        if len(candidates) > 1:
+            raise DisbottError(
+                f"Multiple *.staging.json files found in {target}; specify one directly.",
+                code="ERR_STAGING_MANIFEST_AMBIGUOUS",
+            )
+        manifest_path = candidates[0]
+    else:
+        manifest_path = target
+
+    if not manifest_path.is_file():
+        raise DisbottError(
+            f"Staging manifest not found: {manifest_path}",
+            code="ERR_STAGING_MANIFEST_MISSING",
+        )
+
+    manifest = StagingManifest.load(manifest_path)
+    return manifest, manifest_path
+
+
+def discover_staging_manifests(staging_root: Path) -> list[tuple[StagingManifest, Path]]:
+    """Find all valid *.staging.json manifests under staging_root sorted newest first."""
+    if not staging_root.exists():
+        return []
+    found: list[tuple[float, StagingManifest, Path]] = []
+    for path in staging_root.rglob("*.staging.json"):
+        try:
+            manifest = StagingManifest.load(path)
+            found.append((path.stat().st_mtime, manifest, path))
+        except Exception:
+            continue
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [(m, p) for _ts, m, p in found]
+
+
+def collect_upload_files(manifest: StagingManifest, manifest_path: Path) -> list[Path]:
+    """Return ordered list of verified staging files (.staging.json + .7z.NNN chunks)."""
+    raw_dir = str(manifest.staging_dir or ".").strip()
+    if raw_dir in ("", ".") or not Path(raw_dir).is_absolute():
+        staging_dir = manifest_path.parent.resolve()
+    else:
+        staging_dir = Path(raw_dir).resolve()
+    files: list[Path] = [manifest_path.resolve()]
+    for chunk in sorted(manifest.chunks, key=lambda c: c.index):
+        validate_safe_filename(chunk.filename, "chunk.filename")
+        parsed = parse_chunk_filename(chunk.filename)
+        if parsed is None or parsed[0].lower() != manifest.archive_name.lower():
+            raise DisbottError(
+                f"Staging manifest references unexpected file '{chunk.filename}'.",
+                code="ERR_UNSAFE_PATH",
+            )
+        chunk_path = (staging_dir / chunk.filename).resolve()
+        if not chunk_path.is_relative_to(staging_dir):
+            raise DisbottError(
+                f"Chunk path escapes staging directory: {chunk.filename}",
+                code="ERR_UNSAFE_PATH",
+            )
+        if not chunk_path.is_file():
+            raise DisbottError(
+                f"Staged chunk file missing: {chunk_path}",
+                code="ERR_STAGED_CHUNK_MISSING",
+                remediation="Re-run staging or verify the staging directory contents.",
+            )
+        files.append(chunk_path)
+    return files
+
+
+def generate_discord_paste_script(
+    port: int,
+    token: str,
+    delay_ms: int = 1500,
+    *,
+    skip_uploaded: bool = True,
+) -> str:
+    """Generate the self-contained Discord Web DevTools Console script using ClipboardEvent paste."""
+    base_url = f"http://127.0.0.1:{port}"
+    skip_flag = "true" if skip_uploaded else "false"
+    return f"""(async () => {{
+  const BASE = {json.dumps(base_url)};
+  const TOKEN = {json.dumps(token)};
+  const DELAY_MS = {int(delay_ms)};
+  const SKIP_UPLOADED = {skip_flag};
+  const BOX_SELECTOR = '[data-slate-editor="true"][data-slate-node="value"][role="textbox"]:not([aria-label*="Search" i])';
+  const COMPOSER_ATTACH_SELECTOR = '[class*="channelAttachmentArea"], [class*="uploadArea"], [class*="upload_"], [aria-label*="Remove Attachment"]';
+  const MSG_SELECTOR = '[id^="chat-messages-"]';
+
+  if (window.__disbottUploadCleanup) {{
+    try {{ window.__disbottUploadCleanup(); }} catch (_e) {{}}
+  }}
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let paused = false;
+  let stopped = false;
+  let activeAbort = null;
+  let localDiskHandles = null; // Optional FileSystemFileHandle map from showDirectoryPicker()
+
+  function weightedDelayMs(baseMs) {{
+    const r = Math.random();
+    const factor = r < 0.7 ? (0.9 + Math.random() * 0.25) : (1.15 + Math.random() * 0.45);
+    return Math.max(500, Math.round(baseMs * factor));
+  }}
+
+  async function report(payload) {{
+    try {{
+      await fetch(`${{BASE}}/status?token=${{encodeURIComponent(TOKEN)}}`, {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(payload),
+      }});
+    }} catch (_e) {{}}
+  }}
+
+  function isBoxReady(el) {{
+    if (!el) return false;
+    if (el.isConnected === false) return false;
+    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
+    return true;
+  }}
+
+  function getBox() {{
+    const boxes = Array.from(document.querySelectorAll(BOX_SELECTOR)).filter(isBoxReady);
+    if (boxes.length <= 1) return boxes[0] || null;
+    const threadBox = boxes.find((el) =>
+      el.closest('[class*="thread" i], [aria-label*="Thread" i], [class*="chatTarget" i]')
+    );
+    return threadBox || boxes[boxes.length - 1];
+  }}
+
+  async function waitForThreadComposerReady(timeoutMs = 15000) {{
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs && !stopped) {{
+      if (!findForumTitleInput()) {{
+        const box = getBox();
+        if (box && isBoxReady(box)) {{
+          try {{ box.focus(); }} catch (_e) {{}}
+          return box;
+        }}
+      }}
+      await sleep(150);
+    }}
+    return getBox();
+  }}
+
+  function findForumNewPostButton() {{
+    const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+    return btns.find((el) => {{
+      if (el.closest('#disbott-hud')) return false;
+      const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
+      return /^new post$/i.test(txt);
+    }}) || null;
+  }}
+
+  function findForumTitleInput() {{
+    const inputs = Array.from(document.querySelectorAll(
+      'input[placeholder*="title" i], textarea[placeholder*="title" i], input[aria-label*="title" i], textarea[aria-label*="title" i]'
+    ));
+    return inputs.find((el) => !el.closest('#disbott-hud')) || null;
+  }}
+
+  function findForumPostSubmitButton() {{
+    const btns = Array.from(document.querySelectorAll('button[type="submit"], button'));
+    return btns.find((el) => {{
+      if (el.closest('#disbott-hud')) return false;
+      const txt = (el.innerText || el.textContent || '').trim();
+      return /^(post|create post)$/i.test(txt);
+    }}) || null;
+  }}
+
+  function setReactInputValue(el, value) {{
+    if (!el) return;
+    const proto = el.tagName === 'TEXTAREA'
+      ? (window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype)
+      : (window.HTMLInputElement && window.HTMLInputElement.prototype);
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+    if (desc && typeof desc.set === 'function') {{
+      desc.set.call(el, value);
+    }} else {{
+      el.value = value;
+    }}
+    if (typeof Event === 'function') {{
+      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }}
+  }}
+
+  function cssEscape(val) {{
+    return (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+      ? CSS.escape(val)
+      : val.replace(/[^a-zA-Z0-9_-]/g, '\\\\$&');
+  }}
+
+  function elementMatchesFilename(el, filename) {{
+    if (!el || !filename) return false;
+    const altName = filename.replace(/\\s+/g, '_');
+    const txt = el.innerText || el.textContent || '';
+    if (txt.includes(filename) || txt.includes(altName)) return true;
+    const esc1 = cssEscape(filename);
+    const esc2 = cssEscape(altName);
+    const enc1 = encodeURIComponent(filename);
+    return !!el.querySelector(
+      `a[href*="${{enc1}}"], a[href*="${{esc2}}"], [title*="${{esc1}}"], [title*="${{esc2}}"], [aria-label*="${{esc1}}"], [aria-label*="${{esc2}}"]`
+    );
+  }}
+
+  function hasComposerAttachment(filename) {{
+    const area = document.querySelector(COMPOSER_ATTACH_SELECTOR);
+    if (!area) return false;
+    if (!filename) return true;
+    return elementMatchesFilename(area, filename);
+  }}
+
+  function detectDiscordError() {{
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [class*="modal"], [class*="error"]'));
+    for (const d of dialogs) {{
+      if (d.closest('#disbott-hud')) continue;
+      const txt = (d.innerText || d.textContent || '').trim();
+      if (!txt) continue;
+      if (/files are too powerful|exceeds maximum size|max file size|cannot upload/i.test(txt)) {{
+        return 'Discord rejected file size ("Your files are too powerful"). Lower chunk size to 950 MB.';
+      }}
+      if (/you are being rate limited|slow down/i.test(txt)) {{
+        return 'Discord rate-limited uploads.';
+      }}
+      if (/upload failed|failed to upload/i.test(txt)) {{
+        return 'Discord reported an upload failure.';
+      }}
+    }}
+    return null;
+  }}
+
+  function snapshotMessageIds() {{
+    return new Set(Array.from(document.querySelectorAll(MSG_SELECTOR)).map((el) => el.id));
+  }}
+
+  function findMessageForFile(filename, beforeIds) {{
+    const allMsgs = Array.from(document.querySelectorAll(MSG_SELECTOR));
+    const candidates = allMsgs.filter((el) => !beforeIds.has(el.id));
+    const searchPool = candidates.length ? candidates : allMsgs.slice(-4);
+    for (let i = searchPool.length - 1; i >= 0; i--) {{
+      const el = searchPool[i];
+      if (elementMatchesFilename(el, filename)) {{
+        return el;
+      }}
+    }}
+    return null;
+  }}
+
+  function isMessageStillUploading(msgEl) {{
+    if (!msgEl) return false;
+    if (msgEl.querySelector('[role="progressbar"], [class*="progressBar"], [class*="uploading"]')) {{
+      return true;
+    }}
+    const txt = msgEl.innerText || msgEl.textContent || '';
+    if (/\\bUploading\\b/i.test(txt)) return true;
+    const cancelBtn = msgEl.querySelector('[aria-label*="Cancel" i]');
+    if (cancelBtn) return true;
+    return false;
+  }}
+
+  function dispatchEnter(box) {{
+    box.focus();
+    box.dispatchEvent(new KeyboardEvent('keydown', {{
+      key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
+    }}));
+  }}
+
+  async function waitWhilePaused() {{
+    while (paused && !stopped) {{
+      await sleep(250);
+    }}
+  }}
+
+  // ── Floating HUD (modeled on owo-helper-pro.js) ──
+  const hud = document.createElement('div');
+  hud.id = 'disbott-hud';
+  hud.style.cssText = [
+    'position:fixed', 'top:64px', 'right:20px', 'z-index:100000',
+    'width:330px', 'background:#16181d', 'color:#e5e7eb',
+    'border:1px solid rgba(255,255,255,0.12)', 'border-radius:12px',
+    'box-shadow:0 16px 40px rgba(0,0,0,0.65)', 'padding:12px',
+    'font-family:"gg sans",Inter,system-ui,sans-serif', 'font-size:12px',
+  ].join(';');
+  hud.innerHTML = `
+    <div id="disbott-drag" style="display:flex;align-items:center;justify-content:space-between;cursor:grab;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid rgba(255,255,255,0.08)">
+      <b style="color:#fff;font-size:13px">📦 Disbott Paste Uploader</b>
+      <span id="disbott-count" style="color:#93c5fd;font-weight:700">0 / 0</span>
+    </div>
+    <div id="disbott-file" style="color:#d1d5db;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:4px">Connecting...</div>
+    <div id="disbott-phase" style="color:#9ca3af;font-size:11px;margin-bottom:10px">Fetching manifest from Python...</div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
+      <button id="disbott-pause" style="flex:1;padding:6px 8px;border:none;border-radius:7px;background:#f59e0b;color:#1f1503;font-weight:700;cursor:pointer">Pause</button>
+      <button id="disbott-stop" style="flex:1;padding:6px 8px;border:none;border-radius:7px;background:#ef4444;color:#fff;font-weight:700;cursor:pointer">Stop</button>
+      <button id="disbott-disk" title="Read staged chunks straight from disk without HTTP transfer" style="width:100%;padding:6px 8px;border:1px solid rgba(255,255,255,0.16);border-radius:7px;background:#262a33;color:#e5e7eb;font-weight:600;cursor:pointer">Pick Staging Folder (Zero-Copy Fallback)</button>
+    </div>
+  `;
+  document.body.appendChild(hud);
+
+  const countEl = hud.querySelector('#disbott-count');
+  const fileEl = hud.querySelector('#disbott-file');
+  const phaseEl = hud.querySelector('#disbott-phase');
+  const pauseBtn = hud.querySelector('#disbott-pause');
+  const stopBtn = hud.querySelector('#disbott-stop');
+  const diskBtn = hud.querySelector('#disbott-disk');
+
+  const setHud = (countTxt, fileTxt, phaseTxt) => {{
+    if (countTxt !== null) countEl.textContent = countTxt;
+    if (fileTxt !== null) fileEl.textContent = fileTxt;
+    if (phaseTxt !== null) phaseEl.textContent = phaseTxt;
+  }};
+
+  pauseBtn.onclick = async () => {{
+    paused = !paused;
+    pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+    setHud(null, null, paused ? 'Paused by user' : 'Resuming...');
+    await report({{ event: paused ? 'paused' : 'resumed' }});
+  }};
+
+  stopBtn.onclick = async () => {{
+    stopped = true;
+    paused = false;
+    if (activeAbort) {{
+      try {{ activeAbort.abort(); }} catch (_e) {{}}
+    }}
+    setHud(null, null, 'Stopped by user');
+    await report({{ event: 'stopped', message: 'Stopped from Discord HUD.' }});
+    cleanup();
+  }};
+
+  diskBtn.onclick = async () => {{
+    if (typeof window.showDirectoryPicker !== 'function') {{
+      setHud(null, null, 'showDirectoryPicker() not supported in this browser.');
+      return;
+    }}
+    try {{
+      const dir = await window.showDirectoryPicker({{ mode: 'read' }});
+      const map = new Map();
+      for await (const [name, handle] of dir.entries()) {{
+        if (handle.kind === 'file') map.set(name, handle);
+      }}
+      localDiskHandles = map;
+      diskBtn.textContent = `Disk Folder Active (${{map.size}} files)`;
+      diskBtn.style.background = '#14532d';
+    }} catch (_e) {{}}
+  }};
+
+  function cleanup() {{
+    try {{ hud.remove(); }} catch (_e) {{}}
+    window.__disbottUploadCleanup = null;
+  }}
+  window.__disbottUploadCleanup = () => {{
+    stopped = true;
+    if (activeAbort) {{ try {{ activeAbort.abort(); }} catch (_e) {{}} }}
+    cleanup();
+  }};
+
+  if (!getBox() && !findForumNewPostButton()) {{
+    setHud('0 / 0', 'Error', 'Discord forum/thread composer not found. Open your backup Forum channel first.');
+    await report({{ event: 'error', message: 'Discord forum/thread composer not found in active tab.' }});
+    return;
+  }}
+
+  let manifest;
+  try {{
+    const res = await fetch(`${{BASE}}/manifest?token=${{encodeURIComponent(TOKEN)}}`);
+    if (!res.ok) throw new Error(`HTTP ${{res.status}}`);
+    manifest = await res.json();
+  }} catch (err) {{
+    setHud('0 / 0', 'Connection Failed', String(err));
+    await report({{ event: 'error', message: `Manifest fetch failed: ${{err}}` }});
+    return;
+  }}
+
+  const allFiles = manifest.files || [];
+  const queue = SKIP_UPLOADED ? allFiles.filter((f) => !f.already_uploaded) : allFiles;
+  const skippedCount = allFiles.length - queue.length;
+
+  await report({{
+    event: 'start',
+    total: queue.length,
+    message: `Queue ready (${{queue.length}} pending, ${{skippedCount}} skipped)`,
+  }});
+
+  if (queue.length === 0) {{
+    setHud(`${{allFiles.length}} / ${{allFiles.length}}`, manifest.archive_filename, 'All chunks already uploaded!');
+    await report({{ event: 'done', total: 0, message: 'All chunks already recorded by tracker bot.' }});
+    await sleep(2500);
+    cleanup();
+    return;
+  }}
+
+  let creatingForumPost = false;
+  if (!getBox()) {{
+    const newPostBtn = findForumNewPostButton();
+    if (newPostBtn) {{
+      setHud('0 / ' + queue.length, manifest.original_name || manifest.archive_filename, 'Opening new forum post...');
+      newPostBtn.click();
+      const openStart = Date.now();
+      while (Date.now() - openStart < 5000 && !stopped) {{
+        if (getBox()) break;
+        await sleep(100);
+      }}
+    }}
+  }}
+  const titleInput = findForumTitleInput();
+  if (titleInput) {{
+    creatingForumPost = true;
+    const desiredTitle = manifest.forum_title || manifest.original_name || manifest.archive_filename || manifest.archive_name || 'Disbott Archive';
+    if (!(titleInput.value || '').trim()) {{
+      setReactInputValue(titleInput, desiredTitle);
+    }}
+  }}
+  if (!getBox()) {{
+    setHud('0 / 0', 'Error', 'Discord chat box not found after opening post.');
+    await report({{ event: 'error', message: 'Discord chat box not found in active tab.' }});
+    return;
+  }}
+
+  for (let i = 0; i < queue.length; i++) {{
+    if (stopped) return;
+    await waitWhilePaused();
+    if (stopped) return;
+
+    const meta = queue[i];
+    const isStagingFile = /\\.staging\\.json$/i.test(meta.name);
+    const activeBox = getBox();
+    if (!activeBox) {{
+      await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: 'Chat box disappeared.' }});
+      setHud(null, meta.name, 'Error: Chat box disappeared.');
+      return;
+    }}
+
+    setHud(`${{i + 1}} / ${{queue.length}}`, meta.name, 'Fetching file...');
+    await report({{ event: 'file_start', filename: meta.name, index: i + 1, total: queue.length }});
+
+    let file = null;
+    try {{
+      if (localDiskHandles && localDiskHandles.has(meta.name)) {{
+        const diskFile = await localDiskHandles.get(meta.name).getFile();
+        file = diskFile;
+      }} else {{
+        activeAbort = new AbortController();
+        const fileRes = await fetch(
+          `${{BASE}}/files/${{encodeURIComponent(meta.name)}}?token=${{encodeURIComponent(TOKEN)}}`,
+          {{ signal: activeAbort.signal }}
+        );
+        if (!fileRes.ok) throw new Error(`HTTP ${{fileRes.status}}`);
+        let blob = await fileRes.blob();
+        file = new File([blob], meta.name, {{ type: meta.mime || 'application/octet-stream' }});
+        blob = null;
+      }}
+    }} catch (err) {{
+      if (stopped) return;
+      const msg = `Failed to load ${{meta.name}}: ${{err}}`;
+      setHud(null, meta.name, msg);
+      await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: msg }});
+      return;
+    }} finally {{
+      activeAbort = null;
+    }}
+
+    // Paste strictly one file per message into Discord's Slate editor (owo-helper-pro.js pattern)
+    setHud(null, meta.name, 'Pasting into Discord composer...');
+    activeBox.focus();
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    file = null;
+    activeBox.dispatchEvent(new ClipboardEvent('paste', {{ clipboardData: dt, bubbles: true, cancelable: true }}));
+
+    // Wait up to 10s for composer attachment preview to show this filename
+    let pastedVisible = false;
+    const pasteStart = Date.now();
+    while (Date.now() - pasteStart < 10000 && !stopped) {{
+      const modalErr = detectDiscordError();
+      if (modalErr) {{
+        setHud(null, meta.name, modalErr);
+        await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: modalErr }});
+        return;
+      }}
+      if (hasComposerAttachment(meta.name)) {{
+        pastedVisible = true;
+        break;
+      }}
+      await sleep(150);
+    }}
+    if (stopped) return;
+    if (!pastedVisible && !hasComposerAttachment(null)) {{
+      const msg = `Attachment preview did not appear for ${{meta.name}} after paste.`;
+      setHud(null, meta.name, msg);
+      await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: msg }});
+      return;
+    }}
+
+    await report({{ event: 'file_pasted', filename: meta.name, index: i + 1, total: queue.length }});
+    await sleep(220);
+
+    const beforeIds = snapshotMessageIds();
+    const isForumStarter = creatingForumPost && (i === 0 || isStagingFile);
+    if (isForumStarter) {{
+      const postBtn = findForumPostSubmitButton();
+      if (postBtn) {{
+        const tagWaitStart = Date.now();
+        while (postBtn.disabled && Date.now() - tagWaitStart < 30000 && !stopped) {{
+          setHud(null, meta.name, 'Select required forum tags to enable Post...');
+          await sleep(300);
+        }}
+        if (!postBtn.disabled) {{
+          postBtn.click();
+        }} else {{
+          await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: 'Forum Post button stayed disabled (required tags not selected).' }});
+          return;
+        }}
+      }} else {{
+        dispatchEnter(activeBox);
+      }}
+    }} else {{
+      dispatchEnter(activeBox);
+    }}
+
+    // Wait up to 8s for composer preview to clear into chat stream (retry Enter once if stuck)
+    let submitted = false;
+    const subStart = Date.now();
+    while (Date.now() - subStart < 8000 && !stopped) {{
+      if (!hasComposerAttachment(null) || (isForumStarter && !findForumTitleInput())) {{
+        submitted = true;
+        break;
+      }}
+      if (Date.now() - subStart > 2500 && hasComposerAttachment(null)) {{
+        if (isForumStarter) {{
+          const retryPostBtn = findForumPostSubmitButton();
+          if (retryPostBtn && !retryPostBtn.disabled) retryPostBtn.click();
+          else dispatchEnter(activeBox);
+        }} else {{
+          dispatchEnter(activeBox);
+        }}
+      }}
+      await sleep(200);
+    }}
+    if (stopped) return;
+    if (!submitted) {{
+      const msg = `Composer did not submit ${{meta.name}} on Enter.`;
+      setHud(null, meta.name, msg);
+      await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: msg }});
+      return;
+    }}
+
+    // Wait for REAL upload completion in the Discord message feed (up to 45 min for 950-990 MB)
+    setHud(null, meta.name, 'Uploading to Discord servers...');
+    await report({{ event: 'file_uploading', filename: meta.name, index: i + 1, total: queue.length }});
+
+    const uploadStart = Date.now();
+    let uploadConfirmed = false;
+    let botConfirmed = false;
+    while (Date.now() - uploadStart < 2700000 && !stopped) {{
+      const modalErr = detectDiscordError();
+      if (modalErr) {{
+        setHud(null, meta.name, modalErr);
+        await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: modalErr }});
+        return;
+      }}
+
+      const msgEl = findMessageForFile(meta.name, beforeIds);
+      const domFinished = Boolean(msgEl && !isMessageStillUploading(msgEl));
+      if (domFinished) {{
+        const failedTxt = (msgEl.innerText || msgEl.textContent || '');
+        if (/upload failed|retry upload/i.test(failedTxt)) {{
+          const msg = `Discord upload failed on message for ${{meta.name}}.`;
+          setHud(null, meta.name, msg);
+          await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: msg }});
+          return;
+        }}
+        uploadConfirmed = true;
+      }}
+
+      // Poll passive Discord Bot confirmation
+      try {{
+        const botRes = await fetch(
+          `${{BASE}}/bot-confirm?archive=${{encodeURIComponent(manifest.archive_name)}}&filename=${{encodeURIComponent(meta.name)}}&token=${{encodeURIComponent(TOKEN)}}`
+        );
+        if (botRes.ok) {{
+          const botJson = await botRes.json();
+          if (botJson.confirmed) {{
+            botConfirmed = true;
+            uploadConfirmed = true;
+          }}
+        }}
+      }} catch (_e) {{}}
+
+      if (uploadConfirmed || botConfirmed) break;
+      await sleep(600);
+    }}
+
+    if (stopped) return;
+    if (!uploadConfirmed) {{
+      const msg = `Timed out waiting for Discord to finish uploading ${{meta.name}}.`;
+      setHud(null, meta.name, msg);
+      await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: msg }});
+      return;
+    }}
+
+    if (isForumStarter) {{
+      creatingForumPost = false;
+      if (i < queue.length - 1) {{
+        setHud(null, meta.name, 'Waiting for new thread composer...');
+        const threadBox = await waitForThreadComposerReady(15000);
+        if (!threadBox) {{
+          const msg = 'New thread composer did not mount after creating Forum post.';
+          setHud(null, meta.name, msg);
+          await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: msg }});
+          return;
+        }}
+      }}
+    }}
+
+    setHud(null, meta.name, 'Uploaded & verified!');
+    await report({{ event: 'file_sent', filename: meta.name, index: i + 1, total: queue.length }});
+
+    if (i < queue.length - 1) {{
+      const waitMs = weightedDelayMs(DELAY_MS);
+      setHud(null, meta.name, `Cooling down (${{(waitMs / 1000).toFixed(1)}}s)...`);
+      await sleep(waitMs);
+    }}
+  }}
+
+  setHud(`${{queue.length}} / ${{queue.length}}`, manifest.archive_filename, 'All staged files uploaded!');
+  await report({{ event: 'done', total: queue.length, message: 'All staged files sent and verified.' }});
+  await sleep(3000);
+  cleanup();
+}})();"""
+
+
+class LocalUploadServer:
+    """Ephemeral localhost HTTP bridge streaming staged files to Discord Web's console script."""
+
+    def __init__(
+        self,
+        manifest: StagingManifest,
+        manifest_path: Path,
+        *,
+        bot_data_dir: Path | None = None,
+        skip_uploaded: bool = True,
+        idle_timeout_s: float = 1800.0,
+        auto_shutdown_on_done: bool = True,
+        status_cb: Callable[[str], None] | None = None,
+        progress_cb: Callable[[float], None] | None = None,
+    ) -> None:
+        self.manifest = manifest
+        self.manifest_path = manifest_path
+        self.bot_data_dir = bot_data_dir
+        self.skip_uploaded = skip_uploaded
+        self.idle_timeout_s = float(idle_timeout_s)
+        self.auto_shutdown_on_done = auto_shutdown_on_done
+        self.files = collect_upload_files(manifest, manifest_path)
+        self._file_map: dict[str, Path] = {p.name: p for p in self.files}
+        self.token = secrets.token_urlsafe(16)
+        self.status_cb = status_cb
+        self.progress_cb = progress_cb
+        self.done_event = threading.Event()
+        self.error_message: str | None = None
+        self.stopped_by_user: bool = False
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._idle_timer: threading.Timer | None = None
+        self._timer_lock = threading.Lock()
+
+    @property
+    def port(self) -> int:
+        if self._server is None:
+            raise RuntimeError("LocalUploadServer is not started.")
+        return int(self._server.server_address[1])
+
+    def _emit_status(self, msg: str) -> None:
+        _LOG.info(msg)
+        if self.status_cb:
+            self.status_cb(msg)
+
+    def _emit_progress(self, pct: float) -> None:
+        if self.progress_cb:
+            self.progress_cb(max(0.0, min(100.0, pct)))
+
+    def _load_tracker_confirmed(self) -> tuple[bool, set[str], dict[str, str], str, str]:
+        """Read bot tracker_state.json safely to identify already-confirmed files and thread resume target."""
+        if self.bot_data_dir is None:
+            return False, set(), {}, "", ""
+        state_file = self.bot_data_dir / "tracker_state.json"
+        if not state_file.is_file():
+            return False, set(), {}, "", ""
+        try:
+            store = ArchiveTrackerStore(state_file)
+            entry = store.archives.get(self.manifest.archive_name.lower())
+            if entry is None:
+                return False, set(), {}, "", ""
+            staging_registered = bool(entry.expected_chunks and entry.total_chunks)
+            confirmed = store.get_confirmed_filenames(self.manifest.archive_name)
+            urls = {
+                str(rec["filename"]): str(rec["message_url"])
+                for rec in entry.recorded_chunks.values()
+                if rec.get("filename") and rec.get("message_url")
+            }
+            thread_id = str(entry.channel_id or "")
+            guild_id = str(entry.guild_id or "")
+            return staging_registered, confirmed, urls, guild_id, thread_id
+        except Exception:
+            return False, set(), {}, "", ""
+
+    def _reset_idle_timer(self) -> None:
+        if self.idle_timeout_s <= 0:
+            return
+        with self._timer_lock:
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            if self._server is None:
+                return
+            t = threading.Timer(self.idle_timeout_s, self._on_idle_timeout)
+            t.daemon = True
+            t.start()
+            self._idle_timer = t
+
+    def _on_idle_timeout(self) -> None:
+        if self.done_event.is_set():
+            return
+        self.error_message = f"LocalUploadServer timed out after {int(self.idle_timeout_s)}s of inactivity."
+        self._emit_status(self.error_message)
+        self.done_event.set()
+        self.stop()
+
+    def _schedule_completion_shutdown(self) -> None:
+        if not self.auto_shutdown_on_done:
+            return
+        t = threading.Timer(0.5, self.stop)
+        t.daemon = True
+        t.start()
+
+    def start(self) -> int:
+        """Start the localhost server in a background daemon thread and return the bound port."""
+        if self._server is not None:
+            return self.port
+
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            timeout = 30
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                _LOG.debug("LocalUploadServer: " + format, *args)
+
+            def _send_cors_headers(self) -> None:
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin in _ALLOWED_CORS_ORIGINS:
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Disbott-Token")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+
+            def _check_host_and_origin(self) -> bool:
+                host = (self.headers.get("Host") or "").strip().lower()
+                if host != f"127.0.0.1:{parent.port}":
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Untrusted Host header"})
+                    return False
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin not in _ALLOWED_CORS_ORIGINS:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Untrusted or missing Origin header"})
+                    return False
+                return True
+
+            def _check_auth(self, parsed_query: dict[str, list[str]]) -> bool:
+                if not self._check_host_and_origin():
+                    return False
+                q_tok = parsed_query.get("token", [""])[0]
+                h_tok = self.headers.get("X-Disbott-Token", "")
+                if secrets.compare_digest(q_tok, parent.token) or secrets.compare_digest(h_tok, parent.token):
+                    parent._reset_idle_timer()
+                    return True
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid or missing upload token"})
+                return False
+
+            def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_OPTIONS(self) -> None:  # noqa: N802
+                if not self._check_host_and_origin():
+                    return
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self._send_cors_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                query = parse_qs(parsed.query)
+                if not self._check_auth(query):
+                    return
+
+                if parsed.path == "/manifest":
+                    staging_reg, confirmed_names, msg_urls, guild_id, thread_id = parent._load_tracker_confirmed()
+                    items = []
+                    for fpath in parent.files:
+                        mime, _ = mimetypes.guess_type(fpath.name)
+                        is_staging = fpath.name == parent.manifest_path.name
+                        already_up = (
+                            staging_reg if is_staging else (fpath.name in confirmed_names)
+                        )
+                        items.append(
+                            {
+                                "name": fpath.name,
+                                "size": fpath.stat().st_size,
+                                "mime": mime or "application/octet-stream",
+                                "already_uploaded": bool(already_up and parent.skip_uploaded),
+                                "message_url": msg_urls.get(fpath.name, ""),
+                            }
+                        )
+                    resume_url = (
+                        f"https://discord.com/channels/{guild_id}/{thread_id}"
+                        if (staging_reg and guild_id and thread_id)
+                        else ""
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "archive_name": parent.manifest.archive_name,
+                            "archive_filename": parent.manifest.archive_filename,
+                            "original_name": parent.manifest.original_name,
+                            "thread_id": thread_id if staging_reg else "",
+                            "resume_url": resume_url,
+                            "total_files": len(items),
+                            "files": items,
+                        },
+                    )
+                    return
+
+                if parsed.path == "/bot-confirm":
+                    fname = query.get("filename", [""])[0]
+                    staging_reg, confirmed_names, msg_urls, _gid, _tid = parent._load_tracker_confirmed()
+                    is_staging = fname == parent.manifest_path.name
+                    confirmed = staging_reg if is_staging else (fname in confirmed_names)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "filename": fname,
+                            "confirmed": confirmed,
+                            "message_url": msg_urls.get(fname, ""),
+                        },
+                    )
+                    return
+
+                if parsed.path.startswith("/files/"):
+                    filename = unquote(parsed.path[len("/files/"):])
+                    fpath = parent._file_map.get(filename)
+                    if fpath is None or not fpath.is_file():
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"File not found: {filename}"})
+                        return
+
+                    size = fpath.stat().st_size
+                    mime, _ = mimetypes.guess_type(fpath.name)
+                    self.send_response(HTTPStatus.OK)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", mime or "application/octet-stream")
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+
+                    with fpath.open("rb") as fh:
+                        while True:
+                            buf = fh.read(_STREAM_CHUNK_BYTES)
+                            if not buf:
+                                break
+                            try:
+                                self.wfile.write(buf)
+                            except (BrokenPipeError, ConnectionResetError):
+                                return
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                query = parse_qs(parsed.query)
+                if not self._check_auth(query):
+                    return
+
+                if parsed.path != "/status":
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                    return
+
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
+                    return
+                if length < 0 or length > _MAX_STATUS_BODY_BYTES:
+                    self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Status payload too large"})
+                    return
+                body = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    data = json.loads(body.decode("utf-8"))
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                    return
+
+                event = str(data.get("event", ""))
+                filename = str(data.get("filename", ""))
+                idx = int(data.get("index", 0) or 0)
+                total = int(data.get("total", len(parent.files)) or len(parent.files))
+                msg = str(data.get("message", ""))
+
+                if event == "start":
+                    parent._emit_status(f"Discord paste uploader connected ({msg or f'{total} file(s)'}).")
+                    parent._emit_progress(0.0)
+                elif event == "file_start":
+                    parent._emit_status(f"Fetching ({idx}/{total}): {filename}...")
+                elif event == "file_pasted":
+                    parent._emit_status(f"Pasted into Discord ({idx}/{total}): {filename}")
+                elif event == "file_uploading":
+                    parent._emit_status(f"Uploading to Discord servers ({idx}/{total}): {filename}...")
+                elif event == "file_sent":
+                    parent._emit_status(f"Verified sent ({idx}/{total}): {filename}")
+                    if total > 0:
+                        parent._emit_progress((idx / total) * 100.0)
+                elif event == "paused":
+                    parent._emit_status("Discord paste uploader paused in browser HUD.")
+                elif event == "resumed":
+                    parent._emit_status("Discord paste uploader resumed.")
+                elif event == "stopped":
+                    parent.stopped_by_user = True
+                    parent._emit_status("Discord paste uploader stopped by user from browser HUD.")
+                    parent.done_event.set()
+                    parent._schedule_completion_shutdown()
+                elif event == "error":
+                    parent.error_message = msg or "Unknown browser paste error"
+                    parent._emit_status(f"Upload error: {parent.error_message}")
+                    parent.done_event.set()
+                    parent._schedule_completion_shutdown()
+                elif event == "done":
+                    parent._emit_progress(100.0)
+                    parent._emit_status(msg or f"All {total} staged file(s) uploaded and verified!")
+                    parent.done_event.set()
+                    parent._schedule_completion_shutdown()
+
+                self._send_json(HTTPStatus.OK, {"ok": True})
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        self._reset_idle_timer()
+        return self.port
+
+    def build_paste_script(self, delay_ms: int = 1500) -> str:
+        """Build the browser paste script bound to this server's port and token."""
+        return generate_discord_paste_script(
+            self.port,
+            self.token,
+            delay_ms=delay_ms,
+            skip_uploaded=self.skip_uploaded,
+        )
+
+    def stop(self) -> None:
+        """Shut down the localhost HTTP server cleanly."""
+        with self._timer_lock:
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+        if self._server is not None:
+            srv = self._server
+            self._server = None
+            self._thread = None
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
