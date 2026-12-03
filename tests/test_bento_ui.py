@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from tkinter import messagebox
 from typing import Any
-import webbrowser
 
 import pytest
 
@@ -153,10 +153,17 @@ def test_bento_expand_logs_quick_actions_and_tooltips(
     assert app.btn_expand_logs.cget("text") == "Expand Logs"
     assert app._logs_box.winfo_width() <= app._telemetry_panel.winfo_width()
 
-    # Quick Action: Open Discord Web opens allowlisted URL
+    # Quick Action: Open Discord Web opens allowlisted URL in Playwright browser runner
     opened: list[str] = []
-    monkeypatch.setattr(webbrowser, "open", lambda u: opened.append(u) or True)
+    done = threading.Event()
+
+    def _fake_open(url: str, *, status_cb=None) -> None:
+        opened.append(url)
+        done.set()
+
+    monkeypatch.setattr(app.browser_runner, "open_interactive_session", _fake_open)
     app.btn_qa_discord.invoke()
+    assert done.wait(timeout=2.0)
     assert opened == ["https://discord.com/channels/111222333/444555666"]
 
     # Tooltips attached and show/hide cleanly
@@ -275,3 +282,30 @@ def test_pipeline_log_panel_is_capped(tmp_path: Path) -> None:
     assert f"line {_MAX_LOG_LINES + 499}" in app.telemetry_log.get("end-2l", "end")
     assert len(app._log_entries) <= _MAX_LOG_LINES + 200
     app._on_close()
+
+
+def test_settings_auto_save_chunk_size_password_length_and_upload_guard(tmp_path: Path) -> None:
+    app = DisbottApp(base_dir=tmp_path)
+    app.withdraw()
+    app.setup_and_unlock("BentoPass!2026")
+    _pump(app)
+
+    # Nothing staged -> Start Automated Upload is disabled
+    assert str(app.btn_auto_upload.cget("state")) == "disabled"
+
+    # Change chunk size & password length in Settings, then switch tabs -> auto-persisted & propagated
+    app.notebook.select(app.tab_settings)
+    app.var_chunk_mb.set("450")
+    app.var_password_length.set("48")
+    app.notebook.select(app.tab_stage)
+    _pump(app)
+
+    assert app.config_obj.chunk_size_mb == 450
+    assert app.config_obj.password_length == 48
+    assert "450 MB chunks" in app.var_src_info.get()
+    assert "-v450m" in app.var_backup_adv_flags.get()
+    app._on_close()
+
+    reloaded = AppConfig.load(tmp_path)
+    assert reloaded.chunk_size_mb == 450
+    assert reloaded.password_length == 48

@@ -149,3 +149,15 @@ def test_browser_runner_resumes_existing_forum_thread_and_injects_script(tmp_pat
         assert any("ClipboardEvent" in item for item in page.evaluated)
     finally:
         server.stop()
+
+
+def test_browser_runner_open_interactive_session_closes_cleanly(tmp_path: Path) -> None:
+    url = "https://discord.com/channels/1575550818197839983/1578071565114019974"
+    page = _FakePage([{"status": "ready", "href": url}])
+    page.is_closed = lambda: True  # Simulate user closing the window immediately
+    ctx = _FakeContext(page)
+    pw_cm = _FakePlaywrightCM(ctx)
+    runner = BrowserUploadRunner(tmp_path / "profile", playwright_factory=lambda: pw_cm)
+    runner.open_interactive_session(url)
+    assert page.goto_calls == [url]
+    assert runner.is_running is False

@@ -309,3 +309,53 @@ class BrowserUploadRunner:
         finally:
             with self._lock:
                 self._running = False
+
+    def open_interactive_session(
+        self,
+        target_url: str,
+        *,
+        status_cb: Callable[[str], None] | None = None,
+    ) -> None:
+        """Open the persistent Playwright Chromium profile at target_url until closed by the user."""
+        safe_url = validate_discord_channel_url(target_url)
+        with self._lock:
+            if self._running:
+                raise BrowserUploadError("Browser window is already open.")
+            self._running = True
+            self._stop_event.clear()
+
+        def emit(msg: str) -> None:
+            _LOG.info(msg)
+            if status_cb:
+                status_cb(msg)
+
+        pw_factory = self._get_playwright_factory()
+        try:
+            with pw_factory() as pw:
+                context, page = self._launch_hardened_context(pw)
+                try:
+                    emit(f"Browser: Opening Discord Web at {safe_url}...")
+                    page.goto(safe_url, wait_until="domcontentloaded", timeout=45000)
+                    emit("Browser: Discord Web window open. Sign in or inspect your Forum channel, then close the window when done.")
+                    while not self._stop_event.is_set():
+                        pages = getattr(context, "pages", None)
+                        if pages is not None and len(pages) == 0:
+                            break
+                        if hasattr(page, "is_closed") and page.is_closed():
+                            break
+                        try:
+                            if hasattr(page, "wait_for_timeout"):
+                                page.wait_for_timeout(400)
+                            else:
+                                time.sleep(0.4)
+                        except Exception:
+                            break
+                finally:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+        finally:
+            with self._lock:
+                self._running = False
+            emit("Browser: Discord Web window closed.")
