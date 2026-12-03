@@ -139,10 +139,10 @@ def test_bento_expand_logs_quick_actions_and_tooltips(
     _pump(app)
 
     # Expand Logs fills #bento-grid (window-level, NOT OS fullscreen)
-    assert app.btn_expand_logs.cget("text") == "⛶ Expand Logs"
+    assert app.btn_expand_logs.cget("text") == "Expand Logs"
     app._toggle_expand_logs()
     _pump(app)
-    assert app.btn_expand_logs.cget("text") == "✕ Back to Dashboard"
+    assert app.btn_expand_logs.cget("text") == "Back to Dashboard"
     assert not bool(app.attributes("-fullscreen"))
     assert abs(app._logs_box.winfo_width() - app._bento_grid.winfo_width()) <= 2
     assert abs(app._logs_box.winfo_height() - app._bento_grid.winfo_height()) <= 2
@@ -150,7 +150,7 @@ def test_bento_expand_logs_quick_actions_and_tooltips(
     # Back to Dashboard restores Logs inside Telemetry slot
     app._toggle_expand_logs()
     _pump(app)
-    assert app.btn_expand_logs.cget("text") == "⛶ Expand Logs"
+    assert app.btn_expand_logs.cget("text") == "Expand Logs"
     assert app._logs_box.winfo_width() <= app._telemetry_panel.winfo_width()
 
     # Quick Action: Open Discord Web opens allowlisted URL
@@ -257,4 +257,21 @@ def test_bento_tracker_bot_clean_labels_and_scan_status_export(
     assert exported_file.is_file()
     assert app.var_restore_index.get() == str(exported_file)
 
+    app._on_close()
+
+
+def test_pipeline_log_panel_is_capped(tmp_path: Path) -> None:
+    from disbott.gui import _MAX_LOG_LINES
+
+    app = DisbottApp(base_dir=tmp_path)
+    app.withdraw()
+    app.setup_and_unlock("BentoPass!2026")
+    for i in range(_MAX_LOG_LINES + 500):
+        app._append_log(app.telemetry_log, f"line {i}")
+    _pump(app)
+
+    panel_lines = int(app.telemetry_log.index("end-1c").split(".")[0])
+    assert panel_lines <= _MAX_LOG_LINES
+    assert f"line {_MAX_LOG_LINES + 499}" in app.telemetry_log.get("end-2l", "end")
+    assert len(app._log_entries) <= _MAX_LOG_LINES + 200
     app._on_close()
