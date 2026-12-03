@@ -216,7 +216,7 @@ def test_bento_tracker_bot_clean_labels_and_scan_status_export(
     )
     monkeypatch.setattr(
         "disbott.gui.DiscordRestClient.list_channel_messages",
-        lambda _self, _cid, limit=100: [
+        lambda _self, _cid, limit=100, before=None: [
             {
                 "id": "9001",
                 "timestamp": "2026-12-03T12:00:00Z",

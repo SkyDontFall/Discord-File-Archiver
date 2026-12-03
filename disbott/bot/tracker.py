@@ -183,6 +183,30 @@ class ArchiveTrackerStore:
         self.save()
         return entry
 
+    def ingest_staging_manifest(
+        self,
+        manifest: StagingManifest,
+        *,
+        guild_id: str = "",
+        channel_id: str = "",
+    ) -> str:
+        """Register a .staging.json seen on Discord. Returns 'registered', 'duplicate' or 'conflict'.
+
+        'conflict' means a *different* backup (different Bitwarden item) is already tracked under the
+        same name; it is never merged into the existing record.
+        """
+        existing = self.archives.get(manifest.archive_name.lower())
+        if existing is not None and existing.expected_chunks:
+            if (
+                manifest.bitwarden_item_id
+                and existing.bitwarden_item_id
+                and manifest.bitwarden_item_id != existing.bitwarden_item_id
+            ):
+                return "conflict"
+            return "duplicate"
+        self.register_staging_manifest(manifest, guild_id=guild_id, channel_id=channel_id)
+        return "registered"
+
     def register_total_chunks(
         self,
         archive_name: str,

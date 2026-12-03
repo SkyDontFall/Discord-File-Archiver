@@ -140,29 +140,21 @@ class DisbottTrackerBot(discord.Client):
                 try:
                     raw_bytes = await att.read()
                     staging = StagingManifest.from_dict(json.loads(raw_bytes.decode("utf-8")))
-                    existing = self.store.archives.get(staging.archive_name.lower())
-                    if existing is not None and existing.expected_chunks:
-                        if (
-                            staging.bitwarden_item_id
-                            and existing.bitwarden_item_id
-                            and staging.bitwarden_item_id != existing.bitwarden_item_id
-                        ):
-                            _LOG.error(
-                                "Staging manifest for '%s' belongs to a DIFFERENT backup than the one already "
-                                "tracked under that name; ignoring it. Re-stage the source to get a unique name.",
-                                staging.archive_name,
-                            )
-                        else:
-                            _LOG.warning(
-                                "Ignoring duplicate staging manifest upload for '%s' (already registered).",
-                                staging.archive_name,
-                            )
-                        continue
-                    self.store.register_staging_manifest(
+                    outcome = self.store.ingest_staging_manifest(
                         staging,
                         guild_id=guild_id,
                         channel_id=channel_id,
                     )
+                    if outcome == "conflict":
+                        _LOG.error(
+                            "Staging manifest for '%s' belongs to a DIFFERENT backup than the one already "
+                            "tracked under that name; ignoring it. Re-stage the source to get a unique name.",
+                            staging.archive_name,
+                        )
+                        continue
+                    if outcome == "duplicate":
+                        _LOG.debug("Staging manifest for '%s' already registered.", staging.archive_name)
+                        continue
                     touched.add(staging.archive_name)
                     _LOG.info("Registered staging manifest for '%s' (%d chunks)", staging.archive_name, staging.total_chunks)
                 except Exception as exc:
@@ -309,7 +301,7 @@ class DisbottTrackerBot(discord.Client):
                 threads_to_scan = list(getattr(channel, "threads", []))
                 if hasattr(channel, "archived_threads"):
                     try:
-                        async for archived in channel.archived_threads(limit=25):
+                        async for archived in channel.archived_threads(limit=None):
                             threads_to_scan.append(archived)
                     except Exception:
                         pass
