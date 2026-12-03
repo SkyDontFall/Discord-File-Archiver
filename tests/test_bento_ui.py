@@ -139,10 +139,10 @@ def test_bento_expand_logs_quick_actions_and_tooltips(
     _pump(app)
 
     # Expand Logs fills #bento-grid (window-level, NOT OS fullscreen)
-    assert app.btn_expand_logs.cget("text") == "⛶ Expand Logs"
+    assert app.btn_expand_logs.cget("text") == "Expand Logs"
     app._toggle_expand_logs()
     _pump(app)
-    assert app.btn_expand_logs.cget("text") == "✕ Back to Dashboard"
+    assert app.btn_expand_logs.cget("text") == "Back to Dashboard"
     assert not bool(app.attributes("-fullscreen"))
     assert abs(app._logs_box.winfo_width() - app._bento_grid.winfo_width()) <= 2
     assert abs(app._logs_box.winfo_height() - app._bento_grid.winfo_height()) <= 2
@@ -150,7 +150,7 @@ def test_bento_expand_logs_quick_actions_and_tooltips(
     # Back to Dashboard restores Logs inside Telemetry slot
     app._toggle_expand_logs()
     _pump(app)
-    assert app.btn_expand_logs.cget("text") == "⛶ Expand Logs"
+    assert app.btn_expand_logs.cget("text") == "Expand Logs"
     assert app._logs_box.winfo_width() <= app._telemetry_panel.winfo_width()
 
     # Quick Action: Open Discord Web opens allowlisted URL
