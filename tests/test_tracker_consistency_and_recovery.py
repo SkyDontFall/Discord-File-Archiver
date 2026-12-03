@@ -1,0 +1,175 @@
+"""Tracker writes survive Windows file locks, have one writer, and Discord-only recovery works."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+import pytest
+
+from disbott.bot.runner import BotRunner
+from disbott.bot.tracker import ArchiveTrackerStore
+from disbott.config import AppConfig
+from disbott.discord_api import DiscordRestClient
+from disbott.gui import DisbottApp
+from disbott.models import StagingChunk, StagingManifest, load_json_dict, save_json_atomic
+
+
+def _manifest(bw_id: str = "bw-1", total: int = 2) -> StagingManifest:
+    return StagingManifest(
+        archive_name="Docs",
+        archive_filename="Docs.7z",
+        original_name="Docs",
+        original_size=5000,
+        original_sha256=None,
+        is_directory=True,
+        chunk_size_mb=950,
+        total_chunks=total,
+        bitwarden_item_name="Docs.7z",
+        bitwarden_item_id=bw_id,
+        staging_dir="",
+        chunks=[StagingChunk(index=i, filename=f"Docs.7z.{i:03d}", size=100, sha256="a" * 64) for i in range(1, total + 1)],
+    )
+
+
+def test_atomic_save_retries_while_windows_holds_the_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def _locked_twice(src: Any, dst: Any) -> None:
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise PermissionError(5, "Access is denied")  # what Windows raises while a reader has dst open
+        real_replace(src, dst)
+
+    monkeypatch.setattr("disbott.models.os.replace", _locked_twice)
+    monkeypatch.setattr("disbott.models.time.sleep", lambda _s: None)
+    target = tmp_path / "tracker_state.json"
+    save_json_atomic(target, {"ok": True})
+    assert load_json_dict(target) == {"ok": True}
+    assert calls["n"] == 3
+    assert [p.name for p in tmp_path.iterdir()] == ["tracker_state.json"]  # no stray temp files
+
+
+def test_ingest_staging_manifest_outcomes(tmp_path: Path) -> None:
+    store = ArchiveTrackerStore(tmp_path / "s.json")
+    assert store.ingest_staging_manifest(_manifest("bw-1")) == "registered"
+    assert store.ingest_staging_manifest(_manifest("bw-1")) == "duplicate"
+    assert store.ingest_staging_manifest(_manifest("bw-OTHER")) == "conflict"
+    assert store.archives["docs"].bitwarden_item_id == "bw-1"
+
+
+def test_call_with_store_runs_on_the_bot_loop_under_its_lock(tmp_path: Path) -> None:
+    runner = BotRunner()
+    assert runner.call_with_store(lambda s: 1) == (False, None)  # no bot running
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        class _FakeBot:
+            store = ArchiveTrackerStore(tmp_path / "s.json")
+            _lock = asyncio.Lock()
+
+        runner._loop = loop
+        runner._client = _FakeBot()  # type: ignore[assignment]
+        ran_on: list[int] = []
+
+        def _fn(store: ArchiveTrackerStore) -> str:
+            ran_on.append(threading.get_ident())
+            store.register_total_chunks("Docs", 3)
+            return "ok"
+
+        assert runner.call_with_store(_fn) == (True, "ok")
+        assert ran_on == [thread.ident]
+        assert _FakeBot.store.archives["docs"].total_chunks == 3
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5)
+        loop.close()
+
+
+def test_message_and_archived_thread_listing_page_through_everything(monkeypatch: pytest.MonkeyPatch) -> None:
+    dc = DiscordRestClient("FakeBotToken_ABCDEF123456")
+    msgs = [{"id": str(1000 - i)} for i in range(250)]
+    archived = [
+        {"id": str(5000 + i), "thread_metadata": {"archive_timestamp": f"2026-01-{(i % 28) + 1:02d}T00:00:{i % 60:02d}+00:00"}}
+        for i in range(230)
+    ]
+    archived.sort(key=lambda t: t["thread_metadata"]["archive_timestamp"], reverse=True)
+    calls: list[str] = []
+
+    def _fake(_method: str, path: str) -> Any:
+        calls.append(path)
+        if "/messages?" in path:
+            before = int(path.split("before=")[1]) if "before=" in path else 10**9
+            return [m for m in msgs if int(m["id"]) < before][:100]
+        if "/threads/active" in path:
+            return {"threads": []}
+        if "/threads/archived/public" in path:
+            from urllib.parse import unquote
+            before = unquote(path.split("before=")[1]) if "before=" in path else "9999"
+            page = [t for t in archived if t["thread_metadata"]["archive_timestamp"] < before][:100]
+            return {"threads": page, "has_more": len(page) == 100}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(dc, "_request_json", _fake)
+    assert len(list(dc.iter_channel_messages("111"))) == 250
+    assert len(dc.list_forum_threads("222", "333")) == len({t["id"] for t in archived})
+
+
+def test_fetch_attachment_refuses_non_discord_hosts() -> None:
+    from disbott.exceptions import DiscordAPIError
+
+    with pytest.raises(DiscordAPIError):
+        DiscordRestClient("FakeBotToken_ABCDEF123456").fetch_attachment_bytes("https://evil.example/Docs.staging.json")
+
+
+def test_gui_scan_recovers_a_restorable_index_from_discord_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """New PC: empty tracker, only what is on Discord. Scan must rebuild a complete index."""
+    cfg = AppConfig(
+        base_dir=tmp_path,
+        discord_bot_token="FakeBotToken_ABCDEF123456",
+        discord_guild_id="111",
+        discord_channel_id="222",
+        discord_channel_url="https://discord.com/channels/111/222",
+    )
+    cfg.save()
+    manifest = _manifest("bw-42", total=2)
+    staging_bytes = json.dumps(manifest.to_dict()).encode()
+
+    def _att(name: str, size: int) -> dict[str, Any]:
+        return {"filename": name, "size": size, "url": f"https://cdn.discordapp.com/attachments/333/9/{name}"}
+
+    thread_msgs = [  # newest first, like Discord
+        {"id": "9003", "timestamp": "2026-12-03T12:03:00Z", "attachments": [_att("Docs.7z.002", 100)]},
+        {"id": "9002", "timestamp": "2026-12-03T12:02:00Z", "attachments": [_att("Docs.7z.001", 100)]},
+        {"id": "9001", "timestamp": "2026-12-03T12:01:00Z", "attachments": [_att("Docs.staging.json", len(staging_bytes))]},
+    ]
+    monkeypatch.setattr("disbott.gui.DiscordRestClient.verify_channel_access", lambda _s, cid: {"id": cid, "type": 15, "guild_id": "111"})
+    monkeypatch.setattr("disbott.gui.DiscordRestClient.list_forum_threads", lambda _s, _g, _f: [{"id": "333"}])
+    monkeypatch.setattr("disbott.gui.DiscordRestClient.list_channel_messages", lambda _s, _c, limit=100, before=None: [] if before else thread_msgs)
+    monkeypatch.setattr("disbott.gui.DiscordRestClient.fetch_attachment_bytes", lambda _s, _u, max_bytes=0: staging_bytes)
+    monkeypatch.setattr("tkinter.messagebox.showinfo", lambda *_a, **_k: None)
+
+    app = DisbottApp(base_dir=tmp_path)
+    app.withdraw()
+    app.setup_and_unlock("BentoPass!2026")
+    app._scan_discord_channel_ui()
+    deadline = time.time() + 5
+    while len(app.index_tree.get_children()) < 2 and time.time() < deadline:
+        app.update()
+        time.sleep(0.02)
+    app._on_close()
+
+    index = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json").build_index_manifest("Docs")
+    assert index is not None
+    assert index.verified_complete is True
+    assert index.total_chunks == 2
+    assert index.bitwarden_item_id == "bw-42"
+    assert index.original_size == 5000

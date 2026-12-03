@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
@@ -30,6 +31,54 @@ def sanitize_archive_name(name: str) -> str:
     cleaned = re.sub(r"_+", "_", cleaned)
     cleaned = re.sub(r"\.7z$", "", cleaned, flags=re.IGNORECASE).strip(" ._")
     return cleaned or "DisbottArchive"
+
+
+def _archive_name_taken(name: str, config: AppConfig, bw: BitwardenClient) -> str | None:
+    """Return why an archive name is already in use, or None if it is free.
+
+    Re-using a name would make the uploader treat the new chunks as "already uploaded" (same
+    filenames as the earlier backup) and leave the Discord index pointing at the old password.
+    """
+    if (config.resolved_staging_dir() / name).exists():
+        return "a staging folder with this name already exists"
+    state_path = config.resolved_bot_data_dir() / "tracker_state.json"
+    if state_path.is_file():
+        from .bot.tracker import ArchiveTrackerStore
+
+        try:
+            if name.lower() in ArchiveTrackerStore(state_path).archives:
+                return "the tracker bot already has an upload with this name"
+        except Exception as exc:  # unreadable state must not block staging, Bitwarden check still runs
+            _LOG.warning("Could not read tracker state while checking archive name: %s", exc)
+    if bw.archive_item_exists(f"{name}.7z"):
+        return "Bitwarden already has an entry for this archive name"
+    return None
+
+
+def choose_unique_archive_name(
+    base_name: str,
+    config: AppConfig,
+    bw: BitwardenClient,
+    *,
+    now: datetime | None = None,
+) -> tuple[str, str | None]:
+    """Return (name, reason_renamed). Appends a timestamp (then a counter) when base_name is taken."""
+    reason = _archive_name_taken(base_name, config, bw)
+    if reason is None:
+        return base_name, None
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d_%H%M")
+    candidate = f"{base_name}_{stamp}"
+    counter = 2
+    while _archive_name_taken(candidate, config, bw) is not None:
+        candidate = f"{base_name}_{stamp}_{counter}"
+        counter += 1
+        if counter > 99:
+            raise DisbottError(
+                f"Could not find a free archive name for '{base_name}'.",
+                code="ERR_ARCHIVE_NAME_TAKEN",
+                remediation="Enter a different Archive Name and try again.",
+            )
+    return candidate, reason
 
 
 def _record_private_title_mapping(bot_data_dir: Path, archive_name: str, real_name: str) -> None:
@@ -89,12 +138,19 @@ def prepare_and_stage(
             remediation="Select an existing file or folder to encrypt.",
         )
 
+    sz = sz_client or SevenZipClient(config.resolve_sevenzip())
+    bw = bw_client or BitwardenClient(config.resolve_bitwarden())
+    bw.ensure_unlocked()
+
     use_private_title = config.private_title_mode if private_title_mode is None else bool(private_title_mode)
     if use_private_title:
         base_name = f"vault_{secrets.token_hex(6)}"
         public_original_name = base_name
     else:
-        base_name = sanitize_archive_name(archive_name or source_path.stem)
+        requested_name = sanitize_archive_name(archive_name or source_path.stem)
+        base_name, taken_reason = choose_unique_archive_name(requested_name, config, bw)
+        if taken_reason:
+            emit(f"Archive name '{requested_name}' is already used ({taken_reason}); using '{base_name}' instead.")
         public_original_name = source_path.name
     archive_filename = f"{base_name}.7z"
     job_staging_dir = config.resolved_staging_dir() / base_name
@@ -107,10 +163,6 @@ def prepare_and_stage(
     log_label = base_name if use_private_title else source_path.name
     emit(f"Pre-flight: Checking disk space for {log_label} ({format_bytes(source_size)})...")
     check_disk_space(config.resolved_staging_dir(), source_size, safety_factor=1.25)
-
-    sz = sz_client or SevenZipClient(config.resolve_sevenzip())
-    bw = bw_client or BitwardenClient(config.resolve_bitwarden())
-    bw.ensure_unlocked()
 
     emit("Bitwarden: Generating encryption secret and creating vault entry...")
     password = bw.generate_password(length=config.password_length)
