@@ -1,0 +1,325 @@
+"""Tests for the pywebview bridge (disbott/web_api.py) used by the React UI."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import time
+from typing import Any
+
+import pytest
+
+from disbott.bot.tracker import ArchiveTrackerStore
+from disbott.config import AppConfig
+from disbott.web_api import DisbottWebApi
+from disbott.web_gui import _coalesce
+
+PASSWORD = "WebBridge!2026"
+
+
+class _Dialogs:
+    def __init__(self) -> None:
+        self.file: str | None = None
+        self.folder: str | None = None
+
+    def pick_file(self, title: str, file_types: tuple[str, ...] = ()) -> str | None:
+        return self.file
+
+    def pick_folder(self, title: str) -> str | None:
+        return self.folder
+
+
+def _make(tmp_path: Path) -> tuple[DisbottWebApi, list[dict[str, Any]], _Dialogs]:
+    events: list[dict[str, Any]] = []
+    dialogs = _Dialogs()
+    api = DisbottWebApi(
+        tmp_path,
+        emit=events.append,
+        dialogs=dialogs,
+        open_path=lambda _p: None,
+        start_security_thread=False,
+    )
+    return api, events, dialogs
+
+
+def _unlocked(tmp_path: Path) -> tuple[DisbottWebApi, list[dict[str, Any]], _Dialogs]:
+    api, events, dialogs = _make(tmp_path)
+    res = api.auth_submit(PASSWORD, PASSWORD, 15)
+    assert res["ok"], res
+    return api, events, dialogs
+
+
+def _wait_for(pred: Any, timeout: float = 5.0) -> None:
+    deadline = time.time() + timeout
+    while not pred():
+        if time.time() > deadline:
+            raise AssertionError("condition not met in time")
+        time.sleep(0.02)
+
+
+def test_locked_bridge_refuses_calls_and_hides_state(tmp_path: Path) -> None:
+    api, _events, _ = _make(tmp_path)
+    state = api.get_state()
+    assert state["locked"] is True
+    assert state["auth"]["configured"] is False
+    assert set(state) == {"locked", "auth"}
+
+    for call in (lambda: api.scan(), lambda: api.update_settings({"chunkSizeMb": 10}), lambda: api.pick_source("file")):
+        res = call()
+        assert res == {"ok": False, "error": "Disbott is locked.", "locked": True}
+
+
+def test_first_run_setup_then_lock_and_unlock(tmp_path: Path) -> None:
+    api, events, _ = _make(tmp_path)
+    assert api.auth_submit(PASSWORD, "different", 15)["ok"] is False
+
+    res = api.auth_submit(PASSWORD, PASSWORD, 7)
+    assert res["ok"] and res["state"]["locked"] is False
+    assert AppConfig.load(tmp_path).idle_lock_minutes == 7
+
+    api.lock("Locked manually.")
+    assert api.get_state()["locked"] is True
+    assert events[-1] == {"type": "state", "state": api._locked_state()}
+    assert events[-1]["state"]["auth"]["notice"] == "Locked manually."
+
+    assert api.auth_submit("wrong-password-1")["ok"] is False
+    assert api.auth_submit(PASSWORD)["ok"] is True
+
+
+def test_state_never_contains_the_bot_token(tmp_path: Path) -> None:
+    cfg = AppConfig(base_dir=tmp_path, discord_bot_token="secret.bot.token.value")
+    cfg.save()
+    api, events, _ = _unlocked(tmp_path)
+    state = api.get_state()
+    assert state["settings"]["botTokenSet"] is True
+    dumped = json.dumps(state) + json.dumps(events)
+    assert "secret.bot.token.value" not in dumped
+
+    api.lock()
+    assert api._config.discord_bot_token == ""
+    api.auth_submit(PASSWORD)
+    assert api._config.discord_bot_token == "secret.bot.token.value"
+
+
+def test_update_settings_validates_saves_and_parses_forum_link(tmp_path: Path) -> None:
+    api, _events, _ = _unlocked(tmp_path)
+
+    res = api.update_settings({"chunkSizeMb": 5000})
+    assert res["ok"] is False and "Chunk size" in res["error"]
+
+    res = api.update_settings(
+        {
+            "chunkSizeMb": 500,
+            "passwordLength": 40,
+            "forumLink": "https://discord.com/channels/111/222",
+            "lockOnMinimize": True,
+            "idleLockMin": 9,
+            "bitwardenItemFormat": "  ",
+        }
+    )
+    assert res["ok"], res
+    cfg = AppConfig.load(tmp_path)
+    assert (cfg.chunk_size_mb, cfg.password_length) == (500, 40)
+    assert (cfg.discord_guild_id, cfg.discord_channel_id) == ("111", "222")
+    assert cfg.lock_on_minimize is True
+    assert cfg.bitwarden_item_format  # blank resets to the default
+    rec = api._auth.load_record()
+    assert rec is not None and rec.idle_lock_minutes == 9 and rec.lock_on_minimize is True
+
+    bad = api.update_settings({"forumLink": "https://example.com/nope"})
+    assert bad["ok"] is False
+
+
+def test_set_bot_token_is_saved_encrypted(tmp_path: Path) -> None:
+    api, _events, _ = _unlocked(tmp_path)
+    assert api.set_bot_token("  ")["ok"] is False
+    assert api.set_bot_token("abc.def.ghi")["ok"] is True
+    raw = (tmp_path / "config.json").read_text(encoding="utf-8")
+    assert "abc.def.ghi" not in raw
+    assert AppConfig.load(tmp_path).discord_bot_token == "abc.def.ghi"
+
+
+def test_pick_source_and_backup_fields(tmp_path: Path) -> None:
+    api, _events, dialogs = _unlocked(tmp_path)
+    src = tmp_path / "My Photos"
+    src.mkdir()
+    (src / "a.bin").write_bytes(b"x" * 1234)
+
+    assert api.pick_source("folder")["cancelled"] is True
+    dialogs.folder = str(src)
+    assert api.pick_source("folder")["ok"]
+    backup = api.get_state()["backup"]
+    assert backup["sourceKind"] == "folder"
+    assert backup["sourceSizeBytes"] == 1234
+    assert backup["archiveName"] == "My_Photos"
+
+    api.set_backup({"archiveName": "custom name", "privateTitle": False})
+    backup = api.get_state()["backup"]
+    assert backup["archiveName"] == "custom_name" and backup["privateTitle"] is False
+
+
+def test_start_staging_without_bitwarden_cli_fails_cleanly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    api, _events, dialogs = _unlocked(tmp_path)
+    monkeypatch.setattr(AppConfig, "resolve_bitwarden", lambda self: None)
+    f = tmp_path / "doc.txt"
+    f.write_text("hello")
+    dialogs.file = str(f)
+    api.pick_source("file")
+    res = api.start_staging()
+    assert res["ok"] is False and "Bitwarden" in res["error"]
+    assert api.get_state()["backup"]["step"] == "source"
+
+
+def test_start_staging_asks_for_bitwarden_when_locked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from disbott import web_api
+    from disbott.bitwarden import BitwardenStatus
+
+    api, _events, dialogs = _unlocked(tmp_path)
+
+    class _FakeBw:
+        session_key = None
+
+        def __init__(self, *_a: Any) -> None: ...
+
+        def status(self) -> BitwardenStatus:
+            return BitwardenStatus(status="locked")
+
+    monkeypatch.setattr(web_api, "BitwardenClient", _FakeBw)
+    f = tmp_path / "doc.txt"
+    f.write_text("hello")
+    dialogs.file = str(f)
+    api.pick_source("file")
+    assert api.start_staging() == {"ok": False, "error": "Unlock Bitwarden first.", "needs": "bitwarden"}
+
+
+def _seed_tracker(cfg: AppConfig) -> None:
+    store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
+    store.register_total_chunks("Alpha", 2, guild_id="111", channel_id="333")
+    for i in (1, 2):
+        store.record_uploaded_attachment(
+            filename=f"Alpha.7z.00{i}",
+            size=100,
+            message_id=f"90{i}",
+            channel_id="333",
+            guild_id="111",
+            attachment_url=f"https://cdn.discordapp.com/attachments/333/90{i}/Alpha.7z.00{i}",
+        )
+    store.register_total_chunks("Beta", 3, guild_id="111", channel_id="334")
+    store.record_uploaded_attachment(
+        filename="Beta.7z.001",
+        size=100,
+        message_id="801",
+        channel_id="334",
+        guild_id="111",
+        attachment_url="https://cdn.discordapp.com/attachments/334/801/Beta.7z.001",
+    )
+    store.save()
+
+
+def test_archives_state_and_select_restore(tmp_path: Path) -> None:
+    api, _events, _ = _unlocked(tmp_path)
+    _seed_tracker(api._config)
+    archives = {a["name"]: a for a in api.get_state()["archives"]}
+    assert archives["Alpha"]["status"] == "complete" and archives["Alpha"]["chunks"] == 2
+    assert archives["Beta"]["status"] == "incomplete" and archives["Beta"]["missing"] == 2
+    assert archives["Alpha"]["threadUrl"] == "https://discord.com/channels/111/333"
+
+    assert api.select_restore("Alpha")["ok"]
+    restore = api.get_state()["restore"]
+    assert restore["index"]["archiveName"] == "Alpha"
+    assert restore["index"]["complete"] is True
+    assert Path(restore["indexPath"]).is_file()
+
+    assert api.select_restore("Nope")["ok"] is False
+
+
+def test_scan_rebuilds_tracker_from_discord(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    AppConfig(
+        base_dir=tmp_path,
+        discord_bot_token="tok",
+        discord_guild_id="111",
+        discord_channel_id="222",
+        discord_channel_url="https://discord.com/channels/111/222",
+    ).save()
+    api, events, _ = _unlocked(tmp_path)
+    monkeypatch.setattr(
+        "disbott.scan.DiscordRestClient.verify_channel_access",
+        lambda _self, cid: {"id": cid, "type": 15, "guild_id": "111"},
+    )
+    monkeypatch.setattr("disbott.scan.DiscordRestClient.list_forum_threads", lambda _self, _g, _f: [{"id": "333"}])
+    monkeypatch.setattr(
+        "disbott.scan.DiscordRestClient.iter_channel_messages",
+        lambda _self, _cid: iter(
+            [
+                {
+                    "id": "9001",
+                    "timestamp": "2026-12-03T12:00:00Z",
+                    "attachments": [
+                        {"filename": "Alpha.7z.001", "size": 2048, "url": "https://cdn.discordapp.com/attachments/333/9001/Alpha.7z.001"}
+                    ],
+                }
+            ]
+        ),
+    )
+    assert api.scan()["ok"]
+    _wait_for(lambda: any(e.get("type") == "toast" and e.get("title") == "Scan complete" for e in events))
+    archives = api.get_state()["archives"]
+    assert [a["name"] for a in archives] == ["Alpha"]
+    assert archives[0]["chunks"] == 1
+
+
+def test_upload_events_update_chunk_states(tmp_path: Path) -> None:
+    from disbott.web_api import _ChunkView
+
+    api, events, _ = _unlocked(tmp_path)
+    api._chunks = {"A.7z.001": _ChunkView("A.7z.001", 10, "h"), "A.7z.002": _ChunkView("A.7z.002", 10, "h")}
+    api._on_upload_event("file_start", "A.7z.001", 1, 3)
+    api._on_upload_event("file_sent", "A.7z.002", 2, 3)
+    api._on_upload_event("file_sent", "A.staging.json", 3, 3)  # not a chunk: ignored
+    chunks = {c["name"]: c for c in api.get_state()["backup"]["chunks"]}
+    assert chunks["A.7z.001"]["state"] == "uploading"
+    assert chunks["A.7z.002"]["state"] == "confirmed"
+
+
+def test_open_external_only_allows_discord(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr("disbott.web_api.webbrowser.open", opened.append)
+    api, _events, _ = _unlocked(tmp_path)
+    assert api.open_external("https://evil.example.com/")["ok"] is False
+    assert api.open_external("https://discord.com/channels/1/2")["ok"] is True
+    assert opened == ["https://discord.com/channels/1/2"]
+
+
+def test_bridge_exposes_no_public_internals(tmp_path: Path) -> None:
+    """pywebview exposes every public attribute to the page, so internals must stay private."""
+    api, _events, _ = _unlocked(tmp_path)
+    public_attrs = [k for k in vars(api) if not k.startswith("_")]
+    assert public_attrs == []
+
+
+def test_answer_unblocks_a_waiting_question(tmp_path: Path) -> None:
+    import threading
+
+    api, events, _ = _unlocked(tmp_path)
+    box: dict[str, bool] = {}
+    t = threading.Thread(target=lambda: box.setdefault("v", api._ask("Q", "Continue?")))
+    t.start()
+    _wait_for(lambda: any(e.get("type") == "confirm" for e in events))
+    confirm = next(e for e in events if e.get("type") == "confirm")
+    api.answer(confirm["id"], True)
+    t.join(2)
+    assert box["v"] is True
+
+
+def test_event_batches_keep_only_latest_state_per_slice() -> None:
+    batch = [
+        {"type": "state", "state": {"backup": {"p": 1}}},
+        {"type": "log", "entry": {"id": 1}},
+        {"type": "state", "state": {"backup": {"p": 2}}},
+        {"type": "state", "state": {"health": {}}},
+    ]
+    assert _coalesce(batch) == [
+        {"type": "log", "entry": {"id": 1}},
+        {"type": "state", "state": {"backup": {"p": 2}}},
+        {"type": "state", "state": {"health": {}}},
+    ]
