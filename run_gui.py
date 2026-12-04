@@ -1,4 +1,4 @@
-"""Convenience launcher for the Disbott Windows Desktop GUI (auto-activates .venv)."""
+"""Launcher for the Disbott desktop app (auto-activates .venv). Pass --tk for the classic Tk window."""
 
 from __future__ import annotations
 
@@ -43,12 +43,26 @@ def _show_fatal_error(exc_text: str) -> None:
         )
 
 
+def _web_ui_available() -> bool:
+    """Use the web UI when pywebview is installed and the built UI is present; otherwise fall back to Tk."""
+    try:
+        import webview  # noqa: F401
+    except ImportError:
+        return False
+    return (_ROOT / "disbott" / "web" / "dist" / "index.html").is_file()
+
+
 if __name__ == "__main__":
     _ensure_venv()
     try:
-        from disbott.gui import launch_gui
+        if "--tk" in sys.argv[1:] or not _web_ui_available():
+            from disbott.gui import launch_gui
 
-        launch_gui()
+            launch_gui()
+        else:
+            from disbott.web_gui import launch_web_gui
+
+            launch_web_gui(_ROOT)
     except Exception:
         tb = traceback.format_exc()
         print(tb, file=sys.stderr)

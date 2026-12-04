@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import json
 from datetime import datetime
 import os
 from pathlib import Path
@@ -23,7 +22,7 @@ from .bitwarden import (
     format_bitwarden_item_name,
 )
 from .bot.runner import BotRunner
-from .bot.tracker import ArchiveTrackerStore, parse_chunk_filename
+from .bot.tracker import ArchiveTrackerStore
 from .browser_runner import BrowserUploadRunner
 from .config import AppConfig, DEFAULT_BITWARDEN_ITEM_FORMAT
 from .discord_api import (
@@ -39,6 +38,7 @@ from .logging_utils import configure_logging
 from .models import IndexManifest, StagingManifest
 from .preflight import run_preflight_checks
 from .retrieval import retrieve_and_restore
+from .scan import scan_discord_channel
 from .staging import cleanup_verified_staging, prepare_and_stage, verify_staging_against_index
 from .theme import (
     DARK_THEME,
@@ -2009,78 +2009,15 @@ class DisbottApp(tk.Tk):
 
         def _worker() -> None:
             try:
-                dc = DiscordRestClient(token)
-                ch_info = dc.verify_channel_access(cid)
-                ch_type = int(ch_info.get("type", 0) or 0)
-                resolved_gid = str(ch_info.get("guild_id") or gid or "@me")
-                channel_ids: list[str] = []
-                if ch_type in (15, 16) and resolved_gid != "@me":
-                    threads = dc.list_forum_threads(resolved_gid, cid)
-                    channel_ids = [str(th["id"]) for th in threads if th.get("id")]
-                else:
-                    channel_ids = [cid]
-
-                # 1) Read everything from Discord first (network, no tracker lock held).
-                scanned_msgs = 0
-                manifests: list[tuple[StagingManifest, str]] = []
-                chunk_records: list[dict[str, object]] = []
-                for target_cid in channel_ids:
-                    for msg in dc.iter_channel_messages(target_cid):
-                        scanned_msgs += 1
-                        msg_id = str(msg.get("id", ""))
-                        uploaded_at = str(msg.get("timestamp", "")) or None
-                        for att in msg.get("attachments", []):
-                            fname = str(att.get("filename", ""))
-                            if not att.get("url"):
-                                continue
-                            if fname.lower().endswith(".staging.json") and int(att.get("size", 0) or 0) <= 5 * 1024 * 1024:
-                                try:
-                                    raw = dc.fetch_attachment_bytes(str(att["url"]))
-                                    manifests.append(
-                                        (StagingManifest.from_dict(json.loads(raw.decode("utf-8"))), target_cid)
-                                    )
-                                except Exception as exc:  # one unreadable manifest must not abort the scan
-                                    self._append_log(self.telemetry_log, f"[Bot] Skipped unreadable {fname}: {exc}")
-                            elif parse_chunk_filename(fname) is not None:
-                                chunk_records.append(
-                                    {
-                                        "filename": fname,
-                                        "size": int(att.get("size", 0)),
-                                        "message_id": msg_id,
-                                        "channel_id": target_cid,
-                                        "guild_id": resolved_gid,
-                                        "attachment_url": str(att["url"]),
-                                        "uploaded_at": uploaded_at,
-                                    }
-                                )
-
-                # 2) Apply to the tracker. Manifests first so chunk sizes are checked against them.
-                conflicts: list[str] = []
-
-                def _apply(store: ArchiveTrackerStore) -> tuple[set[str], dict[str, IndexManifest]]:
-                    touched_names: set[str] = set()
-                    # Oldest first, so the original backup wins a name if two ever collide
-                    for manifest, thread_cid in reversed(manifests):
-                        outcome = store.ingest_staging_manifest(
-                            manifest, guild_id=resolved_gid, channel_id=thread_cid
-                        )
-                        if outcome == "conflict":
-                            conflicts.append(manifest.archive_name)
-                        elif outcome == "registered":
-                            touched_names.add(manifest.archive_name)
-                    for rec in reversed(chunk_records):
-                        res = store.record_uploaded_attachment(**rec)  # type: ignore[arg-type]
-                        if res is not None:
-                            touched_names.add(res[0].archive_name)
-                    built = {n: store.build_index_manifest(n) for n in touched_names}
-                    return touched_names, {n: m for n, m in built.items() if m is not None}
-
-                # The running bot owns tracker_state.json; writing a second copy here would be overwritten.
-                via_bot, result = self.bot_runner.call_with_store(_apply)
-                if not via_bot:
-                    result = _apply(ArchiveTrackerStore(self.config_obj.resolved_bot_data_dir() / "tracker_state.json"))
-                assert result is not None
-                touched, indexes = result
+                res = scan_discord_channel(
+                    token,
+                    cid,
+                    gid,
+                    bot_runner=self.bot_runner,
+                    state_file=self.config_obj.resolved_bot_data_dir() / "tracker_state.json",
+                    status_cb=lambda m: self._append_log(self.telemetry_log, m),
+                )
+                scanned_msgs, touched, indexes, conflicts = res.scanned_messages, res.touched, res.indexes, res.conflicts
 
                 def _done() -> None:
                     self._refresh_bot_kpis()
