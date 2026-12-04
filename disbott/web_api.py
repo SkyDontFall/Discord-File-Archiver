@@ -1,0 +1,1390 @@
+"""Python side of the web UI: the object pywebview exposes to JavaScript as ``window.pywebview.api``.
+
+Every public method is callable from the page, so all internal state and helpers are
+underscore-prefixed (pywebview only exposes public attributes). Long-running work runs on
+daemon threads and reports back through ``emit`` events:
+
+- ``{"type": "state", "state": {...}}``  top-level slices of the app state that changed
+- ``{"type": "log", "entry": {...}}``    one activity-log line
+- ``{"type": "toast", ...}``             a short notification
+- ``{"type": "confirm", ...}``           a yes/no question; the page answers with ``answer()``
+
+Secrets (bot token, BW_SESSION, app password) are accepted from the page but never sent back.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from dataclasses import dataclass
+from datetime import datetime
+import functools
+import itertools
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any, Callable, Protocol
+import webbrowser
+
+from . import clipboard
+from .auth import AppAuthManager
+from .bitwarden import BITWARDEN_FORMAT_PLACEHOLDERS, BitwardenClient, format_bitwarden_item_name
+from .bot.runner import BotRunner
+from .bot.tracker import ArchiveTrackerStore
+from .browser_runner import BrowserUploadRunner
+from .config import DEFAULT_BITWARDEN_ITEM_FORMAT, AppConfig
+from .discord_api import (
+    DiscordRestClient,
+    parse_discord_channel_url,
+    parse_discord_url_details,
+    validate_discord_channel_url,
+)
+from .exceptions import DisbottError
+from .guides import BOT_SETUP_GUIDE, CONSOLE_PASTE_GUIDE, DISCORD_DEV_PORTAL_URL
+from .hashing import compute_directory_size
+from .logging_utils import configure_logging
+from .models import IndexManifest, StagingManifest
+from .preflight import run_preflight_checks
+from .retrieval import retrieve_and_restore
+from .scan import scan_discord_channel
+from .staging import cleanup_verified_staging, prepare_and_stage
+from .uploader import LocalUploadServer, discover_staging_manifests, resolve_staging_manifest
+
+Event = dict[str, Any]
+Result = dict[str, Any]
+
+_SECURITY_TICK_S = 5.0
+_CLIPBOARD_CLEAR_S = 60.0
+
+
+class Dialogs(Protocol):
+    """Native file dialogs (pywebview in the app, a stub in tests)."""
+
+    def pick_file(self, title: str, file_types: tuple[str, ...] = ()) -> str | None: ...
+
+    def pick_folder(self, title: str) -> str | None: ...
+
+
+def is_windows_workstation_locked() -> bool:
+    """Return True if the Windows session desktop is locked (Win+L / switch user)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        h_desk = user32.OpenInputDesktop(0, False, 0x0001)
+        if not h_desk:
+            return True
+        user32.CloseDesktop(h_desk)
+        return False
+    except Exception:
+        return False
+
+
+def _ok(**extra: Any) -> Result:
+    return {"ok": True, **extra}
+
+
+def _fail(error: str, **extra: Any) -> Result:
+    return {"ok": False, "error": error, **extra}
+
+
+def _err_text(exc: BaseException) -> str:
+    if isinstance(exc, DisbottError):
+        return exc.message + (f" {exc.remediation}" if getattr(exc, "remediation", "") else "")
+    return str(exc) or exc.__class__.__name__
+
+
+def _requires_unlock(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Refuse page calls while the app is locked; turn unexpected errors into a failed result."""
+
+    @functools.wraps(fn)
+    def wrapper(self: "DisbottWebApi", *args: Any, **kwargs: Any) -> Any:
+        if not self._unlocked:
+            return _fail("Disbott is locked.", locked=True)
+        self._last_activity = time.monotonic()
+        try:
+            return fn(self, *args, **kwargs)
+        except DisbottError as exc:
+            self._log(exc.format_report(), level="error")
+            return _fail(_err_text(exc))
+        except Exception as exc:  # never let a page call raise into the bridge
+            self._log(f"Unexpected error: {exc}", level="error")
+            return _fail(str(exc))
+
+    return wrapper
+
+
+@dataclass
+class _ChunkView:
+    name: str
+    size: int
+    sha256: str
+    state: str = "staged"  # pending | staged | uploading | uploaded | confirmed | failed
+    progress: float = 0.0
+
+
+class DisbottWebApi:
+    """Backend for the React UI. Mirrors what the Tk ``DisbottApp`` does, without any Tk."""
+
+    def __init__(
+        self,
+        base_dir: Path,
+        *,
+        emit: Callable[[Event], None],
+        dialogs: Dialogs,
+        open_path: Callable[[Path], None] | None = None,
+        bot_runner: BotRunner | None = None,
+        browser_runner: BrowserUploadRunner | None = None,
+        start_security_thread: bool = True,
+    ) -> None:
+        self._base_dir = base_dir
+        self._emit = emit
+        self._dialogs = dialogs
+        self._open_path = open_path or (lambda p: os.startfile(str(p)))  # type: ignore[attr-defined]
+        self._auth = AppAuthManager(base_dir)
+        configure_logging(base_dir / "logs")
+        self._config = AppConfig.load(base_dir)
+        self._bot = bot_runner or BotRunner()
+        self._browser = browser_runner or BrowserUploadRunner(base_dir / "browser_profile")
+        self._bw: BitwardenClient | None = None
+        self._lock = threading.RLock()
+        self._unlocked = False
+        self._closing = False
+        self._notice = ""
+        self._last_activity = time.monotonic()
+        self._log_ids = itertools.count(1)
+        self._confirm_ids = itertools.count(1)
+        self._pending_confirms: dict[str, tuple[threading.Event, dict[str, bool]]] = {}
+        self._forum_name: str | None = None
+        self._paste_delay_ms = 1500
+        self._skip_uploaded = True
+        self._clipboard_secret = ""
+        self._clipboard_timer: threading.Timer | None = None
+
+        # Backup pipeline
+        self._source: Path | None = None
+        self._source_size = 0
+        self._archive_name = ""
+        self._auto_archive_name = ""
+        self._private_title = bool(self._config.private_title_mode)
+        self._step = "source"  # source | stage | upload | verify
+        self._busy = False
+        self._stage_progress = 0.0
+        self._upload_progress = 0.0
+        self._manifest: StagingManifest | None = None
+        self._manifest_path: Path | None = None
+        self._chunks: dict[str, _ChunkView] = {}
+        self._server: LocalUploadServer | None = None
+
+        # Restore
+        self._index: IndexManifest | None = None
+        self._index_path: Path | None = None
+        self._restore_dir = ""
+        self._restore_progress = 0.0
+        self._restore_phase = "idle"  # idle | links | download | extract | done
+        self._restore_busy = False
+        self._restore_final: str | None = None
+        self._restore_label = ""
+
+        if start_security_thread:
+            threading.Thread(target=self._security_loop, name="disbott-security", daemon=True).start()
+
+    # ================================================================== emit helpers
+    def _send(self, event: Event) -> None:
+        if self._closing:
+            return
+        try:
+            self._emit(event)
+        except Exception:
+            pass
+
+    def _push(self, *keys: str) -> None:
+        """Send fresh snapshots of the given top-level state slices to the page."""
+        if not self._unlocked:
+            self._send({"type": "state", "state": self._locked_state()})
+            return
+        builders = {
+            "health": self._health_state,
+            "settings": self._settings_state,
+            "backup": self._backup_state,
+            "archives": self._archives_state,
+            "restore": self._restore_state,
+            "advanced": lambda: self._config.ui_mode == "advanced",
+        }
+        with self._lock:
+            self._send({"type": "state", "state": {k: builders[k]() for k in keys}})
+
+    def _log(self, message: str, *, level: str | None = None, source: str = "app", detail: str | None = None, verbose: bool = False) -> None:
+        lower = message.lower()
+        if level is None:
+            if "[fail]" in lower or "error" in lower or "err_" in lower:
+                level = "error"
+            elif "warning" in lower or "note:" in lower:
+                level = "warn"
+            elif "[pass]" in lower or "complete" in lower or "verified" in lower:
+                level = "success"
+            else:
+                level = "info"
+        if message.startswith("[Bot]"):
+            source = "bot"
+            message = message[5:].lstrip()
+        entry = {
+            "id": next(self._log_ids),
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "level": level,
+            "source": source,
+            "message": message,
+            "detail": detail,
+            "verbose": verbose,
+        }
+        self._send({"type": "log", "entry": entry})
+
+    def _toast(self, level: str, title: str, description: str = "") -> None:
+        self._send({"type": "toast", "level": level, "title": title, "description": description})
+
+    def _ask(self, title: str, message: str, *, confirm_label: str = "OK", cancel_label: str = "Cancel") -> bool:
+        """Ask the page a yes/no question from a worker thread and wait for the answer."""
+        if self._closing:
+            return False
+        cid = str(next(self._confirm_ids))
+        ev = threading.Event()
+        box = {"value": False}
+        self._pending_confirms[cid] = (ev, box)
+        self._send(
+            {
+                "type": "confirm",
+                "id": cid,
+                "title": title,
+                "message": message,
+                "confirmLabel": confirm_label,
+                "cancelLabel": cancel_label,
+            }
+        )
+        while not ev.wait(0.5):
+            if self._closing or not self._unlocked:
+                break
+        self._pending_confirms.pop(cid, None)
+        return box["value"]
+
+    def _thread(self, target: Callable[[], None], name: str) -> None:
+        def run() -> None:
+            try:
+                target()
+            except DisbottError as exc:
+                self._log(exc.format_report(), level="error")
+                self._toast("error", exc.code, exc.message)
+            except Exception as exc:
+                self._log(f"Unexpected error: {exc}", level="error")
+                self._toast("error", "Something went wrong", str(exc))
+
+        threading.Thread(target=run, name=name, daemon=True).start()
+
+    # ================================================================== state snapshots
+    def _locked_state(self) -> dict[str, Any]:
+        return {
+            "locked": True,
+            "auth": {
+                "configured": self._auth.is_configured(),
+                "notice": self._notice,
+                "lockoutSeconds": self._auth.remaining_lockout_seconds() if self._auth.is_configured() else 0,
+            },
+        }
+
+    def _bw_active(self) -> bool:
+        if self._bw is not None and self._bw.session_key:
+            return True
+        return bool(os.environ.get("BW_SESSION", "").strip())
+
+    def _health_state(self) -> dict[str, Any]:
+        bot_state = {"RUNNING": "online", "STARTING": "starting", "STOPPING": "stopping"}.get(self._bot.state, "offline")
+        if self._config.resolve_bitwarden() is None:
+            bw = "missing"
+        else:
+            bw = "unlocked" if self._bw_active() else "locked"
+        cid = self._config.discord_channel_id
+        return {
+            "bot": bot_state,
+            "botError": self._bot.last_error,
+            "bitwarden": bw,
+            "sevenZip": "ok" if self._config.resolve_sevenzip() is not None else "missing",
+            "forum": (f"#{self._forum_name}" if self._forum_name else f"Forum {cid}") if cid else None,
+            "uploadPort": self._upload_port(),
+            "uploading": self._server is not None or self._browser.is_running,
+        }
+
+    def _upload_port(self) -> int | None:
+        if self._server is None:
+            return None
+        try:
+            return self._server.port
+        except RuntimeError:
+            return None
+
+    def _settings_state(self) -> dict[str, Any]:
+        c = self._config
+        return {
+            "forumLink": c.discord_channel_url,
+            "botTokenSet": bool(c.discord_bot_token),
+            "guildId": c.discord_guild_id,
+            "channelId": c.discord_channel_id,
+            "chunkSizeMb": c.chunk_size_mb,
+            "passwordLength": c.password_length,
+            "bitwardenItemFormat": c.bitwarden_item_format,
+            "bitwardenPlaceholders": [tok for tok, _ in BITWARDEN_FORMAT_PLACEHOLDERS],
+            "stagingDir": c.staging_dir,
+            "restoreDir": c.restore_dir,
+            "pasteDelayMs": self._paste_delay_ms,
+            "idleLockMin": c.idle_lock_minutes,
+            "lockOnMinimize": c.lock_on_minimize,
+            "lockOnSessionLock": c.lock_on_session_lock,
+            "skipUploaded": self._skip_uploaded,
+            "privateTitleDefault": c.private_title_mode,
+            "sevenZipPath": c.sevenzip_path,
+            "bitwardenPath": c.bw_path,
+            "resolvedSevenZip": str(c.resolve_sevenzip() or ""),
+            "resolvedBitwarden": str(c.resolve_bitwarden() or ""),
+        }
+
+    def _backup_state(self) -> dict[str, Any]:
+        pending: list[dict[str, Any]] = []
+        if self._step == "source" and not self._busy:
+            try:
+                for m, p in discover_staging_manifests(self._config.resolved_staging_dir())[:5]:
+                    pending.append(
+                        {
+                            "path": str(p),
+                            "name": m.archive_name,
+                            "originalName": m.original_name,
+                            "chunks": m.total_chunks,
+                            "sizeBytes": sum(c.size for c in m.chunks),
+                            "createdAt": m.created_at,
+                        }
+                    )
+            except Exception:
+                pending = []
+        m = self._manifest
+        return {
+            "sourcePath": str(self._source) if self._source else (m.original_name if m else None),
+            "sourceKind": ("folder" if self._source.is_dir() else "file") if self._source else (("folder" if m.is_directory else "file") if m else None),
+            "sourceSizeBytes": self._source_size or (m.original_size if m else 0),
+            "archiveName": self._archive_name,
+            "privateTitle": self._private_title,
+            "step": self._step,
+            "busy": self._busy,
+            "stageProgress": self._stage_progress,
+            "uploadProgress": self._upload_progress,
+            "chunkSizeMb": self._config.chunk_size_mb,
+            "chunks": [
+                {"name": c.name, "sizeBytes": c.size, "sha256": c.sha256, "state": c.state, "progress": c.progress}
+                for c in self._chunks.values()
+            ],
+            "stagingDir": m.staging_dir if m else None,
+            "archiveFilename": m.archive_filename if m else None,
+            "pending": pending,
+        }
+
+    def _tracker_store(self) -> ArchiveTrackerStore | None:
+        state_file = self._config.resolved_bot_data_dir() / "tracker_state.json"
+        if not state_file.is_file():
+            return None
+        return ArchiveTrackerStore(state_file)
+
+    def _archives_state(self) -> list[dict[str, Any]]:
+        try:
+            store = self._tracker_store()
+        except Exception as exc:
+            self._log(f"Could not read tracker state: {exc}", level="error")
+            return []
+        if store is None:
+            return []
+        out: list[dict[str, Any]] = []
+        for key, entry in store.archives.items():
+            ev = store.evaluate(key)
+            if ev is None:
+                continue
+            recorded_size = sum(int(r.get("size", 0) or 0) for r in entry.recorded_chunks.values())
+            guild = entry.guild_id or "@me"
+            thread_url = (
+                f"https://discord.com/channels/{guild}/{entry.channel_id}" if entry.channel_id else None
+            )
+            out.append(
+                {
+                    "name": entry.archive_name,
+                    "originalName": entry.original_name or entry.archive_name,
+                    "chunks": ev.uploaded_count,
+                    "expectedChunks": ev.expected_total,
+                    "missing": len(ev.missing_indices),
+                    "sizeBytes": entry.original_size or recorded_size,
+                    "status": "complete" if ev.is_complete else "incomplete",
+                    "updatedAt": entry.updated_at,
+                    "threadId": entry.channel_id,
+                    "threadUrl": thread_url,
+                }
+            )
+        out.sort(key=lambda a: a["updatedAt"] or "", reverse=True)
+        return out
+
+    def _restore_state(self) -> dict[str, Any]:
+        idx = self._index
+        index_view = None
+        if idx is not None:
+            total = idx.total_chunks or len(idx.chunks)
+            present = {c.index for c in idx.chunks}
+            index_view = {
+                "archiveName": idx.archive_name,
+                "archiveFilename": idx.archive_filename,
+                "originalName": idx.original_name or idx.archive_name,
+                "chunks": len(idx.chunks),
+                "totalChunks": total,
+                "sizeBytes": sum(c.size for c in idx.chunks),
+                "complete": bool(idx.verified_complete),
+                "bitwardenItem": idx.bitwarden_item_name,
+                "missing": [i for i in range(1, total + 1) if i not in present],
+                "threadId": idx.channel_id,
+            }
+        return {
+            "indexPath": str(self._index_path) if self._index_path else None,
+            "index": index_view,
+            "outputDir": self._restore_dir or str(self._config.resolved_restore_dir()),
+            "progress": self._restore_progress,
+            "phase": self._restore_phase,
+            "busy": self._restore_busy,
+            "done": self._restore_phase == "done",
+            "finalDir": self._restore_final,
+            "label": self._restore_label,
+        }
+
+    # ================================================================== page lifecycle & auth
+    def get_state(self) -> dict[str, Any]:
+        """Full snapshot; the page calls this on load and after unlocking."""
+        if not self._unlocked:
+            return self._locked_state()
+        with self._lock:
+            return {
+                "locked": False,
+                "auth": {"configured": True, "notice": "", "lockoutSeconds": 0},
+                "advanced": self._config.ui_mode == "advanced",
+                "health": self._health_state(),
+                "settings": self._settings_state(),
+                "backup": self._backup_state(),
+                "archives": self._archives_state(),
+                "restore": self._restore_state(),
+            }
+
+    def heartbeat(self) -> None:
+        """Called by the page (throttled) on keyboard/mouse activity, for the idle auto-lock."""
+        self._last_activity = time.monotonic()
+
+    def auth_submit(self, password: str, confirm: str | None = None, idle_minutes: int | None = None) -> Result:
+        """Create the app password on first run, otherwise unlock with it."""
+        try:
+            if not self._auth.is_configured():
+                if password != (confirm or ""):
+                    return _fail("Passwords do not match.")
+                try:
+                    idle = max(1, int(idle_minutes or 15))
+                except (TypeError, ValueError):
+                    return _fail("Auto-lock minutes must be a positive number.")
+                self._auth.setup_password(
+                    password,
+                    idle_lock_minutes=idle,
+                    lock_on_minimize=False,
+                    lock_on_session_lock=True,
+                )
+                cfg = AppConfig.load(self._base_dir)
+                cfg.idle_lock_minutes = idle
+                cfg.save()
+            elif not self._auth.verify_password(password):
+                rem = self._auth.remaining_lockout_seconds()
+                return _fail(f"Too many failed attempts. Try again in {rem}s." if rem else "Incorrect app password.")
+        except DisbottError as exc:
+            return _fail(exc.message)
+        finally:
+            password = confirm = ""
+        self._complete_unlock()
+        return _ok(state=self.get_state())
+
+    def _complete_unlock(self) -> None:
+        self._config = AppConfig.load(self._base_dir)
+        rec = self._auth.load_record()
+        if rec is not None:
+            self._config.idle_lock_minutes = rec.idle_lock_minutes
+            self._config.lock_on_minimize = rec.lock_on_minimize
+            self._config.lock_on_session_lock = rec.lock_on_session_lock
+        configure_logging(self._config.resolved_logs_dir())
+        self._private_title = bool(self._config.private_title_mode)
+        self._notice = ""
+        self._unlocked = True
+        self._last_activity = time.monotonic()
+        self._log("Disbott unlocked.")
+
+    def lock(self, reason: str = "Locked manually.") -> Result:
+        """Stop uploads, forget in-memory secrets and show the lock screen."""
+        if not self._unlocked:
+            return _ok()
+        self._unlocked = False
+        self._notice = reason
+        self._stop_upload()
+        self._clear_clipboard_secret()
+        if self._bw is not None:
+            self._bw.session_key = None
+            self._bw = None
+        self._config.discord_bot_token = ""
+        for ev, _box in list(self._pending_confirms.values()):
+            ev.set()
+        self._send({"type": "state", "state": self._locked_state()})
+        return _ok()
+
+    def _security_loop(self) -> None:
+        while not self._closing:
+            time.sleep(_SECURITY_TICK_S)
+            if not self._unlocked or self._closing:
+                continue
+            idle_limit = max(1, int(self._config.idle_lock_minutes)) * 60
+            if time.monotonic() - self._last_activity >= idle_limit:
+                self.lock("Locked automatically after inactivity.")
+            elif self._config.lock_on_session_lock and is_windows_workstation_locked():
+                self.lock("Locked automatically on Windows session lock.")
+
+    def _on_minimized(self) -> None:
+        if self._unlocked and self._config.lock_on_minimize:
+            self.lock("Locked automatically on minimize.")
+
+    def _on_closing(self) -> None:
+        if self._unlocked:
+            try:
+                self._config.save()
+            except Exception:
+                pass
+        self._closing = True
+        for ev, _box in list(self._pending_confirms.values()):
+            ev.set()
+        self._stop_upload()
+        self._clear_clipboard_secret()
+        if self._bot.is_active:
+            self._bot.stop(timeout=5.0)
+
+    @_requires_unlock
+    def answer(self, confirm_id: str, value: bool) -> Result:
+        pending = self._pending_confirms.get(str(confirm_id))
+        if pending is not None:
+            ev, box = pending
+            box["value"] = bool(value)
+            ev.set()
+        return _ok()
+
+    @_requires_unlock
+    def set_advanced(self, advanced: bool) -> Result:
+        self._config.ui_mode = "advanced" if advanced else "simplified"
+        self._config.save()
+        self._push("advanced")
+        return _ok()
+
+    # ================================================================== Bitwarden
+    def _bw_client(self) -> BitwardenClient:
+        if self._bw is None:
+            self._bw = BitwardenClient(self._config.resolve_bitwarden())
+        return self._bw
+
+    def _bw_ready(self) -> Result | None:
+        """None when the vault is unlocked; otherwise a failed result telling the page what to do."""
+        bw = self._bw_client()
+        st = bw.status()
+        if st.status == "unauthenticated":
+            return _fail("Bitwarden CLI is not logged in. Run 'bw login' in a terminal first.")
+        if st.status == "locked":
+            return _fail("Unlock Bitwarden first.", needs="bitwarden")
+        return None
+
+    @_requires_unlock
+    def bitwarden_unlock(self, session_key: str) -> Result:
+        """Verify and keep a BW_SESSION key (from 'bw unlock --raw') in memory only."""
+        try:
+            self._bw_client().set_session_key(session_key)
+        finally:
+            session_key = ""
+        self._log("Bitwarden vault unlocked for this session.", level="success", detail="BW_SESSION verified and held in memory.")
+        self._push("health")
+        return _ok()
+
+    @_requires_unlock
+    def bitwarden_lock(self) -> Result:
+        if self._bw is not None:
+            self._bw.session_key = None
+            self._bw = None
+        os.environ.pop("BW_SESSION", None)
+        self._log("Cleared the in-memory Bitwarden session key.")
+        self._push("health")
+        return _ok()
+
+    @_requires_unlock
+    def bitwarden_sync(self) -> Result:
+        not_ready = self._bw_ready()
+        if not_ready:
+            return not_ready
+        self._bw_client().sync()
+        self._log("Bitwarden vault synced with the server.", level="success")
+        return _ok()
+
+    # ================================================================== backup
+    @_requires_unlock
+    def pick_source(self, kind: str) -> Result:
+        if self._busy or self._step != "source":
+            return _fail("Finish or reset the current backup first.")
+        chosen = (
+            self._dialogs.pick_folder("Choose a folder to back up")
+            if kind == "folder"
+            else self._dialogs.pick_file("Choose a file to back up")
+        )
+        if not chosen:
+            return _ok(cancelled=True)
+        return self.set_source(chosen)
+
+    @_requires_unlock
+    def set_source(self, path: str) -> Result:
+        src = Path(path)
+        if not str(path).strip() or not src.exists():
+            return _fail("That file or folder does not exist.")
+        self._source = src
+        self._source_size = compute_directory_size(src)
+        if not self._archive_name or self._archive_name == self._auto_archive_name:
+            self._archive_name = (src.stem if src.is_file() else src.name).replace(" ", "_")
+            self._auto_archive_name = self._archive_name
+        self._log(f"Source selected: {src.name}", source="stage", detail=f"Source selected: {src}")
+        self._push("backup")
+        return _ok()
+
+    @_requires_unlock
+    def set_backup(self, patch: dict[str, Any]) -> Result:
+        if self._step != "source" or self._busy:
+            return _fail("The archive is already staged.")
+        if "archiveName" in patch:
+            self._archive_name = str(patch["archiveName"]).strip().replace(" ", "_")
+        if "privateTitle" in patch:
+            self._private_title = bool(patch["privateTitle"])
+        self._push("backup")
+        return _ok()
+
+    @_requires_unlock
+    def reset_backup(self) -> Result:
+        if self._busy:
+            return _fail("Wait for the current step to finish (or stop the upload) first.")
+        self._reset_backup()
+        self._push("backup", "health")
+        return _ok()
+
+    def _reset_backup(self) -> None:
+        self._source = None
+        self._source_size = 0
+        self._archive_name = ""
+        self._auto_archive_name = ""
+        self._step = "source"
+        self._stage_progress = 0.0
+        self._upload_progress = 0.0
+        self._manifest = None
+        self._manifest_path = None
+        self._chunks = {}
+
+    def _load_manifest(self, manifest: StagingManifest, manifest_path: Path) -> None:
+        self._manifest = manifest
+        self._manifest_path = manifest_path
+        self._archive_name = manifest.archive_name
+        self._private_title = manifest.private_title
+        self._chunks = {c.filename: _ChunkView(c.filename, c.size, c.sha256) for c in manifest.chunks}
+
+    @_requires_unlock
+    def resume_staged(self, manifest_path: str) -> Result:
+        """Continue an archive that was staged earlier (e.g. before the app was closed)."""
+        if self._busy:
+            return _fail("Wait for the current step to finish first.")
+        manifest, path = resolve_staging_manifest(Path(manifest_path))
+        self._reset_backup()
+        self._load_manifest(manifest, path)
+        self._step = "upload"
+        self._stage_progress = 100.0
+        self._log(f"Loaded staged archive {manifest.archive_filename} ({manifest.total_chunks} chunk(s)).", source="stage")
+        self._push("backup")
+        return _ok()
+
+    @_requires_unlock
+    def start_staging(self) -> Result:
+        if self._busy or self._step != "source":
+            return _fail("A backup is already in progress.")
+        src = self._source
+        if src is None or not src.exists():
+            return _fail("Choose an existing file or folder first.")
+        not_ready = self._bw_ready()
+        if not_ready:
+            return not_ready
+        bw = self._bw_client()
+        self._config.private_title_mode = self._private_title
+        self._config.save()
+        self._busy = True
+        self._step = "stage"
+        self._stage_progress = 0.0
+        chunk_mb = self._config.chunk_size_mb
+        self._log(
+            f"Encrypting {src.name}…",
+            source="stage",
+            detail=f"Exec: 7z a -t7z -mhe=on -v{chunk_mb}m (password via stdin)",
+        )
+        self._push("backup")
+
+        def on_progress(pct: int) -> None:
+            self._stage_progress = float(max(0, min(100, pct)))
+            self._push("backup")
+
+        def work() -> None:
+            try:
+                manifest, manifest_path = prepare_and_stage(
+                    src,
+                    self._config,
+                    archive_name=self._archive_name or None,
+                    private_title_mode=self._private_title,
+                    bw_client=bw,
+                    status_cb=lambda m: self._log(m, source="stage"),
+                    progress_cb=on_progress,
+                )
+            except BaseException:
+                with self._lock:
+                    self._busy = False
+                    self._step = "source"
+                    self._stage_progress = 0.0
+                self._push("backup")
+                raise
+            with self._lock:
+                self._load_manifest(manifest, manifest_path)
+                self._busy = False
+                self._step = "upload"
+                self._stage_progress = 100.0
+            self._log(
+                f"Staged {manifest.archive_filename}: {manifest.total_chunks} encrypted chunk(s), verified.",
+                level="success",
+                source="stage",
+                detail=f"7z t verified, SHA-256 computed, manifest {manifest_path.name} in {manifest.staging_dir}",
+            )
+            self._toast("success", "Archive staged", f"{manifest.total_chunks} encrypted chunk(s) ready to upload.")
+            self._push("backup")
+
+        self._thread(work, "disbott-stage")
+        return _ok()
+
+    def _on_upload_event(self, event: str, filename: str, idx: int, total: int) -> None:
+        chunk = self._chunks.get(filename)
+        if chunk is None:
+            return
+        state_map = {
+            "file_start": ("uploading", 5.0),
+            "file_pasted": ("uploading", 35.0),
+            "file_uploading": ("uploading", 65.0),
+            "file_sent": ("confirmed", 100.0),
+        }
+        if event in state_map:
+            chunk.state, chunk.progress = state_map[event]
+            self._push("backup")
+
+    @_requires_unlock
+    def start_upload(self) -> Result:
+        if self._server is not None or self._browser.is_running:
+            return _fail("An upload is already running.")
+        if self._manifest is None or self._manifest_path is None or not self._manifest_path.is_file():
+            return _fail("Nothing is staged. Encrypt a file or folder first.")
+        target_url = self._config.resolved_discord_url()
+        if not target_url:
+            return _fail("Add your Discord forum link in Settings first.", needs="settings")
+        safe_url = validate_discord_channel_url(target_url)
+        manifest, manifest_path = self._manifest, self._manifest_path
+
+        def on_progress(pct: float) -> None:
+            self._upload_progress = pct
+            self._push("backup")
+
+        server = LocalUploadServer(
+            manifest,
+            manifest_path,
+            bot_data_dir=self._config.resolved_bot_data_dir(),
+            skip_uploaded=self._skip_uploaded,
+            status_cb=lambda m: self._log(m, source="upload"),
+            progress_cb=on_progress,
+            event_cb=self._on_upload_event,
+        )
+        port = server.start()
+        self._server = server
+        self._busy = True
+        self._upload_progress = 0.0
+        for c in self._chunks.values():
+            if c.state != "confirmed":
+                c.state, c.progress = "staged", 0.0
+        self._log(
+            f"Uploading {manifest.archive_filename} through Discord Web…",
+            source="upload",
+            detail=f"LocalUploadServer on 127.0.0.1:{port} -> {safe_url}",
+        )
+        self._push("backup", "health")
+
+        def login_prompt(message: str) -> bool:
+            return self._ask(
+                "Sign in to Discord",
+                f"{message}\n\nSign in to Discord in the browser window that opened, then choose Keep waiting.",
+                confirm_label="Keep waiting",
+                cancel_label="Cancel upload",
+            )
+
+        def work() -> None:
+            err: str | None = None
+            try:
+                self._browser.run_upload(
+                    server,
+                    safe_url,
+                    delay_ms=self._paste_delay_ms,
+                    status_cb=lambda m: self._log(m, source="upload"),
+                    login_prompt_cb=login_prompt,
+                )
+                err = server.error_message
+                if server.stopped_by_user and not err:
+                    err = "Upload stopped."
+            except DisbottError as exc:
+                err = exc.message
+                self._log(exc.format_report(), level="error", source="upload")
+            except Exception as exc:
+                err = str(exc)
+                self._log(f"Browser upload failed: {err}", level="error", source="upload")
+            with self._lock:
+                if self._server is server:
+                    self._stop_upload()
+                self._busy = False
+                # The uploader skips chunks the tracker already confirmed, so "no error" means every chunk is on Discord.
+                all_sent = not err
+                if all_sent:
+                    self._step = "verify"
+                    self._upload_progress = 100.0
+                    for c in self._chunks.values():
+                        c.state, c.progress = "confirmed", 100.0
+                else:
+                    for c in self._chunks.values():
+                        if c.state == "uploading":
+                            c.state, c.progress = "failed", 0.0
+            if err:
+                self._toast("error", "Upload did not finish", err)
+            elif all_sent:
+                self._toast("success", "Upload complete", "Every chunk was posted. Verify to clean up local files.")
+            self._push("backup", "health", "archives")
+
+        self._thread(work, "disbott-upload")
+        return _ok()
+
+    def _stop_upload(self) -> None:
+        self._browser.stop()
+        if self._server is not None:
+            self._server.stop()
+            self._server = None
+
+    @_requires_unlock
+    def stop_upload(self) -> Result:
+        self._stop_upload()
+        self._log("Stopped the Discord upload.", source="upload")
+        self._push("backup", "health")
+        return _ok()
+
+    @_requires_unlock
+    def verify_and_clean(self) -> Result:
+        """Check every chunk against the tracker, then delete the local staging folder."""
+        m = self._manifest
+        if m is None:
+            return _fail("Nothing is staged.")
+        store = self._tracker_store()
+        index = store.build_index_manifest(m.archive_name) if store else None
+        if index is None:
+            return _fail(
+                "The tracker bot hasn't recorded this archive yet. Start the bot (or run Scan Discord) and try again."
+            )
+        removed = cleanup_verified_staging(index, self._config.resolved_staging_dir())
+        self._log(f"Verified all chunks on Discord and removed {removed.name}.", level="success", source="stage", detail=f"Removed {removed}")
+        self._toast("success", "Backup finished", f"{m.original_name} is safely on Discord.")
+        self._reset_backup()
+        self._push("backup", "archives")
+        return _ok()
+
+    @_requires_unlock
+    def open_staging_folder(self) -> Result:
+        target = Path(self._manifest.staging_dir) if self._manifest else self._config.resolved_staging_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        self._open_path(target)
+        return _ok()
+
+    @_requires_unlock
+    def copy_paste_script(self) -> Result:
+        """Fallback: copy the DevTools console uploader for the running upload (auto-clears in 60 s)."""
+        if self._server is None:
+            return _fail("Start an upload first; the script is tied to that upload.")
+        script = self._server.build_paste_script(delay_ms=self._paste_delay_ms)
+        if not clipboard.set_text(script):
+            return _fail("Could not open the clipboard.")
+        self._clear_clipboard_secret()
+        self._clipboard_secret = script
+        self._clipboard_timer = threading.Timer(_CLIPBOARD_CLEAR_S, self._clear_clipboard_secret)
+        self._clipboard_timer.daemon = True
+        self._clipboard_timer.start()
+        self._log("Copied the console upload script (clears from the clipboard in 60 s).", source="upload")
+        return _ok()
+
+    def _clear_clipboard_secret(self) -> None:
+        if self._clipboard_timer is not None:
+            self._clipboard_timer.cancel()
+            self._clipboard_timer = None
+        if self._clipboard_secret:
+            try:
+                clipboard.clear_if_equals(self._clipboard_secret)
+            except Exception:
+                pass
+            self._clipboard_secret = ""
+
+    @_requires_unlock
+    def open_discord_web(self) -> Result:
+        if self._browser.is_running:
+            return _fail("The Discord Web window is already open.")
+        target = "https://discord.com/app"
+        configured = self._config.resolved_discord_url()
+        if configured:
+            try:
+                target = validate_discord_channel_url(configured)
+            except DisbottError:
+                pass
+        self._log("Opening Discord Web…", detail=f"Opening Playwright Discord Web URL: {target}")
+        self._thread(lambda: self._browser.open_interactive_session(target, status_cb=self._log), "disbott-discord-web")
+        return _ok()
+
+    # ================================================================== tracker bot & archives
+    def _on_bot_state(self, state: str) -> None:
+        self._push("health")
+        if state == "RUNNING":
+            self._push("archives")
+        if state == "STOPPED" and self._bot.last_error:
+            self._toast("error", "Tracker bot stopped", self._bot.last_error)
+
+    @_requires_unlock
+    def toggle_bot(self) -> Result:
+        if self._bot.is_active:
+            self._log("Closing the Discord gateway connection…", source="bot")
+
+            def stop() -> None:
+                if not self._bot.stop(timeout=8.0, status_cb=self._log, state_cb=self._on_bot_state):
+                    self._log("Warning: bot gateway close timed out.", source="bot")
+                self._push("health")
+
+            self._thread(stop, "disbott-bot-stop")
+            return _ok()
+        if not self._config.discord_bot_token:
+            return _fail("Add a Discord bot token in Settings first.", needs="settings")
+        self._bot.start(self._config, status_cb=self._log, state_cb=self._on_bot_state)
+        self._log("Connecting to the Discord gateway…", source="bot")
+        self._push("health")
+        return _ok()
+
+    @_requires_unlock
+    def refresh_archives(self) -> Result:
+        self._push("archives")
+        return _ok()
+
+    @_requires_unlock
+    def scan(self) -> Result:
+        token = self._config.discord_bot_token
+        cid = self._config.discord_channel_id
+        if not token or not cid:
+            return _fail("Add your forum link and bot token in Settings first.", needs="settings")
+        self._log(
+            "Scanning the Discord forum for backups…",
+            source="bot",
+            detail=f"REST scan of channel={cid}, guild={self._config.discord_guild_id or 'auto'}",
+        )
+
+        def work() -> None:
+            res = scan_discord_channel(
+                token,
+                cid,
+                self._config.discord_guild_id,
+                bot_runner=self._bot,
+                state_file=self._config.resolved_bot_data_dir() / "tracker_state.json",
+                status_cb=self._log,
+            )
+            for name in res.conflicts:
+                self._log(
+                    f"Warning: '{name}' on Discord is a different backup than the one tracked under that name; skipped its manifest.",
+                    source="bot",
+                )
+            self._log(
+                f"Scan complete: {res.scanned_messages} message(s), updated {len(res.touched)} archive(s).",
+                level="success",
+                source="bot",
+            )
+            self._toast("success", "Scan complete", f"Updated {len(res.touched)} archive(s).")
+            self._push("archives")
+
+        self._thread(work, "disbott-scan")
+        return _ok()
+
+    def _export_index(self, name: str) -> Path:
+        store = self._tracker_store()
+        if store is None:
+            raise DisbottError("No archives are tracked yet. Upload a backup or run Scan Discord first.")
+        out = store.export_index_file(name, self._config.resolved_bot_data_dir() / "indexes")
+        if out is None:
+            raise DisbottError(f"No tracked archive named '{name}'.")
+        return out
+
+    @_requires_unlock
+    def export_index(self, name: str) -> Result:
+        out = self._export_index(name)
+        self._log(f"Exported {out.name}.", level="success", source="bot", detail=f"Exported index manifest to {out}")
+        self._toast("success", "Index exported", out.name)
+        return _ok(path=str(out))
+
+    @_requires_unlock
+    def open_thread(self, name: str) -> Result:
+        for a in self._archives_state():
+            if a["name"] == name and a["threadUrl"]:
+                return self.open_external(a["threadUrl"])
+        return _fail("This archive has no Discord thread recorded.")
+
+    @_requires_unlock
+    def open_external(self, url: str) -> Result:
+        """Open a Discord link in the system browser (anything else is refused)."""
+        if parse_discord_channel_url(url) is None and url != DISCORD_DEV_PORTAL_URL:
+            return _fail("Refusing to open a non-Discord link.")
+        webbrowser.open(url)
+        return _ok()
+
+    # ================================================================== restore
+    def _set_index(self, index: IndexManifest, path: Path | None) -> None:
+        self._index = index
+        self._index_path = path
+        self._restore_phase = "idle"
+        self._restore_progress = 0.0
+        self._restore_final = None
+        self._restore_label = ""
+
+    @_requires_unlock
+    def select_restore(self, name: str) -> Result:
+        """Pick a tracked archive for restore (exports its .index.json first)."""
+        if self._restore_busy:
+            return _fail("A restore is already running.")
+        path = self._export_index(name)
+        self._set_index(IndexManifest.load(path), path)
+        self._log(f"Loaded {path.name} for restore.", source="restore", detail=f"Loaded {path}")
+        self._push("restore")
+        return _ok()
+
+    @_requires_unlock
+    def import_index(self) -> Result:
+        if self._restore_busy:
+            return _fail("A restore is already running.")
+        chosen = self._dialogs.pick_file("Choose an .index.json file", ("Disbott index (*.index.json;*.json)",))
+        if not chosen:
+            return _ok(cancelled=True)
+        path = Path(chosen)
+        self._set_index(IndexManifest.load(path), path)
+        self._log(f"Loaded {path.name} for restore.", source="restore", detail=f"Loaded {path}")
+        self._push("restore")
+        return _ok()
+
+    @_requires_unlock
+    def latest_index(self) -> Result:
+        if self._restore_busy:
+            return _fail("A restore is already running.")
+        indexes = self._config.resolved_bot_data_dir() / "indexes"
+        candidates = sorted(indexes.glob("*.index.json"), key=lambda p: p.stat().st_mtime, reverse=True) if indexes.is_dir() else []
+        if not candidates:
+            return _fail("No exported index files yet. Pick a backup from Archives instead.")
+        self._set_index(IndexManifest.load(candidates[0]), candidates[0])
+        self._push("restore")
+        return _ok()
+
+    @_requires_unlock
+    def pick_restore_dir(self) -> Result:
+        chosen = self._dialogs.pick_folder("Choose where to restore files")
+        if chosen:
+            self._restore_dir = chosen
+            self._push("restore")
+        return _ok()
+
+    @_requires_unlock
+    def set_restore_dir(self, path: str) -> Result:
+        self._restore_dir = str(path).strip()
+        self._push("restore")
+        return _ok()
+
+    @_requires_unlock
+    def open_restore_folder(self) -> Result:
+        target = Path(self._restore_final or self._restore_dir or self._config.resolved_restore_dir())
+        target.mkdir(parents=True, exist_ok=True)
+        self._open_path(target)
+        return _ok()
+
+    @_requires_unlock
+    def start_restore(self) -> Result:
+        if self._restore_busy:
+            return _fail("A restore is already running.")
+        if self._index_path is None or not self._index_path.is_file():
+            return _fail("Pick a backup to restore first.")
+        not_ready = self._bw_ready()
+        if not_ready:
+            return not_ready
+        bw = self._bw_client()
+        idx_path = self._index_path
+        out_dir = Path(self._restore_dir) if self._restore_dir else None
+        self._restore_busy = True
+        self._restore_phase = "links"
+        self._restore_progress = 0.0
+        self._restore_final = None
+        self._restore_label = "Refreshing Discord links"
+        self._push("restore")
+
+        def on_chunk(i: int, total: int, filename: str) -> None:
+            self._restore_phase = "download"
+            self._restore_progress = (i - 1) / max(1, total) * 70
+            self._restore_label = f"Downloading {filename} ({i}/{total})"
+            self._push("restore")
+
+        def on_extract(pct: int) -> None:
+            self._restore_phase = "extract"
+            self._restore_progress = 70 + pct * 0.3
+            self._restore_label = "Decrypting and extracting"
+            self._push("restore")
+
+        def work() -> None:
+            try:
+                final_dir = retrieve_and_restore(
+                    idx_path,
+                    self._config,
+                    output_dir=out_dir,
+                    bw_client=bw,
+                    status_cb=lambda m: self._log(m, source="restore"),
+                    chunk_progress_cb=on_chunk,
+                    extract_progress_cb=on_extract,
+                )
+            except BaseException:
+                self._restore_busy = False
+                self._restore_phase = "idle"
+                self._restore_label = ""
+                self._push("restore")
+                raise
+            self._restore_busy = False
+            self._restore_phase = "done"
+            self._restore_progress = 100.0
+            self._restore_final = str(final_dir)
+            self._restore_label = ""
+            self._log(f"Restored to {final_dir}.", level="success", source="restore")
+            self._toast("success", "Restore complete", str(final_dir))
+            self._push("restore")
+
+        self._thread(work, "disbott-restore")
+        return _ok()
+
+    # ================================================================== settings
+    @_requires_unlock
+    def update_settings(self, patch: dict[str, Any]) -> Result:
+        """Validate and save a partial settings change (the page saves on every edit)."""
+        c = self._config
+        errors: list[str] = []
+
+        def as_int(key: str, lo: int, hi: int, label: str) -> int | None:
+            try:
+                val = int(patch[key])
+            except (TypeError, ValueError):
+                errors.append(f"{label} must be a whole number.")
+                return None
+            if not lo <= val <= hi:
+                errors.append(f"{label} must be between {lo} and {hi}.")
+                return None
+            return val
+
+        if "chunkSizeMb" in patch and (v := as_int("chunkSizeMb", 1, 1000, "Chunk size")) is not None:
+            c.chunk_size_mb = v
+        if "passwordLength" in patch and (v := as_int("passwordLength", 12, 128, "Password length")) is not None:
+            c.password_length = v
+        if "idleLockMin" in patch and (v := as_int("idleLockMin", 1, 1440, "Auto-lock minutes")) is not None:
+            c.idle_lock_minutes = v
+        if "pasteDelayMs" in patch and (v := as_int("pasteDelayMs", 200, 60000, "Paste delay")) is not None:
+            self._paste_delay_ms = v
+        if "bitwardenItemFormat" in patch:
+            c.bitwarden_item_format = str(patch["bitwardenItemFormat"]).strip() or DEFAULT_BITWARDEN_ITEM_FORMAT
+        for key, attr in (("stagingDir", "staging_dir"), ("restoreDir", "restore_dir")):
+            if key in patch:
+                setattr(c, attr, str(patch[key]).strip() or ("staging" if key == "stagingDir" else "restore"))
+        for key, attr in (("sevenZipPath", "sevenzip_path"), ("bitwardenPath", "bw_path")):
+            if key in patch:
+                setattr(c, attr, str(patch[key]).strip())
+                if key == "bitwardenPath":
+                    self._bw = None
+        for key, attr in (("lockOnMinimize", "lock_on_minimize"), ("lockOnSessionLock", "lock_on_session_lock"), ("privateTitleDefault", "private_title_mode")):
+            if key in patch:
+                setattr(c, attr, bool(patch[key]))
+        if "skipUploaded" in patch:
+            self._skip_uploaded = bool(patch["skipUploaded"])
+        if "forumLink" in patch:
+            raw = str(patch["forumLink"]).strip()
+            c.discord_channel_url = raw
+            if raw:
+                details = parse_discord_url_details(raw)
+                if details is None:
+                    errors.append("That isn't a Discord channel link (https://discord.com/channels/<server>/<forum>).")
+                else:
+                    guild_id, channel_id, _thread = details
+                    if guild_id:
+                        c.discord_guild_id = guild_id
+                    if channel_id != c.discord_channel_id:
+                        self._forum_name = None
+                    c.discord_channel_id = channel_id
+        for key, attr in (("guildId", "discord_guild_id"), ("channelId", "discord_channel_id")):
+            if key in patch:
+                setattr(c, attr, str(patch[key]).strip())
+
+        if any(k in patch for k in ("idleLockMin", "lockOnMinimize", "lockOnSessionLock")):
+            rec = self._auth.load_record()
+            if rec is not None:
+                rec.idle_lock_minutes = c.idle_lock_minutes
+                rec.lock_on_minimize = c.lock_on_minimize
+                rec.lock_on_session_lock = c.lock_on_session_lock
+                self._auth.save_record(rec)
+        c.save()
+        self._push("settings", "health", "backup")
+        return _fail(" ".join(errors)) if errors else _ok()
+
+    @_requires_unlock
+    def set_bot_token(self, token: str) -> Result:
+        """Store a new bot token (DPAPI-encrypted in config.json)."""
+        cleaned = str(token).strip()
+        token = ""
+        if not cleaned:
+            return _fail("Paste a bot token first.")
+        self._config.discord_bot_token = cleaned
+        self._config.save()
+        self._log("Saved the bot token (encrypted with Windows DPAPI).", level="success")
+        self._push("settings")
+        return _ok()
+
+    @_requires_unlock
+    def verify_forum(self) -> Result:
+        token = self._config.discord_bot_token
+        cid = self._config.discord_channel_id
+        if not token or not cid:
+            return _fail("Add both a forum link and a bot token first.")
+
+        def work() -> None:
+            ch = DiscordRestClient(token).verify_forum_channel_access(cid)
+            ch_type = ch.get("type")
+            name = str(ch.get("name", cid))
+            if ch_type is not None and int(ch_type) not in (15, 16):
+                self._log(f"[FAIL] #{name} is not a Forum channel (type {ch_type}).", level="error")
+                self._toast("error", "Not a forum channel", f"#{name} must be a Forum channel.")
+                return
+            self._forum_name = name
+            self._log(f"[PASS] Verified forum #{name}.", level="success", detail=f"Verified Forum #{name} (ID={ch.get('id', cid)})")
+            self._toast("success", "Forum verified", f"#{name}")
+            self._push("health")
+
+        self._thread(work, "disbott-verify-forum")
+        return _ok()
+
+    @_requires_unlock
+    def discover_channels(self) -> Result:
+        """List the servers and forum channels the bot can see (for the channel picker)."""
+        token = self._config.discord_bot_token
+        if not token:
+            return _fail("Add a bot token first.")
+        info = DiscordRestClient(token).discover_servers_and_channels(forum_only=True)
+        return _ok(
+            botName=info.get("bot_username"),
+            inviteUrl=info.get("invite_url"),
+            guilds=[
+                {
+                    "id": str(g["id"]),
+                    "name": g["name"],
+                    "channels": [
+                        {"id": str(ch["id"]), "name": ch["name"], "category": ch.get("category") or ""}
+                        for ch in g.get("channels", [])
+                    ],
+                }
+                for g in info.get("guilds", [])
+            ],
+        )
+
+    @_requires_unlock
+    def select_channel(self, guild_id: str, channel_id: str, channel_name: str = "") -> Result:
+        res = self.update_settings({"forumLink": f"https://discord.com/channels/{guild_id}/{channel_id}"})
+        if res.get("ok"):
+            self._forum_name = channel_name or None
+            self._log(f"Using forum #{channel_name or channel_id}.", detail=f"Guild={guild_id}, Channel={channel_id}")
+            self._push("health")
+        return res
+
+    @_requires_unlock
+    def bot_invite(self) -> Result:
+        token = self._config.discord_bot_token
+        if not token:
+            return _fail("Add a bot token first.")
+        info = DiscordRestClient(token).discover_servers_and_channels()
+        url = info.get("invite_url")
+        if not url:
+            return _fail("Discord did not return an application ID for this token.")
+        webbrowser.open(url)
+        self._log(f"Opened the invite link for {info.get('bot_username')}.")
+        return _ok()
+
+    def get_guide(self, kind: str) -> Result:
+        if kind == "paste":
+            return _ok(title="Console upload script", text=CONSOLE_PASTE_GUIDE.strip())
+        return _ok(title="Bot setup guide", text=BOT_SETUP_GUIDE.strip(), portalUrl=DISCORD_DEV_PORTAL_URL)
+
+    def bitwarden_preview(self, template: str) -> str:
+        return format_bitwarden_item_name(
+            template,
+            original_name="Vacation Videos",
+            encrypted_name="Vacation_Videos.7z",
+            archive_name="Vacation_Videos",
+            size_bytes=3 * 1024**3,
+        )
+
+    @_requires_unlock
+    def change_password(self, current: str, new: str, confirm: str) -> Result:
+        try:
+            if new != confirm:
+                return _fail("The new passwords don't match.")
+            self._auth.change_password(current, new)
+        except DisbottError as exc:
+            return _fail(exc.message)
+        finally:
+            current = new = confirm = ""
+        self._log("App password updated.", level="success")
+        return _ok()
+
+    @_requires_unlock
+    def run_preflight(self) -> Result:
+        results = run_preflight_checks(
+            self._config,
+            bw_client=self._bw,
+            require_discord=bool(self._config.discord_bot_token),
+        )
+        for r in results:
+            self._log(f"[{'PASS' if r.passed else 'FAIL'}] {r.name}: {r.summary}")
+        return _ok(
+            results=[
+                {"name": r.name, "passed": r.passed, "summary": r.summary, "remediation": r.remediation}
+                for r in results
+            ]
+        )
+
+    @_requires_unlock
+    def browse(self, kind: str) -> Result:
+        """Native picker for a Settings path; saves it and returns the chosen path."""
+        if kind in ("stagingDir", "restoreDir"):
+            chosen = self._dialogs.pick_folder("Choose a folder")
+        elif kind in ("sevenZipPath", "bitwardenPath"):
+            chosen = self._dialogs.pick_file("Locate the program", ("Programs (*.exe;*.cmd;*.bat)",))
+        else:
+            return _fail("Unknown setting.")
+        if not chosen:
+            return _ok(cancelled=True)
+        res = self.update_settings({kind: chosen})
+        return {**res, "path": chosen}
