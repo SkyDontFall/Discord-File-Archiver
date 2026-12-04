@@ -417,7 +417,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ins = sub.add_parser("inspect", help="Inspect an exported .index.json file and verify staging completeness.")
     p_ins.add_argument("index_file", help="Path to <archive>.index.json exported by the Discord bot.")
-    p_ins.add_argument("--clean-staging", action="store_true", help="Delete local staging if 100% verified.")
+    p_ins.add_argument("--clean-staging", action="store_true", help="Delete local staging if 100%% verified.")
 
     p_res = sub.add_parser("restore", help="Download chunks from Discord index, fetch Bitwarden secret, and decrypt.")
     p_res.add_argument("index_file", help="Path to <archive>.index.json exported by the Discord bot.")

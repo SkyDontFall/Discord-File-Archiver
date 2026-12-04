@@ -846,6 +846,7 @@ class LocalUploadServer:
         auto_shutdown_on_done: bool = True,
         status_cb: Callable[[str], None] | None = None,
         progress_cb: Callable[[float], None] | None = None,
+        event_cb: Callable[[str, str, int, int], None] | None = None,
     ) -> None:
         self.manifest = manifest
         self.manifest_path = manifest_path
@@ -859,6 +860,8 @@ class LocalUploadServer:
         register_secret(self.token)
         self.status_cb = status_cb
         self.progress_cb = progress_cb
+        # Structured per-file events (event, filename, index, total) for UIs that show each chunk.
+        self.event_cb = event_cb
         self.done_event = threading.Event()
         self.error_message: str | None = None
         self.stopped_by_user: bool = False
@@ -1175,6 +1178,12 @@ class LocalUploadServer:
                     parent._emit_status(msg or f"All {total} staged file(s) uploaded and verified!")
                     parent.done_event.set()
                     parent._schedule_completion_shutdown()
+
+                if parent.event_cb is not None:
+                    try:
+                        parent.event_cb(event, filename, idx, total)
+                    except Exception:  # a UI callback must never break the upload bridge
+                        _LOG.exception("Upload event callback failed")
 
                 self._send_json(HTTPStatus.OK, {"ok": True})
 

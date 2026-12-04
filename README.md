@@ -83,11 +83,26 @@ Double-click `Launch_Disbott.bat` or run:
 .\.venv\Scripts\python.exe run_gui.py
 ```
 
-The dark-mode GUI guides you through:
-1. **Setup & Preflight** — Configure your Bot Token, Forum channel link, and verify 7-Zip / Bitwarden / Discord connectivity.
-2. **Stage & Upload** — Encrypt, split, and upload a file or folder via Playwright or DevTools Console JS.
-3. **Inspect & Retrieve** — Import `<archive>.index.json`, verify all chunks, clean local staging, or restore & decrypt back to disk.
-4. **Tracker Bot** — Start/stop the in-process Discord Tracker Bot and view live status.
+The app opens in a native window (pywebview + Edge WebView2, built into Windows 10/11) with four pages:
+1. **Backup** — Pick a file or folder, then Encrypt & stage → Upload to Discord → Verify & clean up.
+2. **Restore** — Pick a tracked backup (or import `<archive>.index.json`) and download, verify and decrypt it.
+3. **Archives** — Every backup the tracker bot has seen; Scan Discord rebuilds the list on a new PC.
+4. **Settings** — Bot token, Forum channel link, chunk size, Bitwarden item naming, auto-lock, and pre-flight checks.
+
+The sidebar shows the tracker bot, Bitwarden and 7-Zip status (click to start the bot or unlock Bitwarden).
+Run `run_gui.py --tk` for the classic Tkinter window; it is also used automatically if pywebview is missing.
+
+#### Changing the UI
+
+The UI is a React + shadcn/ui (Base UI) + Tailwind app in `disbott/web/`. The built files in
+`disbott/web/dist/` are committed, so running Disbott does not need Node.js. After editing the UI:
+
+```powershell
+cd disbott\web
+npm install
+npm run dev     # browser preview with fake data at http://localhost:5173
+npm run build   # rebuild disbott/web/dist for the desktop app
+```
 
 ### CLI
 
@@ -162,7 +177,10 @@ Disbott/
 │   ├── discord_api.py    # Guild/Forum/Thread discovery & CDN URL refresh
 │   ├── downloader.py     # Resumable HTTP Range chunk downloader
 │   ├── dpapi.py          # Windows DPAPI encryption helpers
-│   ├── gui.py / theme.py # Dark-mode Tkinter desktop UI
+│   ├── web/              # React + shadcn/ui desktop UI (built into web/dist)
+│   ├── web_api.py        # Python bridge the web UI calls (pywebview js_api)
+│   ├── web_gui.py        # Native pywebview window + event pump
+│   ├── gui.py / theme.py # Classic Tkinter UI (run_gui.py --tk)
 │   ├── retrieval.py      # End-to-end download, SHA-256 check, and 7z extraction
 │   ├── sevenzip.py       # 7-Zip CLI wrapper (stdin password handling)
 │   ├── staging.py        # Bitwarden + 7-Zip staging pipeline & rollback
