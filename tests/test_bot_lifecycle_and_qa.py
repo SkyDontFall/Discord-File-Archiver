@@ -330,3 +330,46 @@ def test_sanitize_archive_name_normalizes_spaces_and_gui_updates_source_name(tmp
     app._set_source(f2)
     assert app.var_arc_name.get() == "Second_Movie"
     app._on_close()
+
+
+def test_bot_runner_retries_transient_dns_error_and_recovers(tmp_path: Path) -> None:
+    import socket
+
+    cfg = AppConfig(base_dir=tmp_path, discord_bot_token="fake-token", discord_guild_id="1", discord_channel_id="2")
+    attempts = 0
+    runner = BotRunner()
+    ready_ev = threading.Event()
+
+    class _FlakyBot:
+        def __init__(self, _cfg: AppConfig, *, on_ready_cb: Any = None) -> None:
+            self._on_ready_cb = on_ready_cb
+            self._closed = False
+
+        async def __aenter__(self) -> "_FlakyBot":
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            self._closed = True
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        async def close(self) -> None:
+            self._closed = True
+
+        async def start(self, _token: str, *, reconnect: bool = True) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise socket.gaierror(11001, "getaddrinfo failed")
+            if self._on_ready_cb:
+                self._on_ready_cb("[Bot] Ready!")
+            ready_ev.set()
+            while not self._closed:
+                await asyncio.sleep(0.05)
+
+    runner.start(cfg, client_factory=lambda c: _FlakyBot(c, on_ready_cb=lambda _m: (runner._set_state("RUNNING", None), ready_ev.set())))
+    assert ready_ev.wait(timeout=8), "BotRunner did not recover after transient DNS error"
+    assert attempts >= 2
+    assert runner.state == "RUNNING"
+    assert runner.stop(timeout=5.0) is True

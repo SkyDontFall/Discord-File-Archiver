@@ -220,6 +220,7 @@ class BotRunner:
             client: DisbottTrackerBot | None = None
 
             try:
+                import aiohttp
                 import discord
                 from .discord_bot import DisbottTrackerBot as _BotCls
             except ImportError as exc:
@@ -247,20 +248,49 @@ class BotRunner:
                         ),
                     )
                 )
-                client = factory(config)
-                with self._lock:
-                    self._loop = loop
-                    self._client = client
+                backoff_s = 2.0
+                while not self._stop_requested.is_set():
+                    client = factory(config)
+                    with self._lock:
+                        self._loop = loop
+                        self._client = client
 
-                if self._stop_requested.is_set():
-                    await client.close()
-                    return
-
-                async with client:
                     if self._stop_requested.is_set():
                         await client.close()
                         return
-                    await client.start(config.discord_bot_token, reconnect=True)
+
+                    try:
+                        async with client:
+                            if self._stop_requested.is_set():
+                                await client.close()
+                                return
+                            await client.start(config.discord_bot_token, reconnect=True)
+                        return
+                    except (discord.LoginFailure, discord.PrivilegedIntentsRequired):
+                        raise
+                    except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
+                        if self._stop_requested.is_set():
+                            return
+                        self._set_state("STARTING", state_cb)
+                        self.last_error = f"Cannot reach Discord ({exc}); retrying..."
+                        emit_status(
+                            f"[Bot] Network/DNS error connecting to discord.com ({exc}); "
+                            f"retrying in {int(backoff_s)}s..."
+                        )
+                    except discord.HTTPException as exc:
+                        if exc.status < 500 or self._stop_requested.is_set():
+                            raise
+                        self._set_state("STARTING", state_cb)
+                        self.last_error = f"Discord API {exc.status}; retrying..."
+                        emit_status(
+                            f"[Bot] Discord HTTP {exc.status} ({exc}); retrying in {int(backoff_s)}s..."
+                        )
+
+                    for _ in range(int(backoff_s * 4)):
+                        if self._stop_requested.is_set():
+                            return
+                        await asyncio.sleep(0.25)
+                    backoff_s = min(30.0, backoff_s * 2.0)
 
             try:
                 loop.run_until_complete(_runner())

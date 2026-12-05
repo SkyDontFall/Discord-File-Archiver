@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .bot.tracker import ArchiveTrackerStore, parse_chunk_filename
 from .exceptions import BrowserUploadError, DisbottError
+from .hashing import format_bytes
 from .logging_utils import register_secret
 from .models import StagingManifest, validate_safe_filename
 
@@ -253,15 +254,31 @@ def generate_discord_paste_script(
 
   function findForumPostSubmitButton(titleInput = null) {{
     const form = titleInput && typeof titleInput.closest === 'function' ? titleInput.closest('form') : null;
-    const root = (form && typeof form.querySelectorAll === 'function') ? form : document;
-    const btns = Array.from(root.querySelectorAll('button[type="submit"], button, [role="button"]'));
-    const match = btns.find((el) => {{
-      if (el.closest('#disbott-hud')) return false;
-      const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
-      return /^(post|create post)$/i.test(txt);
-    }});
-    if (match) return match;
-    if (root !== document) return findForumPostSubmitButton(null);
+    const roots = [];
+    if (form && typeof form.querySelectorAll === 'function') roots.push(form);
+    if (titleInput && titleInput.parentElement) {{
+      let node = titleInput.parentElement;
+      for (let depth = 0; depth < 6 && node; depth += 1) {{
+        if (typeof node.querySelectorAll === 'function' && !roots.includes(node)) roots.push(node);
+        node = node.parentElement;
+      }}
+    }}
+    roots.push(document);
+    for (const root of roots) {{
+      const btns = Array.from(root.querySelectorAll('button[type="submit"], button, [role="button"]'));
+      const match = btns.find((el) => {{
+        if (el.closest && el.closest('#disbott-hud')) return false;
+        const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
+        return /^(post|create\\s+post)$/i.test(txt);
+      }});
+      if (match) return match;
+      if (root !== document) {{
+        const submitBtns = Array.from(root.querySelectorAll('button[type="submit"]')).filter(
+          (el) => !(el.closest && el.closest('#disbott-hud'))
+        );
+        if (submitBtns.length === 1) return submitBtns[0];
+      }}
+    }}
     return null;
   }}
 
@@ -362,14 +379,28 @@ def generate_discord_paste_script(
 
   function isMessageStillUploading(msgEl) {{
     if (!msgEl) return false;
-    if (msgEl.querySelector('[role="progressbar"], [class*="progressBar"], [class*="uploading"]')) {{
+    if (msgEl.querySelector('[role="progressbar"], [aria-valuenow], [class*="progressBar" i], [class*="uploading" i]')) {{
       return true;
     }}
     const txt = msgEl.innerText || msgEl.textContent || '';
-    if (/\\bUploading\\b/i.test(txt)) return true;
-    const cancelBtn = msgEl.querySelector('[aria-label*="Cancel" i]');
+    if (/\\b(Uploading|Sending)\\b/i.test(txt)) return true;
+    if (/\\b\\d{{1,3}}%\\s*(uploaded|uploading|complete)?\\b/i.test(txt)) return true;
+    const cancelBtn = msgEl.querySelector('[aria-label*="Cancel" i], [aria-label*="Abort" i]');
     if (cancelBtn) return true;
     return false;
+  }}
+
+  function pasteTextIntoBox(box, text) {{
+    if (!box || !text) return;
+    box.focus();
+    const dt = new DataTransfer();
+    if (typeof dt.setData === 'function') {{
+      try {{ dt.setData('text/plain', text); }} catch (_e) {{}}
+    }}
+    box.dispatchEvent(new ClipboardEvent('paste', {{ clipboardData: dt, bubbles: true, cancelable: true }}));
+    if (!(box.textContent || '').trim() && typeof document.execCommand === 'function') {{
+      try {{ document.execCommand('insertText', false, text); }} catch (_e) {{}}
+    }}
   }}
 
   function dispatchEnter(box, ctrlKey = false) {{
@@ -601,8 +632,46 @@ def generate_discord_paste_script(
     if (!(titleInput.value || '').trim()) {{
       setReactInputValue(titleInput, desiredTitle);
     }}
+    const starterBox = getBox(true);
+    if (!starterBox) {{
+      setHud('0 / 0', 'Error', 'Discord forum post composer not found.');
+      await report({{ event: 'error', message: 'Discord forum post composer not found in active tab.' }});
+      return;
+    }}
+    const starterBody = manifest.forum_post_body || desiredTitle;
+    setHud('0 / ' + queue.length, desiredTitle, 'Creating forum post...');
+    pasteTextIntoBox(starterBox, starterBody);
+    await sleep(250);
+
+    const postBtn = findForumPostSubmitButton(titleInput);
+    if (postBtn) {{
+      const tagWaitStart = Date.now();
+      while (isButtonDisabled(postBtn) && Date.now() - tagWaitStart < 30000 && !stopped) {{
+        setHud(null, desiredTitle, 'Select required forum tags to enable Post...');
+        await sleep(300);
+      }}
+      if (!isButtonDisabled(postBtn)) {{
+        postBtn.click();
+      }} else {{
+        await report({{ event: 'error', message: 'Forum Post button stayed disabled (required tags or message missing).' }});
+        return;
+      }}
+    }} else {{
+      dispatchEnter(starterBox, true);
+    }}
+
+    setHud(null, desiredTitle, 'Waiting for new thread composer...');
+    const threadBox = await waitForThreadComposerReady(15000, preExistingBoxes);
+    if (!threadBox) {{
+      const msg = 'New thread composer did not mount after creating Forum post.';
+      setHud(null, desiredTitle, msg);
+      await report({{ event: 'error', message: msg }});
+      return;
+    }}
+    creatingForumPost = false;
+    await sleep(300);
   }}
-  if (!getBox(creatingForumPost)) {{
+  if (!getBox(false, preExistingBoxes)) {{
     setHud('0 / 0', 'Error', 'Discord chat box not found after opening post.');
     await report({{ event: 'error', message: 'Discord chat box not found in active tab.' }});
     return;
@@ -614,8 +683,7 @@ def generate_discord_paste_script(
     if (stopped) return;
 
     const meta = queue[i];
-    const isStagingFile = /\\.staging\\.json$/i.test(meta.name);
-    const activeBox = getBox(creatingForumPost, creatingForumPost ? null : preExistingBoxes);
+    const activeBox = getBox(false, preExistingBoxes);
     if (!activeBox) {{
       await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: 'Chat box disappeared.' }});
       setHud(null, meta.name, 'Error: Chat box disappeared.');
@@ -692,50 +760,22 @@ def generate_discord_paste_script(
     await sleep(220);
 
     const beforeIds = snapshotMessageIds();
-    const isForumStarter = creatingForumPost && (i === 0 || isStagingFile);
-    if (isForumStarter) {{
-      const postBtn = findForumPostSubmitButton(findForumTitleInput());
-      if (postBtn) {{
-        const tagWaitStart = Date.now();
-        while (isButtonDisabled(postBtn) && Date.now() - tagWaitStart < 30000 && !stopped) {{
-          setHud(null, meta.name, 'Select required forum tags to enable Post...');
-          await sleep(300);
-        }}
-        if (!isButtonDisabled(postBtn)) {{
-          postBtn.click();
-        }} else {{
-          await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: 'Forum Post button stayed disabled (required tags not selected).' }});
-          return;
-        }}
-      }} else {{
-        dispatchEnter(activeBox, false);
-        dispatchEnter(activeBox, true);
-      }}
-    }} else {{
-      dispatchEnter(activeBox, false);
-    }}
+    dispatchEnter(activeBox, false);
 
-    // Wait up to 8s for composer preview to clear into chat stream (retry Ctrl+Enter / Enter / Post if stuck)
+    // Wait up to 8s for composer preview to clear into chat stream (retry Ctrl+Enter / Enter if stuck)
     let submitted = false;
     const subStart = Date.now();
     let lastRetryAt = subStart;
     while (Date.now() - subStart < 8000 && !stopped) {{
       const attachCleared = !hasComposerAttachment(meta.name) && getComposerAttachmentNodes().length <= beforeAttachCount;
-      const forumClosed = isForumStarter && !findForumTitleInput();
-      if (attachCleared || forumClosed || hasNewMessageForFile(meta.name, beforeIds)) {{
+      if (attachCleared || hasNewMessageForFile(meta.name, beforeIds)) {{
         submitted = true;
         break;
       }}
       if (Date.now() - subStart > 2200 && Date.now() - lastRetryAt >= 1200) {{
         lastRetryAt = Date.now();
-        if (isForumStarter) {{
-          const retryPostBtn = findForumPostSubmitButton(findForumTitleInput());
-          if (retryPostBtn && !isButtonDisabled(retryPostBtn)) retryPostBtn.click();
-          else dispatchEnter(activeBox, true);
-        }} else {{
-          dispatchEnter(activeBox, true);
-          dispatchEnter(activeBox, false);
-        }}
+        dispatchEnter(activeBox, true);
+        dispatchEnter(activeBox, false);
       }}
       await sleep(200);
     }}
@@ -754,6 +794,8 @@ def generate_discord_paste_script(
     const uploadStart = Date.now();
     let uploadConfirmed = false;
     let botConfirmed = false;
+    let botActive = Boolean(manifest.bot_active);
+    const minDomSettleMs = 1500;
     while (Date.now() - uploadStart < 2700000 && !stopped) {{
       const modalErr = detectDiscordError();
       if (modalErr) {{
@@ -763,6 +805,7 @@ def generate_discord_paste_script(
       }}
 
       const msgEl = findMessageForFile(meta.name, beforeIds);
+      const domElapsed = Date.now() - uploadStart;
       const domFinished = Boolean(msgEl && !isMessageStillUploading(msgEl));
       if (domFinished) {{
         const failedTxt = (msgEl.innerText || msgEl.textContent || '');
@@ -772,7 +815,6 @@ def generate_discord_paste_script(
           await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: msg }});
           return;
         }}
-        uploadConfirmed = true;
       }}
 
       // Poll passive Discord Bot confirmation
@@ -782,12 +824,19 @@ def generate_discord_paste_script(
         );
         if (botRes.ok) {{
           const botJson = await botRes.json();
+          if (typeof botJson.bot_active === 'boolean') {{
+            botActive = botJson.bot_active;
+          }}
           if (botJson.confirmed) {{
             botConfirmed = true;
             uploadConfirmed = true;
           }}
         }}
       }} catch (_e) {{}}
+
+      if (!botActive && domFinished && domElapsed >= minDomSettleMs) {{
+        uploadConfirmed = true;
+      }}
 
       if (uploadConfirmed || botConfirmed) break;
       await sleep(600);
@@ -801,20 +850,6 @@ def generate_discord_paste_script(
       return;
     }}
 
-    if (isForumStarter) {{
-      creatingForumPost = false;
-      if (i < queue.length - 1) {{
-        setHud(null, meta.name, 'Waiting for new thread composer...');
-        const threadBox = await waitForThreadComposerReady(15000, preExistingBoxes);
-        if (!threadBox) {{
-          const msg = 'New thread composer did not mount after creating Forum post.';
-          setHud(null, meta.name, msg);
-          await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: msg }});
-          return;
-        }}
-      }}
-    }}
-
     setHud(null, meta.name, 'Uploaded & verified!');
     await report({{ event: 'file_sent', filename: meta.name, index: i + 1, total: queue.length }});
 
@@ -825,11 +860,45 @@ def generate_discord_paste_script(
     }}
   }}
 
-  setHud(`${{queue.length}} / ${{queue.length}}`, manifest.archive_filename, 'All staged files uploaded!');
+  setHud(`${{queue.length}} / ${{queue.length}}`, manifest.archive_filename, 'All staged files uploaded! Finalizing...');
+  await sleep(1500);
   await report({{ event: 'done', total: queue.length, message: 'All staged files sent and verified.' }});
   await sleep(3000);
   cleanup();
 }})();"""
+
+
+def build_forum_post_body(manifest: StagingManifest) -> str:
+    """Build starter Forum post text: Bitwarden-style details when public, minimal unidentifiable info when private."""
+    source_kind = "Folder" if manifest.is_directory else "Single File"
+    if manifest.private_title:
+        total_compressed = sum(c.size for c in manifest.chunks)
+        return (
+            "Disbott Encrypted Archive (Private)\n"
+            f"Archive File: {manifest.archive_filename}\n"
+            f"Source Type: {source_kind}\n"
+            f"Total Chunks: {manifest.total_chunks} ({manifest.chunk_size_mb} MB split)\n"
+            f"Compressed Size: {total_compressed} bytes ({format_bytes(total_compressed)})\n"
+            f"Created: {manifest.created_at}"
+        )
+    sha_label = manifest.original_sha256 or "N/A"
+    if manifest.original_sha256 and manifest.is_directory:
+        sha_label = f"{manifest.original_sha256} (directory tree)"
+    size_line = (
+        f"Source Size: {manifest.original_size} bytes ({format_bytes(manifest.original_size)})\n"
+        if manifest.original_size is not None
+        else ""
+    )
+    return (
+        "Disbott Encrypted Archive\n"
+        f"Archive File: {manifest.archive_filename}\n"
+        f"Source Name: {manifest.original_name or manifest.archive_name}\n"
+        f"Source Type: {source_kind}\n"
+        f"{size_line}"
+        f"Source SHA-256: {sha_label}\n"
+        f"Total Chunks: {manifest.total_chunks} ({manifest.chunk_size_mb} MB split)\n"
+        f"Created: {manifest.created_at}"
+    )
 
 
 class LocalUploadServer:
@@ -847,6 +916,7 @@ class LocalUploadServer:
         status_cb: Callable[[str], None] | None = None,
         progress_cb: Callable[[float], None] | None = None,
         event_cb: Callable[[str, str, int, int], None] | None = None,
+        bot_active_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.manifest = manifest
         self.manifest_path = manifest_path
@@ -862,6 +932,7 @@ class LocalUploadServer:
         self.progress_cb = progress_cb
         # Structured per-file events (event, filename, index, total) for UIs that show each chunk.
         self.event_cb = event_cb
+        self.bot_active_fn = bot_active_fn
         self.done_event = threading.Event()
         self.error_message: str | None = None
         self.stopped_by_user: bool = False
@@ -1058,12 +1129,21 @@ class LocalUploadServer:
                         if (staging_reg and guild_id and thread_id)
                         else ""
                     )
+                    forum_title = (
+                        parent.manifest.archive_filename
+                        if parent.manifest.private_title
+                        else (parent.manifest.original_name or parent.manifest.archive_filename)
+                    )
                     self._send_json(
                         HTTPStatus.OK,
                         {
                             "archive_name": parent.manifest.archive_name,
                             "archive_filename": parent.manifest.archive_filename,
                             "original_name": parent.manifest.original_name,
+                            "private_title": parent.manifest.private_title,
+                            "forum_title": forum_title,
+                            "forum_post_body": build_forum_post_body(parent.manifest),
+                            "bot_active": bool(parent.bot_active_fn and parent.bot_active_fn()),
                             "thread_id": thread_id if staging_reg else "",
                             "resume_url": resume_url,
                             "total_files": len(items),
@@ -1082,6 +1162,7 @@ class LocalUploadServer:
                         {
                             "filename": fname,
                             "confirmed": confirmed,
+                            "bot_active": bool(parent.bot_active_fn and parent.bot_active_fn()),
                             "message_url": msg_urls.get(fname, ""),
                         },
                     )

@@ -256,6 +256,25 @@ def test_js_paste_script_creates_forum_post_and_uploads_inside_thread(tmp_path: 
         server.stop()
 
 
+def test_build_forum_post_body_public_vs_private(tmp_path: Path) -> None:
+    from disbott.uploader import build_forum_post_body
+
+    manifest, _ = _create_sample_staging(tmp_path)
+    pub_body = build_forum_post_body(manifest)
+    assert "Source Name: source.bin" in pub_body
+    assert "Source SHA-256:" in pub_body
+    assert "Source Type: Single File" in pub_body
+
+    manifest.private_title = True
+    manifest.is_directory = True
+    priv_body = build_forum_post_body(manifest)
+    assert "Source Name:" not in priv_body
+    assert "Source SHA-256:" not in priv_body
+    assert "source.bin" not in priv_body
+    assert "Source Type: Folder" in priv_body
+    assert "Total Chunks: 2" in priv_body
+
+
 @pytest.mark.skipif(_NODE is None, reason="Node.js is not installed")
 @pytest.mark.parametrize("dom_mode", ["keypress_submit", "ctrl_enter_submit", "forum_split_view"])
 def test_js_paste_script_submits_via_keypress_and_ctrl_enter_fallback(tmp_path: Path, dom_mode: str) -> None:
@@ -280,3 +299,22 @@ def test_js_paste_script_submits_via_keypress_and_ctrl_enter_fallback(tmp_path: 
         assert server.error_message is None
     finally:
         server.stop()
+
+
+def test_build_forum_post_body_public_vs_private(tmp_path: Path) -> None:
+    from disbott.uploader import build_forum_post_body
+
+    manifest, _ = _create_sample_staging(tmp_path)
+    pub_body = build_forum_post_body(manifest)
+    assert "Source Name: source.bin" in pub_body
+    assert "Source SHA-256:" in pub_body
+    assert "Source Type: Single File" in pub_body
+
+    manifest.private_title = True
+    manifest.is_directory = True
+    priv_body = build_forum_post_body(manifest)
+    assert "Source Name:" not in priv_body
+    assert "Source SHA-256:" not in priv_body
+    assert "source.bin" not in priv_body
+    assert "Source Type: Folder" in priv_body
+    assert "Total Chunks: 2" in priv_body

@@ -9,10 +9,10 @@ const hash = () => Array.from({ length: 64 }, () => "0123456789abcdef"[Math.floo
 const daysAgo = (d: number) => new Date(Date.now() - d * 86400_000).toISOString()
 
 const archives: TrackedArchive[] = [
-  { name: "Photos_2025_a8f3", originalName: "Photos 2025", chunks: 7, expectedChunks: 7, missing: 0, sizeBytes: 6.4 * GB, status: "complete", updatedAt: daysAgo(2), threadId: "1313422907112837120", threadUrl: "https://discord.com/channels/1/2" },
-  { name: "Projects_backup_77c1", originalName: "Projects", chunks: 3, expectedChunks: 3, missing: 0, sizeBytes: 2.1 * GB, status: "complete", updatedAt: daysAgo(5), threadId: "1312009553001234432", threadUrl: "https://discord.com/channels/1/2" },
-  { name: "GameClips_e19d", originalName: "Game Clips", chunks: 11, expectedChunks: 12, missing: 1, sizeBytes: 11.2 * GB, status: "incomplete", updatedAt: daysAgo(8), threadId: "1309885012345678848", threadUrl: "https://discord.com/channels/1/2" },
-  { name: "Documents_2026-11-28_0912", originalName: "Documents", chunks: 1, expectedChunks: 1, missing: 0, sizeBytes: 412 * MB, status: "complete", updatedAt: daysAgo(9), threadId: "1308201234567890944", threadUrl: "https://discord.com/channels/1/2" },
+  { name: "Photos_2025_a8f3", originalName: "Photos 2025", sourceKind: "folder", chunks: 7, expectedChunks: 7, missing: 0, sizeBytes: 6.4 * GB, status: "complete", updatedAt: daysAgo(2), threadId: "1313422907112837120", threadUrl: "https://discord.com/channels/1/2" },
+  { name: "Projects_backup_77c1", originalName: "Projects", sourceKind: "folder", chunks: 3, expectedChunks: 3, missing: 0, sizeBytes: 2.1 * GB, status: "complete", updatedAt: daysAgo(5), threadId: "1312009553001234432", threadUrl: "https://discord.com/channels/1/2" },
+  { name: "GameClips_e19d", originalName: "Game Clips", sourceKind: "file", chunks: 11, expectedChunks: 12, missing: 1, sizeBytes: 11.2 * GB, status: "incomplete", updatedAt: daysAgo(8), threadId: "1309885012345678848", threadUrl: "https://discord.com/channels/1/2" },
+  { name: "Documents_2026-11-28_0912", originalName: "Documents", sourceKind: "folder", chunks: 1, expectedChunks: 1, missing: 0, sizeBytes: 412 * MB, status: "complete", updatedAt: daysAgo(9), threadId: "1308201234567890944", threadUrl: "https://discord.com/channels/1/2" },
 ]
 
 function initialState(): AppState {
@@ -190,7 +190,7 @@ export function createMockBackend(): Backend {
     },
     stop_upload: () => ok(),
     verify_and_clean: () => {
-      archives.unshift({ name: b.archiveName, originalName: b.sourcePath?.split("\\").pop() ?? b.archiveName, chunks: b.chunks.length, expectedChunks: b.chunks.length, missing: 0, sizeBytes: b.sourceSizeBytes, status: "complete", updatedAt: new Date().toISOString(), threadId: "1314000000000000000", threadUrl: "https://discord.com/channels/1/2" })
+      archives.unshift({ name: b.archiveName, originalName: b.sourcePath?.split("\\").pop() ?? b.archiveName, sourceKind: b.sourceKind ?? "file", chunks: b.chunks.length, expectedChunks: b.chunks.length, missing: 0, sizeBytes: b.sourceSizeBytes, status: "complete", updatedAt: new Date().toISOString(), threadId: "1314000000000000000", threadUrl: "https://discord.com/channels/1/2" })
       log("Verified all chunks on Discord and removed the staging folder.", "success", "stage")
       toast("success", "Backup finished", "Your files are safely on Discord.")
       methods.reset_backup()

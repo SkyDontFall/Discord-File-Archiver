@@ -56,6 +56,7 @@ class TrackedArchive:
     original_name: str | None = None
     original_sha256: str | None = None
     original_size: int | None = None
+    is_directory: bool | None = None
     chunk_size_mb: int = 950
     bitwarden_item_name: str = ""
     bitwarden_item_id: str | None = None
@@ -168,6 +169,7 @@ class ArchiveTrackerStore:
         entry.original_name = manifest.original_name
         entry.original_sha256 = manifest.original_sha256
         entry.original_size = manifest.original_size
+        entry.is_directory = manifest.is_directory
         entry.chunk_size_mb = manifest.chunk_size_mb
         entry.bitwarden_item_name = manifest.bitwarden_item_name
         entry.bitwarden_item_id = manifest.bitwarden_item_id
@@ -203,6 +205,9 @@ class ArchiveTrackerStore:
                 and manifest.bitwarden_item_id != existing.bitwarden_item_id
             ):
                 return "conflict"
+            if existing.is_directory is None:
+                existing.is_directory = manifest.is_directory
+                self.save()
             return "duplicate"
         self.register_staging_manifest(manifest, guild_id=guild_id, channel_id=channel_id)
         return "registered"
