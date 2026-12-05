@@ -32,6 +32,21 @@ def compute_sha256(
     return digest.hexdigest()
 
 
+def compute_directory_sha256(dir_path: Path) -> str:
+    """Compute a deterministic SHA-256 digest across all files in a directory tree."""
+    digest = hashlib.sha256()
+    files = sorted(
+        (entry for entry in dir_path.rglob("*") if entry.is_file()),
+        key=lambda p: p.relative_to(dir_path).as_posix(),
+    )
+    for entry in files:
+        rel = entry.relative_to(dir_path).as_posix()
+        size = entry.stat().st_size
+        file_hash = compute_sha256(entry)
+        digest.update(f"{rel}\0{size}\0{file_hash}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
 def compute_directory_size(path: Path) -> int:
     """Compute total bytes of a file or recursively across a directory."""
     if path.is_file():

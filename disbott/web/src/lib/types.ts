@@ -54,6 +54,7 @@ export interface BackupState {
 export interface TrackedArchive {
   name: string
   originalName: string
+  sourceKind?: "file" | "folder" | null
   chunks: number
   expectedChunks: number | null
   missing: number

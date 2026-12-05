@@ -1,4 +1,4 @@
-import { DownloadIcon, ExternalLinkIcon, FileDownIcon, RadarIcon, RefreshCwIcon, SearchIcon } from "lucide-react"
+import { DownloadIcon, ExternalLinkIcon, FileDownIcon, FileIcon, FolderIcon, RadarIcon, RefreshCwIcon, SearchIcon } from "lucide-react"
 import { useState } from "react"
 
 import { PageHeader } from "@/components/page-header"
@@ -87,7 +87,15 @@ export function ArchivesPage() {
                 {rows.map((a) => (
                   <TableRow key={a.name} className="group">
                     <TableCell className="pl-4">
-                      <div className="font-medium">{a.originalName}</div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium">{a.originalName}</span>
+                        {a.sourceKind && (
+                          <Badge variant="outline" className="gap-1 px-1.5 py-0 text-[10px] font-normal text-muted-foreground">
+                            {a.sourceKind === "folder" ? <FolderIcon className="size-3" /> : <FileIcon className="size-3" />}
+                            {a.sourceKind === "folder" ? "Folder" : "Single file"}
+                          </Badge>
+                        )}
+                      </div>
                       <div className="font-mono text-[11px] text-muted-foreground">{a.name}</div>
                     </TableCell>
                     <TableCell>

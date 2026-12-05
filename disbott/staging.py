@@ -16,7 +16,7 @@ from .bitwarden import BitwardenClient, format_bitwarden_item_name
 from .config import AppConfig
 from .dpapi import protect_secret, unprotect_secret
 from .exceptions import ArchiveIntegrityError, DisbottError, SevenZipError
-from .hashing import compute_directory_size, compute_sha256, format_bytes
+from .hashing import compute_directory_sha256, compute_directory_size, compute_sha256, format_bytes
 from .models import StagingChunk, StagingManifest, save_json_atomic, utc_now_iso
 from .preflight import check_disk_space
 from .retry import RetryPolicy, execute_with_retry
@@ -164,6 +164,10 @@ def prepare_and_stage(
     emit(f"Pre-flight: Checking disk space for {log_label} ({format_bytes(source_size)})...")
     check_disk_space(config.resolved_staging_dir(), source_size, safety_factor=1.25)
 
+    emit("Hashing: Computing Source SHA-256 checksum...")
+    original_sha256 = compute_directory_sha256(source_path) if is_dir else compute_sha256(source_path)
+    sha_note_label = f"{original_sha256} (directory tree)" if is_dir else original_sha256
+
     emit("Bitwarden: Generating encryption secret and creating vault entry...")
     password = bw.generate_password(length=config.password_length)
     bw_item_name = format_bitwarden_item_name(
@@ -177,7 +181,9 @@ def prepare_and_stage(
         f"Disbott Encrypted Archive\n"
         f"Archive File: {archive_filename}\n"
         f"Source Name: {source_path.name}\n"
+        f"Source Type: {'Folder' if is_dir else 'Single File'}\n"
         f"Source Size: {source_size} bytes ({format_bytes(source_size)})\n"
+        f"Source SHA-256: {sha_note_label}\n"
         f"Status: ENCRYPTING\n"
         f"Created: {utc_now_iso()}\n"
     )
@@ -233,9 +239,6 @@ def prepare_and_stage(
         raise
 
     emit("Hashing: Computing SHA-256 checksums for staging chunks...")
-    original_sha256: str | None = None
-    if not is_dir:
-        original_sha256 = compute_sha256(source_path)
 
     staging_chunks: list[StagingChunk] = []
     for idx, vol in enumerate(volumes, start=1):
@@ -272,17 +275,24 @@ def prepare_and_stage(
         f"Disbott Encrypted Archive (VERIFIED)\n"
         f"Archive File: {archive_filename}\n"
         f"Source Name: {source_path.name}\n"
+        f"Source Type: {'Folder' if is_dir else 'Single File'}\n"
         f"Source Size: {source_size} bytes ({format_bytes(source_size)})\n"
-        f"Source SHA-256: {original_sha256 or 'N/A (directory)'}\n"
+        f"Source SHA-256: {sha_note_label}\n"
         f"Total Chunks: {len(staging_chunks)} ({config.chunk_size_mb} MB split)\n"
         f"Staging Manifest: {manifest_path.name}\n"
         f"Created: {manifest.created_at}\n"
     )
     if bw_item_id:
         try:
-            bw.update_item_notes(bw_item_id, final_notes)
+            execute_with_retry(
+                lambda: bw.update_item_notes(bw_item_id, final_notes),
+                policy=RetryPolicy(max_attempts=2, base_delay=1.5),
+                operation_name="Bitwarden update_item_notes",
+                should_retry=lambda e: isinstance(e, DisbottError),
+            )
         except Exception as exc:
             _LOG.warning("Failed to update Bitwarden item notes after staging: %s", exc)
+            emit(f"Warning: Bitwarden notes update failed ({exc}); initial notes with Source SHA-256 are preserved.")
 
     emit(f"Staging complete! {len(staging_chunks)} chunk(s) ready in {job_staging_dir}")
     return manifest, manifest_path

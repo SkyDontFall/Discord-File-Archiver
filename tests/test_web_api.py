@@ -323,3 +323,115 @@ def test_event_batches_keep_only_latest_state_per_slice() -> None:
         {"type": "state", "state": {"backup": {"p": 2}}},
         {"type": "state", "state": {"health": {}}},
     ]
+
+
+def test_archives_state_reports_file_vs_folder_and_dir_sha256(tmp_path: Path) -> None:
+    from disbott.hashing import compute_directory_sha256
+    from disbott.models import StagingChunk, StagingManifest
+
+    folder = tmp_path / "my_folder"
+    folder.mkdir()
+    (folder / "b.txt").write_text("bravo", encoding="utf-8")
+    (folder / "a.txt").write_text("alpha", encoding="utf-8")
+    h1 = compute_directory_sha256(folder)
+    h2 = compute_directory_sha256(folder)
+    assert len(h1) == 64 and h1 == h2
+
+    api, _events, _ = _unlocked(tmp_path)
+    cfg = AppConfig.load(tmp_path)
+    store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
+    store.register_staging_manifest(
+        StagingManifest(
+            archive_name="FolderArc",
+            archive_filename="FolderArc.7z",
+            original_name="my_folder",
+            original_size=10,
+            original_sha256=h1,
+            is_directory=True,
+            chunk_size_mb=950,
+            total_chunks=1,
+            bitwarden_item_name="FolderArc.7z",
+            bitwarden_item_id="bw-f1",
+            staging_dir=str(tmp_path),
+            chunks=[StagingChunk(1, "FolderArc.7z.001", 10, "a" * 64)],
+        ),
+        guild_id="111",
+        channel_id="333",
+    )
+    store.register_staging_manifest(
+        StagingManifest(
+            archive_name="FileArc",
+            archive_filename="FileArc.7z",
+            original_name="doc.txt",
+            original_size=5,
+            original_sha256="b" * 64,
+            is_directory=False,
+            chunk_size_mb=950,
+            total_chunks=1,
+            bitwarden_item_name="FileArc.7z",
+            bitwarden_item_id="bw-f2",
+            staging_dir=str(tmp_path),
+            chunks=[StagingChunk(1, "FileArc.7z.001", 5, "c" * 64)],
+        ),
+        guild_id="111",
+        channel_id="334",
+    )
+    rows = {r["name"]: r for r in api.get_state()["archives"]}
+    assert rows["FolderArc"]["sourceKind"] == "folder"
+    assert rows["FileArc"]["sourceKind"] == "file"
+
+
+def test_start_upload_requires_and_autostarts_bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from disbott import web_api
+    from disbott.models import StagingChunk, StagingManifest
+
+    api, _events, _ = _unlocked(tmp_path)
+    cfg = AppConfig.load(tmp_path)
+    cfg.discord_bot_token = "tok"
+    cfg.discord_guild_id = "111"
+    cfg.discord_channel_id = "222"
+    cfg.save()
+    api._config = cfg
+
+    stage_dir = cfg.resolved_staging_dir() / "Arc"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    chunk_path = stage_dir / "Arc.7z.001"
+    chunk_path.write_bytes(b"data")
+    m = StagingManifest(
+        archive_name="Arc",
+        archive_filename="Arc.7z",
+        original_name="doc.txt",
+        original_size=4,
+        original_sha256="a" * 64,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=1,
+        bitwarden_item_name="Arc.7z",
+        bitwarden_item_id="bw-1",
+        staging_dir=str(stage_dir),
+        chunks=[StagingChunk(1, "Arc.7z.001", 4, "b" * 64)],
+    )
+    mp = stage_dir / "Arc.staging.json"
+    m.save(mp)
+    api._manifest, api._manifest_path = m, mp
+
+    started = {"called": False}
+
+    class _FakeBot:
+        state = "STOPPED"
+        last_error = None
+        is_active = False
+
+        def start(self, *_a: Any, **_kw: Any) -> None:
+            started["called"] = True
+            self.state = "RUNNING"
+            self.is_active = True
+
+        def stop(self, **_kw: Any) -> bool:
+            return True
+
+    api._bot = _FakeBot()  # type: ignore[assignment]
+    monkeypatch.setattr(api._browser, "run_upload", lambda *a, **kw: setattr(a[0], "stopped_by_user", True) or a[0].done_event.set())
+    res = api.start_upload()
+    assert res["ok"] is True
+    assert started["called"] is True

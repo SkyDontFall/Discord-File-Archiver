@@ -69,10 +69,9 @@ function createFakeDom(testMode) {
     closest: () => null,
     click() {
       assert.ok(forumTitle.trim().length > 0, 'Forum post title must be filled before clicking Post');
-      // Simulate submitting the first message + transitioning into the newly created thread!
       const starter = testMode === 'forum_split_view' ? forumStarterBox : chatBox;
+      assert.ok((starter.textContent || '').trim().length > 0, 'Forum starter post body must be filled before clicking Post');
       forumState = testMode === 'forum_split_view' ? 'new_thread' : 'thread';
-      starter.dispatchEvent(new FakeKeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13 }));
     },
   };
 
@@ -83,7 +82,10 @@ function createFakeDom(testMode) {
         add(file) { files.push(file); },
       };
       this.files = files;
+      this._data = {};
     }
+    setData(type, val) { this._data[type] = String(val); }
+    getData(type) { return this._data[type] || ''; }
   }
 
   class FakeClipboardEvent {
@@ -156,6 +158,11 @@ function createFakeDom(testMode) {
         }
         if (evt.type === 'paste') {
           const files = evt.clipboardData?.files || [];
+          const textData = evt.clipboardData?.getData ? evt.clipboardData.getData('text/plain') : '';
+          if (files.length === 0 && textData) {
+            this.textContent = textData;
+            return true;
+          }
           assert.equal(files.length, 1, 'Each Discord message must paste strictly one file');
           const file = files[0];
           assert.ok(file, 'ClipboardEvent paste must carry a File in DataTransfer.items');

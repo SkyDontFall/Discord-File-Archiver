@@ -412,6 +412,11 @@ class DisbottWebApi:
                 {
                     "name": entry.archive_name,
                     "originalName": entry.original_name or entry.archive_name,
+                    "sourceKind": (
+                        "folder"
+                        if entry.is_directory is True
+                        else ("file" if entry.is_directory is False else None)
+                    ),
                     "chunks": ev.uploaded_count,
                     "expectedChunks": ev.expected_total,
                     "missing": len(ev.missing_indices),
@@ -518,6 +523,11 @@ class DisbottWebApi:
         self._unlocked = True
         self._last_activity = time.monotonic()
         self._log("Disbott unlocked.")
+        if self._config.discord_bot_token and self._config.discord_channel_id:
+            try:
+                self._ensure_bot_running(wait_ready_s=0.0)
+            except Exception as exc:
+                self._log(f"Auto-starting tracker bot failed: {exc}", level="warn", source="bot")
 
     def lock(self, reason: str = "Locked manually.") -> Result:
         """Stop uploads, forget in-memory secrets and show the lock screen."""
@@ -794,6 +804,9 @@ class DisbottWebApi:
         if not target_url:
             return _fail("Add your Discord forum link in Settings first.", needs="settings")
         safe_url = validate_discord_channel_url(target_url)
+        bot_err = self._ensure_bot_running(wait_ready_s=15.0)
+        if bot_err:
+            return _fail(bot_err, needs="settings")
         manifest, manifest_path = self._manifest, self._manifest_path
 
         def on_progress(pct: float) -> None:
@@ -808,6 +821,7 @@ class DisbottWebApi:
             status_cb=lambda m: self._log(m, source="upload"),
             progress_cb=on_progress,
             event_cb=self._on_upload_event,
+            bot_active_fn=lambda: self._bot.state == "RUNNING",
         )
         port = server.start()
         self._server = server
@@ -956,6 +970,31 @@ class DisbottWebApi:
         return _ok()
 
     # ================================================================== tracker bot & archives
+    def _ensure_bot_running(self, *, wait_ready_s: float = 0.0) -> str | None:
+        """Start the Discord Tracker Bot if configured and optionally wait until it is online."""
+        if not self._config.discord_bot_token:
+            return "Add your Discord bot token in Settings before uploading."
+        if not self._config.discord_channel_id and not self._config.resolved_discord_url():
+            return "Add your Discord forum link in Settings before uploading."
+        if not self._bot.is_active:
+            self._bot.start(
+                self._config,
+                status_cb=lambda m: self._log(m, source="bot"),
+                state_cb=self._on_bot_state,
+            )
+            self._push("health")
+        if wait_ready_s <= 0:
+            return None
+        deadline = time.monotonic() + wait_ready_s
+        while time.monotonic() < deadline:
+            state = self._bot.state
+            if state == "RUNNING":
+                return None
+            if state == "STOPPED":
+                return self._bot.last_error or "Tracker bot stopped unexpectedly."
+            time.sleep(0.2)
+        return self._bot.last_error or "Tracker bot did not connect to Discord in time."
+
     def _on_bot_state(self, state: str) -> None:
         self._push("health")
         if state == "RUNNING":

@@ -3151,6 +3151,16 @@ class DisbottApp(tk.Tk):
             messagebox.showerror("Invalid Delay", "Paste Delay (ms) must be a positive integer.")
             return
 
+        if self.config_obj.discord_bot_token and self.config_obj.discord_channel_id and not self.bot_runner.is_active:
+            try:
+                self.bot_runner.start(
+                    self.config_obj,
+                    status_cb=lambda m: self._append_log(self.telemetry_log, m),
+                    state_cb=lambda s: self._safe_after(lambda st=s: self._on_bot_state_changed(st)),
+                )
+            except Exception as exc:
+                self._append_log(self.telemetry_log, f"[Bot] Auto-start warning: {exc}")
+
         try:
             server = LocalUploadServer(
                 manifest,
@@ -3159,6 +3169,7 @@ class DisbottApp(tk.Tk):
                 skip_uploaded=bool(self.var_skip_uploaded.get()),
                 status_cb=lambda m: self._append_log(self.telemetry_log, m),
                 progress_cb=lambda p: self._safe_after(lambda val=p: self._set_stage_progress(val)),
+                bot_active_fn=lambda: self.bot_runner.state == "RUNNING",
             )
             port = server.start()
         except DisbottError as exc:
