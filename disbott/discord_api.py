@@ -18,7 +18,8 @@ from .exceptions import (
 from .logging_utils import register_secret
 from .retry import RetryPolicy, execute_with_retry
 
-_DISCORD_CDN_HOSTS = frozenset({"cdn.discordapp.com", "media.discordapp.net"})
+DISCORD_CDN_HOSTS = frozenset({"cdn.discordapp.com", "media.discordapp.net"})
+_DISCORD_CDN_HOSTS = DISCORD_CDN_HOSTS
 _LOG = logging.getLogger("disbott.discord_api")
 _BASE_URL = "https://discord.com/api/v10"
 
@@ -33,6 +34,9 @@ _CHANNEL_URL_RE = re.compile(
 _STRICT_DISCORD_NAV_URL_RE = re.compile(
     r"^https://discord\.com/channels/\d+/\d+(?:/threads/\d+)?$"
 )
+_STRICT_DISCORD_PERMALINK_RE = re.compile(
+    r"^https://discord\.com/channels/\d+/\d+(?:/threads/\d+|/\d+)?$"
+)
 _SNOWFLAKE_RE = re.compile(r"^\d{1,32}$")
 
 
@@ -43,6 +47,29 @@ def _validate_snowflake(value: str, field_name: str) -> str:
             f"Invalid Discord {field_name}: '{cleaned}' (must be a numeric ID).",
             code="ERR_DISCORD_INVALID_ID",
             remediation="Verify your numeric Channel ID, Guild ID, or Message ID.",
+        )
+    return cleaned
+
+
+def validate_snowflake(value: str, field_name: str) -> str:
+    """Validate that a Discord Guild/Channel/Message ID is a numeric snowflake."""
+    return _validate_snowflake(value, field_name)
+
+
+def validate_discord_cdn_url(url: str, *, allow_insecure_localhost: bool = False) -> str:
+    """Validate that url is an HTTPS Discord CDN attachment URL (never arbitrary hosts or file://)."""
+    cleaned = str(url or "").strip()
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if allow_insecure_localhost and scheme in ("http", "https") and host in ("127.0.0.1", "localhost"):
+        return cleaned
+    if scheme != "https" or host not in DISCORD_CDN_HOSTS:
+        raise DiscordAPIError(
+            f"Refusing untrusted attachment URL (scheme={parsed.scheme!r}, host={parsed.hostname!r}).",
+            code="ERR_UNSAFE_URL",
+            retryable=False,
+            remediation="Ensure attachment URLs are valid https://cdn.discordapp.com or https://media.discordapp.net links.",
         )
     return cleaned
 
@@ -74,6 +101,18 @@ def validate_discord_channel_url(url: str) -> str:
             f"Refusing untrusted or malformed Discord URL: '{cleaned}'",
             code="ERR_UNSAFE_URL",
             remediation="Provide a valid https://discord.com/channels/<guild_id>/<forum_id> link.",
+        )
+    return cleaned
+
+
+def validate_discord_permalink_url(url: str) -> str:
+    """Strictly allowlist canonical Discord channel, thread, or message permalinks."""
+    cleaned = str(url or "").strip()
+    if not _STRICT_DISCORD_PERMALINK_RE.match(cleaned):
+        raise DiscordAPIError(
+            f"Refusing untrusted or malformed Discord permalink URL: '{cleaned}'",
+            code="ERR_UNSAFE_URL",
+            remediation="Provide a valid https://discord.com/channels/<guild_id>/<channel_id>/<message_id> link.",
         )
     return cleaned
 
@@ -344,18 +383,26 @@ class DiscordRestClient:
 
     def fetch_attachment_bytes(self, url: str, *, max_bytes: int = 5 * 1024 * 1024) -> bytes:
         """Download a small Discord attachment (e.g. a .staging.json) from the Discord CDN."""
-        parsed = urlparse(url)
-        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in _DISCORD_CDN_HOSTS:
-            raise DiscordAPIError(f"Refusing non-Discord attachment URL host: {parsed.hostname}", retryable=False)
+        current_url = validate_discord_cdn_url(url)
         try:
-            with requests.get(url, stream=True, timeout=self.timeout) as resp:
-                resp.raise_for_status()
-                buf = bytearray()
-                for block in resp.iter_content(chunk_size=64 * 1024):
-                    buf.extend(block)
-                    if len(buf) > max_bytes:
-                        raise DiscordAPIError("Attachment is larger than expected; skipping.", retryable=False)
-                return bytes(buf)
+            for _hop in range(4):
+                with requests.get(current_url, stream=True, timeout=self.timeout, allow_redirects=False) as resp:
+                    if 300 <= resp.status_code < 400:
+                        loc = resp.headers.get("Location")
+                        if not loc:
+                            raise DiscordAPIError("Redirect without Location from Discord CDN.", retryable=False)
+                        current_url = validate_discord_cdn_url(loc)
+                        continue
+                    resp.raise_for_status()
+                    buf = bytearray()
+                    for block in resp.iter_content(chunk_size=64 * 1024):
+                        buf.extend(block)
+                        if len(buf) > max_bytes:
+                            raise DiscordAPIError("Attachment is larger than expected; skipping.", retryable=False)
+                    return bytes(buf)
+            raise DiscordAPIError("Too many redirects downloading Discord attachment.", retryable=False)
+        except DiscordAPIError:
+            raise
         except requests.RequestException as exc:
             raise DiscordAPIError(f"Failed to download attachment: {exc}", retryable=True) from exc
 

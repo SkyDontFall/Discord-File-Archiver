@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 import threading
 import time
@@ -10,6 +11,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .discord_api import validate_discord_channel_url
+from .dpapi import apply_restrictive_permissions
 from .exceptions import BrowserUploadError, MissingDependencyError
 from .logging_utils import scrub_text
 from .uploader import LocalUploadServer
@@ -110,11 +112,16 @@ class BrowserUploadRunner:
 
     def _launch_hardened_context(self, pw: Any) -> tuple[Any, Any]:
         self.profile_dir.mkdir(parents=True, exist_ok=True)
+        apply_restrictive_permissions(self.profile_dir, is_dir=True)
+        child_env = os.environ.copy()
+        for key in ("BW_SESSION", "BW_MASTER_PASS", "BW_PASSWORD", "DISBOTT_BOT_TOKEN"):
+            child_env.pop(key, None)
         context = pw.chromium.launch_persistent_context(
             user_data_dir=str(self.profile_dir),
             headless=False,
             permissions=[],
             ignore_https_errors=False,
+            env=child_env,
             args=[
                 "--disable-extensions",
                 "--disable-notifications",

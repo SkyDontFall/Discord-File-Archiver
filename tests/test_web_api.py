@@ -383,9 +383,21 @@ def test_archives_state_reports_file_vs_folder_and_dir_sha256(tmp_path: Path) ->
         guild_id="111",
         channel_id="334",
     )
+    store.record_uploaded_attachment(
+        filename="FolderArc.7z.001",
+        size=6,
+        message_id="m1",
+        channel_id="333",
+        guild_id="111",
+        attachment_url="https://cdn.example/f1",
+    )
     rows = {r["name"]: r for r in api.get_state()["archives"]}
     assert rows["FolderArc"]["sourceKind"] == "folder"
+    assert rows["FolderArc"]["originalSizeBytes"] == 10
+    assert rows["FolderArc"]["compressedSizeBytes"] == 6
     assert rows["FileArc"]["sourceKind"] == "file"
+    assert rows["FileArc"]["originalSizeBytes"] == 5
+    assert rows["FileArc"]["compressedSizeBytes"] == 0
 
 
 def test_start_upload_requires_and_autostarts_bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -911,3 +923,33 @@ def test_start_upload_syncs_live_discord_files_and_skips_already_live_chunks(
     chunks = {c["name"]: c["state"] for c in api.get_state()["backup"]["chunks"]}
     assert chunks["Pentum_(Sync).7z.001"] == "confirmed"
     assert chunks["Pentum_(Sync).7z.002"] == "staged"
+
+
+def test_open_external_rejects_embedded_discord_url_and_lock_clears_transient_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr("disbott.web_api.webbrowser.open", opened.append)
+    api, _events, _ = _unlocked(tmp_path)
+
+    # Embedded Discord URL inside untrusted URL must be rejected
+    assert api.open_external("https://evil.example/?next=https://discord.com/channels/1/2")["ok"] is False
+    assert api.open_external("file:///C:/Windows/win.ini#https://discord.com/channels/1/2")["ok"] is False
+    assert opened == []
+
+    # Populate transient sensitive state, then lock
+    src = tmp_path / "SecretDocs"
+    src.mkdir()
+    (src / "tax.pdf").write_bytes(b"123")
+    assert api.set_source(str(src))["ok"] is True
+    api._restore_dir = str(tmp_path / "restore_custom")
+    api._scan_reconcile = [{"name": "SecretDocs"}]
+    api._forum_name = "private-forum"
+
+    api.lock("Locked for test")
+    assert api._sources == []
+    assert api._archive_name == ""
+    assert api._restore_dir == ""
+    assert api._scan_reconcile == []
+    assert api._forum_name is None

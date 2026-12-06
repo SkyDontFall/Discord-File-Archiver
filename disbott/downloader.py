@@ -5,27 +5,50 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 
+from .discord_api import DISCORD_CDN_HOSTS
 from .exceptions import ChunkVerificationError, DiscordAPIError, DiscordRateLimitError, ManifestError
 from .hashing import compute_sha256
 from .retry import RetryPolicy, execute_with_retry
 
 _LOG = logging.getLogger("disbott.downloader")
 _DOWNLOAD_BUFFER = 4 * 1024 * 1024  # 4 MB stream buffer
+_ALLOW_INSECURE_LOCALHOST_FOR_TESTS = False
 
 
 def _validate_download_url(url: str) -> str:
-    parsed = urlparse(url)
-    if parsed.scheme.lower() not in ("https", "http") or not parsed.netloc:
+    cleaned = str(url or "").strip()
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if _ALLOW_INSECURE_LOCALHOST_FOR_TESTS and scheme in ("http", "https") and host in ("127.0.0.1", "localhost"):
+        return cleaned
+    if scheme != "https" or host not in DISCORD_CDN_HOSTS:
         raise ManifestError(
-            f"Refusing unsafe download URL scheme: '{parsed.scheme}'",
+            f"Refusing unsafe download URL (scheme='{parsed.scheme}', host='{parsed.hostname}')",
             code="ERR_UNSAFE_URL",
-            remediation="Ensure chunk attachment URLs are valid https:// Discord CDN links.",
+            remediation="Ensure chunk attachment URLs are valid https://cdn.discordapp.com or https://media.discordapp.net links.",
         )
-    return url
+    return cleaned
+
+
+def _open_validated_stream(url: str, *, headers: dict[str, str], timeout: float) -> requests.Response:
+    """Open a streaming GET request while enforcing CDN URL validation on every redirect hop."""
+    current = _validate_download_url(url)
+    for _hop in range(4):
+        resp = requests.get(current, headers=headers, stream=True, timeout=timeout, allow_redirects=False)
+        if 300 <= resp.status_code < 400:
+            loc = resp.headers.get("Location")
+            resp.close()
+            if not loc:
+                raise DiscordAPIError("Redirect without Location header while downloading chunk.", retryable=True)
+            current = _validate_download_url(urljoin(current, loc))
+            continue
+        return resp
+    raise DiscordAPIError("Too many redirects while downloading chunk.", retryable=False)
 
 
 def download_chunk_with_resume(
@@ -73,7 +96,7 @@ def download_chunk_with_resume(
             headers["Range"] = f"bytes={existing_bytes}-"
 
         try:
-            with requests.get(url, headers=headers, stream=True, timeout=timeout) as resp:
+            with _open_validated_stream(url, headers=headers, timeout=timeout) as resp:
                 if resp.status_code == 429:
                     retry_after = float(resp.headers.get("Retry-After", 5.0))
                     raise DiscordRateLimitError(

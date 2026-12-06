@@ -11,9 +11,9 @@ import discord
 from discord import app_commands
 
 from ..config import AppConfig
-from ..exceptions import DiscordAuthError
+from ..exceptions import DiscordAuthError, ManifestError
 from ..logging_utils import configure_logging
-from ..models import StagingManifest
+from ..models import StagingManifest, validate_safe_filename
 from .tracker import ArchiveEvaluation, ArchiveTrackerStore, TrackedArchive, parse_chunk_filename
 
 _LOG = logging.getLogger("disbott.bot")
@@ -106,13 +106,26 @@ class DisbottTrackerBot(discord.Client):
             if str(guild_id) != str(self.config.discord_guild_id):
                 return False
         if not self.config.discord_channel_id:
-            return True
+            return False
         target = str(self.config.discord_channel_id)
         if str(channel_id) == target:
             return True
         if parent_id is not None and str(parent_id) == target:
             return True
         return False
+
+    def _interaction_authorized(self, interaction: discord.Interaction) -> str | None:
+        """Verify guild/channel scope and Manage Server permission for slash commands."""
+        guild_id = interaction.guild_id
+        channel_id = interaction.channel_id
+        parent_id = getattr(interaction.channel, "parent_id", None)
+        if channel_id is None or not self._channel_matches(channel_id, guild_id, parent_id=parent_id):
+            return "This command is only enabled in the configured Disbott backup channel/forum."
+        user = interaction.user
+        perms = getattr(user, "guild_permissions", None)
+        if perms is not None and not (perms.manage_guild or perms.administrator):
+            return "You need the Manage Server permission to run Disbott commands."
+        return None
 
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
         channel = self.get_channel(payload.channel_id)
@@ -312,15 +325,25 @@ class DisbottTrackerBot(discord.Client):
 
     def _register_commands(self) -> None:
         @self.tree.command(name="track", description="Register expected chunk count for an archive.")
+        @app_commands.guild_only()
+        @app_commands.default_permissions(manage_guild=True)
         @app_commands.describe(
             archive_name="Archive base name (without .7z)",
             total_chunks="Total number of split volumes (.001 to .NNN)",
         )
         async def cmd_track(interaction: discord.Interaction, archive_name: str, total_chunks: int) -> None:
+            auth_err = self._interaction_authorized(interaction)
+            if auth_err:
+                await interaction.response.send_message(auth_err, ephemeral=True)
+                return
             if total_chunks < 1:
                 await interaction.response.send_message("`total_chunks` must be >= 1.", ephemeral=True)
                 return
-            clean_name = archive_name.removesuffix(".7z")
+            try:
+                clean_name = validate_safe_filename(archive_name.removesuffix(".7z"), "archive_name")
+            except ManifestError as exc:
+                await interaction.response.send_message(exc.message, ephemeral=True)
+                return
             async with self._lock:
                 self.store.register_total_chunks(
                     clean_name,
@@ -346,10 +369,20 @@ class DisbottTrackerBot(discord.Client):
                     )
 
         @self.tree.command(name="status", description="Check uploaded vs missing segments for an archive.")
+        @app_commands.guild_only()
+        @app_commands.default_permissions(manage_guild=True)
         @app_commands.describe(archive_name="Archive base name (leave empty to list all tracked archives)")
         async def cmd_status(interaction: discord.Interaction, archive_name: str | None = None) -> None:
+            auth_err = self._interaction_authorized(interaction)
+            if auth_err:
+                await interaction.response.send_message(auth_err, ephemeral=True)
+                return
             if archive_name:
-                clean = archive_name.removesuffix(".7z")
+                try:
+                    clean = validate_safe_filename(archive_name.removesuffix(".7z"), "archive_name")
+                except ManifestError as exc:
+                    await interaction.response.send_message(exc.message, ephemeral=True)
+                    return
                 ev = self.store.evaluate(clean)
                 entry = self.store.get_archive(clean)
                 if ev is None or entry is None:
@@ -357,7 +390,7 @@ class DisbottTrackerBot(discord.Client):
                         f"No tracked archive named `{clean}` found.", ephemeral=True
                     )
                     return
-                await interaction.response.send_message(embed=_build_status_embed(entry, ev))
+                await interaction.response.send_message(embed=_build_status_embed(entry, ev), ephemeral=True)
                 return
 
             if not self.store.archives:
@@ -369,11 +402,17 @@ class DisbottTrackerBot(discord.Client):
                 ev = self.store.evaluate(key)
                 if ev:
                     lines.append(ev.format_summary_text())
-            await interaction.response.send_message("\n\n".join(lines)[:1950])
+            await interaction.response.send_message("\n\n".join(lines)[:1950], ephemeral=True)
 
         @self.tree.command(name="scan", description="Scan channel or thread history to catch previously uploaded chunks.")
+        @app_commands.guild_only()
+        @app_commands.default_permissions(manage_guild=True)
         @app_commands.describe(limit="Number of recent messages per channel/thread to scan (default 200)")
         async def cmd_scan(interaction: discord.Interaction, limit: int = 200) -> None:
+            auth_err = self._interaction_authorized(interaction)
+            if auth_err:
+                await interaction.response.send_message(auth_err, ephemeral=True)
+                return
             await interaction.response.defer(thinking=True)
             channel = interaction.channel
             if channel is None:
@@ -421,9 +460,19 @@ class DisbottTrackerBot(discord.Client):
             )
 
         @self.tree.command(name="export", description="Export the .index.json location file for an archive.")
+        @app_commands.guild_only()
+        @app_commands.default_permissions(manage_guild=True)
         @app_commands.describe(archive_name="Archive base name (without .7z)")
         async def cmd_export(interaction: discord.Interaction, archive_name: str) -> None:
-            clean = archive_name.removesuffix(".7z")
+            auth_err = self._interaction_authorized(interaction)
+            if auth_err:
+                await interaction.response.send_message(auth_err, ephemeral=True)
+                return
+            try:
+                clean = validate_safe_filename(archive_name.removesuffix(".7z"), "archive_name")
+            except ManifestError as exc:
+                await interaction.response.send_message(exc.message, ephemeral=True)
+                return
             async with self._lock:
                 ev = self.store.evaluate(clean)
                 out_path = self.store.export_index_file(clean, self.indexes_dir)
@@ -442,6 +491,7 @@ class DisbottTrackerBot(discord.Client):
             await interaction.response.send_message(
                 content=f"{note}\nImport `{out_path.name}` into Disbott.",
                 file=discord.File(str(out_path), filename=out_path.name),
+                ephemeral=True,
             )
 
 

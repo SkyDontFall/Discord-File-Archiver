@@ -301,3 +301,34 @@ def test_on_raw_thread_delete_clears_chunks_and_prevents_false_duplicate(tmp_pat
     assert ev_reupload.uploaded_count == 1
     assert ev_reupload.duplicate_warnings == []
 
+
+def test_discord_bot_requires_configured_channel_and_slash_permissions(tmp_path: Path) -> None:
+    unconfigured = DisbottTrackerBot(AppConfig(base_dir=tmp_path, discord_channel_id=""))
+    assert unconfigured._channel_matches(222, guild_id=111) is False
+
+    bot = DisbottTrackerBot(AppConfig(base_dir=tmp_path, discord_guild_id="111", discord_channel_id="222"))
+
+    class _Perms:
+        def __init__(self, *, manage_guild: bool = False, administrator: bool = False) -> None:
+            self.manage_guild = manage_guild
+            self.administrator = administrator
+
+    class _Member:
+        def __init__(self, *, manage_guild: bool = False, administrator: bool = False) -> None:
+            self.guild_permissions = _Perms(manage_guild=manage_guild, administrator=administrator)
+
+    class _Channel:
+        parent_id = None
+
+    class _Interaction:
+        def __init__(self, gid: int, cid: int, user: Any) -> None:
+            self.guild_id = gid
+            self.channel_id = cid
+            self.channel = _Channel()
+            self.user = user
+
+    assert bot._interaction_authorized(_Interaction(111, 222, _Member(manage_guild=False))) is not None
+    assert bot._interaction_authorized(_Interaction(111, 999, _Member(manage_guild=True))) is not None
+    assert bot._interaction_authorized(_Interaction(444, 222, _Member(manage_guild=True))) is not None
+    assert bot._interaction_authorized(_Interaction(111, 222, _Member(manage_guild=True))) is None
+

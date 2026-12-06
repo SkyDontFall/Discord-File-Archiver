@@ -16,7 +16,7 @@ import sys
 import time
 from typing import Any, Callable
 
-from .dpapi import protect_secret, unprotect_secret
+from .dpapi import apply_restrictive_permissions, protect_secret, unprotect_secret
 from .exceptions import AuthError, AuthLockedError
 from .logging_utils import register_secret
 from .models import save_json_atomic
@@ -51,20 +51,7 @@ _WEAK_PASSWORDS = frozenset(
 
 def _apply_restrictive_permissions(path: Path) -> None:
     """Restrict auth.json access to the current Windows user (best-effort) or chmod 0o600."""
-    try:
-        if sys.platform == "win32":
-            username = os.environ.get("USERNAME")
-            if username:
-                subprocess.run(
-                    ["icacls", str(path), "/inheritance:r", "/grant:r", f"{username}:F"],
-                    capture_output=True,
-                    check=False,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-        else:
-            os.chmod(path, 0o600)
-    except Exception:
-        pass
+    apply_restrictive_permissions(path, is_dir=False)
 
 
 def validate_password_strength(password: str) -> None:
@@ -137,7 +124,6 @@ def _bind_install_salt(password: str, salt: bytes) -> str:
 
 def _verify_hash(password: str, kdf: str, stored_hash: str, salt: bytes) -> bool:
     """Verify password in constant time without leaking timing differences."""
-    register_secret(password)
     if kdf == "argon2id":
         if not _HAS_ARGON2 or _Argon2PasswordHasher is None:
             raise AuthError(
@@ -147,7 +133,10 @@ def _verify_hash(password: str, kdf: str, stored_hash: str, salt: bytes) -> bool
             )
         ph = _Argon2PasswordHasher()
         try:
-            return bool(ph.verify(stored_hash, _bind_install_salt(password, salt)))
+            ok = bool(ph.verify(stored_hash, _bind_install_salt(password, salt)))
+            if ok:
+                register_secret(password)
+            return ok
         except _Argon2VerifyMismatchError:
             return False
         except Exception:
@@ -164,7 +153,10 @@ def _verify_hash(password: str, kdf: str, stored_hash: str, salt: bytes) -> bool
                 p=1,
                 dklen=len(expected),
             )
-            return hmac.compare_digest(actual, expected)
+            ok = hmac.compare_digest(actual, expected)
+            if ok:
+                register_secret(password)
+            return ok
         except Exception:
             return False
 
@@ -236,12 +228,12 @@ class AppAuthManager:
             ) from exc
 
         if isinstance(raw, dict) and "dpapi_auth" in raw:
-            decrypted = unprotect_secret(str(raw["dpapi_auth"]))
+            decrypted = unprotect_secret(str(raw["dpapi_auth"]), require_dpapi_on_windows=True)
             payload = json.loads(decrypted)
             return AuthRecord.from_dict(payload)
-        if isinstance(raw, dict):
+        if isinstance(raw, dict) and sys.platform != "win32":
             return AuthRecord.from_dict(raw)
-        raise AuthError("Invalid auth.json format.", code="ERR_AUTH_CORRUPTED")
+        raise AuthError("Invalid or unprotected auth.json format.", code="ERR_AUTH_CORRUPTED")
 
     def save_record(self, record: AuthRecord) -> Path:
         inner = record.to_dict()

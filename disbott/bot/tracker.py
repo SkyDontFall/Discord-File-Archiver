@@ -9,7 +9,8 @@ import re
 import sys
 from typing import Any
 
-from ..dpapi import protect_secret, unprotect_secret
+from ..dpapi import apply_restrictive_permissions, protect_secret, unprotect_secret
+from ..exceptions import ManifestError
 from ..models import (
     IndexChunk,
     IndexManifest,
@@ -123,7 +124,12 @@ class ArchiveTrackerStore:
             return
         raw = load_json_dict(self.state_path)
         if "dpapi_state" in raw:
-            raw = json.loads(unprotect_secret(str(raw["dpapi_state"])))
+            raw = json.loads(unprotect_secret(str(raw["dpapi_state"]), require_dpapi_on_windows=True))
+        elif sys.platform == "win32":
+            raise ManifestError(
+                "Unprotected tracker_state.json is not allowed on Windows.",
+                code="ERR_MANIFEST_INVALID",
+            )
         loaded: dict[str, TrackedArchive] = {}
         by_norm: dict[str, str] = {}
         merged = False
@@ -190,6 +196,7 @@ class ArchiveTrackerStore:
         else:
             payload = inner
         save_json_atomic(self.state_path, payload)
+        apply_restrictive_permissions(self.state_path)
 
     def get_archive(self, archive_name: str) -> TrackedArchive | None:
         """Look up a TrackedArchive by exact lowercase name or Discord-normalized name."""
@@ -242,7 +249,9 @@ class ArchiveTrackerStore:
         entry.original_size = manifest.original_size
         entry.is_directory = manifest.is_directory
         entry.chunk_size_mb = manifest.chunk_size_mb
-        entry.bitwarden_item_name = manifest.bitwarden_item_name
+        entry.bitwarden_item_name = (
+            manifest.archive_filename if manifest.private_title else manifest.bitwarden_item_name
+        )
         entry.bitwarden_item_id = manifest.bitwarden_item_id
         entry.expected_chunks = {
             str(c.index): {

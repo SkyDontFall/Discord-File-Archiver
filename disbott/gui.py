@@ -30,6 +30,7 @@ from .discord_api import (
     parse_discord_channel_url,
     parse_discord_url_details,
     validate_discord_channel_url,
+    validate_discord_permalink_url,
 )
 from .exceptions import DisbottError
 from .guides import BOT_SETUP_GUIDE, CONSOLE_PASTE_GUIDE, DISCORD_DEV_PORTAL_URL
@@ -2258,10 +2259,11 @@ class DisbottApp(tk.Tk):
         vals = self.index_tree.item(sel[0], "values")
         if len(vals) >= 5:
             url = str(vals[4])
-            if parse_discord_channel_url(url) is not None:
-                webbrowser.open(url)
-            elif url.startswith("http"):
-                messagebox.showwarning("Blocked Untrusted URL", f"Refusing to open non-Discord URL:\n{url}")
+            try:
+                webbrowser.open(validate_discord_permalink_url(url))
+            except DisbottError:
+                if url.startswith("http"):
+                    messagebox.showwarning("Blocked Untrusted URL", f"Refusing to open non-Discord URL:\n{url}")
 
     def _cleanup_staging_action(self) -> None:
         if self.loaded_index is None:

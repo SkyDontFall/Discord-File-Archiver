@@ -39,6 +39,7 @@ from .discord_api import (
     parse_discord_channel_url,
     parse_discord_url_details,
     validate_discord_channel_url,
+    validate_discord_permalink_url,
 )
 from .exceptions import DisbottError
 from .guides import BOT_SETUP_GUIDE, CONSOLE_PASTE_GUIDE, DISCORD_DEV_PORTAL_URL
@@ -484,7 +485,9 @@ class DisbottWebApi:
                     "chunks": ev.uploaded_count,
                     "expectedChunks": ev.expected_total,
                     "missing": len(ev.missing_indices),
-                    "sizeBytes": entry.original_size or recorded_size,
+                    "sizeBytes": recorded_size or entry.original_size or 0,
+                    "originalSizeBytes": entry.original_size,
+                    "compressedSizeBytes": recorded_size,
                     "status": "complete" if ev.is_complete else "incomplete",
                     "updatedAt": entry.updated_at,
                     "threadId": entry.channel_id,
@@ -606,7 +609,21 @@ class DisbottWebApi:
         if self._bw is not None:
             self._bw.session_key = None
             self._bw = None
+        os.environ.pop("BW_SESSION", None)
         self._config.discord_bot_token = ""
+        if self._bot.is_active:
+            self._thread(lambda: self._bot.stop(timeout=3.0), "disbott-bot-lock-stop")
+        with self._lock:
+            self._reset_backup()
+            self._index = None
+            self._index_path = None
+            self._restore_dir = ""
+            self._restore_final = None
+            self._restore_phase = "idle"
+            self._restore_progress = 0.0
+            self._restore_label = ""
+            self._scan_reconcile = []
+            self._forum_name = None
         for ev, _box in list(self._pending_confirms.values()):
             ev.set()
         self._send({"type": "state", "state": self._locked_state()})
@@ -777,7 +794,10 @@ class DisbottWebApi:
         if not self._archive_name or self._archive_name == self._auto_archive_name:
             self._archive_name = sanitize_archive_name(default_stem)
             self._auto_archive_name = self._archive_name
-        self._log(f"Source selected: {display_name}", source="stage", detail=f"Source(s): {', '.join(str(p) for p in srcs)}")
+        if self._private_title:
+            self._log(f"Source selected ({len(srcs)} item(s)).", source="stage")
+        else:
+            self._log(f"Source selected: {display_name}", source="stage", detail=f"Source(s): {', '.join(str(p) for p in srcs)}")
         self._push("backup")
         return _ok()
 
@@ -1546,9 +1566,13 @@ class DisbottWebApi:
     @_requires_unlock
     def open_external(self, url: str) -> Result:
         """Open a Discord link in the system browser (anything else is refused)."""
-        if parse_discord_channel_url(url) is None and url != DISCORD_DEV_PORTAL_URL:
-            return _fail("Refusing to open a non-Discord link.")
-        webbrowser.open(url)
+        cleaned = str(url or "").strip()
+        if cleaned != DISCORD_DEV_PORTAL_URL:
+            try:
+                cleaned = validate_discord_permalink_url(cleaned)
+            except DisbottError:
+                return _fail("Refusing to open a non-Discord link.")
+        webbrowser.open(cleaned)
         return _ok()
 
     # ================================================================== restore

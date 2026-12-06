@@ -70,6 +70,8 @@ export interface TrackedArchive {
   expectedChunks: number | null
   missing: number
   sizeBytes: number
+  originalSizeBytes?: number | null
+  compressedSizeBytes?: number
   status: "complete" | "incomplete"
   updatedAt: string
   threadId: string

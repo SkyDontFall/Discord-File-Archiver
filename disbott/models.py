@@ -12,11 +12,38 @@ import threading
 import time
 from typing import Any, Callable, TypeVar
 
-from .dpapi import protect_secret, unprotect_secret
+from .dpapi import apply_restrictive_permissions, protect_secret, unprotect_secret
 from .exceptions import ManifestError
 
 _T = TypeVar("_T")
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SNOWFLAKE_RE = re.compile(r"^\d{1,32}$")
+
+
+def _validate_optional_discord_id(value: Any, field_name: str, *, allow_me: bool = False) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned:
+        return ""
+    if allow_me and cleaned == "@me":
+        return cleaned
+    if not _SNOWFLAKE_RE.match(cleaned):
+        raise ManifestError(
+            f"Invalid Discord {field_name} in manifest: '{cleaned}'",
+            code="ERR_MANIFEST_INVALID",
+            remediation="Ensure guild_id and channel_id in the manifest are numeric Discord IDs.",
+        )
+    return cleaned
+
+
+def _validate_item_label(value: Any, field_name: str) -> str:
+    cleaned = str(value or "").strip()
+    if not cleaned or _CONTROL_CHARS_RE.search(cleaned) or cleaned.startswith("-"):
+        raise ManifestError(
+            f"Invalid {field_name} in manifest.",
+            code="ERR_MANIFEST_INVALID",
+        )
+    return cleaned[:256]
 
 
 def validate_safe_filename(value: str, field_name: str = "filename") -> str:
@@ -164,7 +191,7 @@ class StagingManifest:
                 is_directory=bool(data.get("is_directory", False)),
                 chunk_size_mb=int(data["chunk_size_mb"]),
                 total_chunks=int(data["total_chunks"]),
-                bitwarden_item_name=str(data["bitwarden_item_name"]),
+                bitwarden_item_name=_validate_item_label(data["bitwarden_item_name"], "bitwarden_item_name"),
                 bitwarden_item_id=data.get("bitwarden_item_id"),
                 staging_dir=resolved_dir,
                 private_title=bool(data.get("private_title", False)),
@@ -268,14 +295,15 @@ class IndexManifest:
                 original_size=_optional_non_negative_int(data.get("original_size")),
                 chunk_size_mb=int(data.get("chunk_size_mb", 950)),
                 total_chunks=data.get("total_chunks"),
-                bitwarden_item_name=str(
-                    data.get("bitwarden_item_name", archive_filename)
+                bitwarden_item_name=_validate_item_label(
+                    data.get("bitwarden_item_name", archive_filename),
+                    "bitwarden_item_name",
                 ),
                 bitwarden_item_id=data.get("bitwarden_item_id"),
                 verified_complete=bool(data.get("verified_complete", False)),
                 created_at=str(data.get("created_at", utc_now_iso())),
-                guild_id=str(data.get("guild_id", "")),
-                channel_id=str(data.get("channel_id", "")),
+                guild_id=_validate_optional_discord_id(data.get("guild_id", ""), "guild_id", allow_me=True),
+                channel_id=_validate_optional_discord_id(data.get("channel_id", ""), "channel_id"),
                 chunks=sorted(chunks, key=lambda c: c.index),
                 missing_indices=[int(i) for i in data.get("missing_indices", [])],
                 warnings=[str(w) for w in data.get("warnings", [])],
@@ -331,13 +359,19 @@ class RetrievalState:
         else:
             payload = inner
         save_json_atomic(path, payload)
+        apply_restrictive_permissions(path)
 
     @classmethod
     def load_or_create(cls, path: Path, archive_name: str) -> "RetrievalState":
         if path.exists():
             raw = load_json_dict(path)
             if "dpapi_state" in raw:
-                decrypted = json.loads(unprotect_secret(str(raw["dpapi_state"])))
+                decrypted = json.loads(unprotect_secret(str(raw["dpapi_state"]), require_dpapi_on_windows=True))
                 return cls.from_dict(decrypted)
+            if os.name == "nt":
+                raise ManifestError(
+                    "Unprotected retrieval state is not allowed on Windows.",
+                    code="ERR_MANIFEST_INVALID",
+                )
             return cls.from_dict(raw)
         return cls(archive_name=archive_name)

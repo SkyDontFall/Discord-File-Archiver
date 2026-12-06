@@ -5,11 +5,33 @@ from __future__ import annotations
 import base64
 import ctypes
 from ctypes import wintypes
+import os
+from pathlib import Path
+import subprocess
 import sys
 
 from .exceptions import DisbottError
 
 _DPAPI_PREFIX = "dpapi:"
+
+
+def apply_restrictive_permissions(path: Path, *, is_dir: bool = False) -> None:
+    """Restrict sensitive file or directory access to the current Windows user (best-effort) or chmod 0o600/0o700."""
+    try:
+        if sys.platform == "win32":
+            username = os.environ.get("USERNAME")
+            if username:
+                grant = f"{username}:(OI)(CI)F" if is_dir else f"{username}:F"
+                subprocess.run(
+                    ["icacls", str(path), "/inheritance:r", "/grant:r", grant],
+                    capture_output=True,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+        else:
+            os.chmod(path, 0o700 if is_dir else 0o600)
+    except Exception:
+        pass
 
 
 class _DataBlob(ctypes.Structure):
@@ -63,11 +85,17 @@ def protect_secret(plaintext: str) -> str:
     return _DPAPI_PREFIX + base64.b64encode(raw).decode("ascii")
 
 
-def unprotect_secret(protected: str) -> str:
+def unprotect_secret(protected: str, *, require_dpapi_on_windows: bool = False) -> str:
     """Decrypt a DPAPI-protected secret string for the current Windows user."""
     if not protected:
         return ""
     if not protected.startswith(_DPAPI_PREFIX):
+        if require_dpapi_on_windows and sys.platform == "win32":
+            raise DisbottError(
+                "Expected a Windows DPAPI-protected secret, found unencrypted data.",
+                code="ERR_DPAPI_FORMAT",
+                remediation="Re-save the secret or re-create configuration to restore DPAPI protection.",
+            )
         return protected
     if sys.platform != "win32":
         raise DisbottError(

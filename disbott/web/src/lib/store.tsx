@@ -64,8 +64,10 @@ export function DisbottProvider({ children, loading }: { children: ReactNode; lo
               setLogs([])
               setConfirms([])
               setBitwardenPrompt({ open: false })
+              setState(ev.state as AppState)
+            } else {
+              applyState(ev.state)
             }
-            applyState(ev.state)
           } else if (ev.type === "log") {
             setLogs((prev) => (prev.length >= MAX_LOGS ? [...prev.slice(-MAX_LOGS + 1), ev.entry] : [...prev, ev.entry]))
           } else if (ev.type === "toast") {

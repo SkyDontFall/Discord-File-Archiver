@@ -11,6 +11,7 @@ from .bot.runner import BotRunner
 from .bot.tracker import ArchiveTrackerStore, _normalize_archive_key, parse_chunk_filename
 from .discord_api import DiscordRestClient
 from .exceptions import DiscordNotFoundError
+from .logging_utils import scrub_text
 from .models import IndexManifest, StagingManifest
 
 _MAX_MANIFEST_BYTES = 5 * 1024 * 1024
@@ -131,7 +132,7 @@ def sync_archive_with_discord(
                         raw = dc.fetch_attachment_bytes(url)
                         remote_m = StagingManifest.from_dict(json.loads(raw.decode("utf-8")))
                     except Exception as exc:
-                        emit(f"[Bot] Skipped unreadable {fname}: {exc}")
+                        emit(f"[Bot] Skipped unreadable {fname}: {scrub_text(str(exc))}")
                         continue
                     if (
                         manifest.bitwarden_item_id
@@ -300,7 +301,7 @@ def scan_discord_channel(
                         raw = dc.fetch_attachment_bytes(str(att["url"]))
                         manifests.append((StagingManifest.from_dict(json.loads(raw.decode("utf-8"))), target_cid))
                     except Exception as exc:  # one unreadable manifest must not abort the scan
-                        emit(f"[Bot] Skipped unreadable {fname}: {exc}")
+                        emit(f"[Bot] Skipped unreadable {fname}: {scrub_text(str(exc))}")
                 elif parse_chunk_filename(fname) is not None:
                     chunk_records.append(
                         {

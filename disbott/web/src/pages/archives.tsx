@@ -11,25 +11,28 @@ import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { formatBytes, relativeTime } from "@/lib/format"
 import { useDisbott } from "@/lib/store"
+import { cn } from "@/lib/utils"
 
-type ColKey = "backup" | "status" | "chunks" | "size" | "updated" | "thread" | "actions"
+type ColKey = "backup" | "status" | "chunks" | "originalSize" | "compressedSize" | "updated" | "thread" | "actions"
 
 const COL_STORAGE_KEY = "disbott.archives.colWidths.v1"
 
 const DEFAULT_WIDTHS: Record<Exclude<ColKey, "backup">, number> = {
-  status: 120,
-  chunks: 84,
-  size: 96,
-  updated: 112,
-  thread: 168,
-  actions: 144,
+  status: 112,
+  chunks: 76,
+  originalSize: 96,
+  compressedSize: 108,
+  updated: 104,
+  thread: 156,
+  actions: 136,
 }
 
 const MIN_WIDTHS: Record<ColKey, number> = {
   backup: 180,
   status: 84,
   chunks: 68,
-  size: 72,
+  originalSize: 76,
+  compressedSize: 84,
   updated: 84,
   thread: 96,
   actions: 132,
@@ -74,8 +77,11 @@ export function ArchivesPage() {
   const { archives, health, advanced, settings, scanReconcile } = state
   const [q, setQ] = useState("")
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
+  const [attentionActive, setAttentionActive] = useState(false)
+  const [focusedAttention, setFocusedAttention] = useState<string | null>(null)
   const [colWidths, setColWidths] = useState<Partial<Record<ColKey, number>>>(() => loadColWidths())
   const headerRefs = useRef<Partial<Record<ColKey, HTMLTableCellElement | null>>>({})
+  const rowRefs = useRef<Record<string, HTMLTableRowElement | null>>({})
   const dragCleanupRef = useRef<(() => void) | null>(null)
 
   useEffect(() => () => dragCleanupRef.current?.(), [])
@@ -135,7 +141,8 @@ export function ArchivesPage() {
     ? colWidths.backup +
       colWidth("status") +
       colWidth("chunks") +
-      colWidth("size") +
+      colWidth("originalSize") +
+      colWidth("compressedSize") +
       colWidth("updated") +
       (advanced ? colWidth("thread") : 0) +
       colWidth("actions")
@@ -143,10 +150,36 @@ export function ArchivesPage() {
 
   const reconcileItem = scanReconcile?.[0] ?? null
   const rows = archives.filter((a) => `${a.name} ${a.originalName}`.toLowerCase().includes(q.toLowerCase()))
-  const totalBytes = archives.reduce((s, a) => s + a.sizeBytes, 0)
+  const totalCompressedBytes = archives.reduce((s, a) => s + (a.compressedSizeBytes ?? a.sizeBytes), 0)
+  const totalOriginalBytes = archives.reduce((s, a) => s + (a.originalSizeBytes ?? 0), 0)
+  const hasAnyOriginal = archives.some((a) => a.originalSizeBytes != null)
   const totalChunks = archives.reduce((s, a) => s + a.chunks, 0)
-  const needAttention = archives.filter((a) => a.status !== "complete").length
+  const attentionItems = archives.filter((a) => a.status !== "complete")
+  const needAttention = attentionItems.length
   const canScan = settings.botTokenSet && !!settings.channelId
+
+  useEffect(() => {
+    if (!attentionActive || !focusedAttention) return
+    rowRefs.current[focusedAttention]?.scrollIntoView({ behavior: "smooth", block: "center" })
+  }, [attentionActive, focusedAttention, q])
+
+  const handleAttentionClick = () => {
+    if (attentionItems.length === 0) return
+    if (!attentionActive) {
+      if (!rows.some((r) => r.status !== "complete")) setQ("")
+      setAttentionActive(true)
+      setFocusedAttention(attentionItems[0].name)
+      return
+    }
+    const idx = attentionItems.findIndex((a) => a.name === focusedAttention)
+    if (idx >= 0 && idx < attentionItems.length - 1) {
+      if (!rows.some((r) => r.name === attentionItems[idx + 1].name)) setQ("")
+      setFocusedAttention(attentionItems[idx + 1].name)
+      return
+    }
+    setAttentionActive(false)
+    setFocusedAttention(null)
+  }
 
   return (
     <>
@@ -167,9 +200,32 @@ export function ArchivesPage() {
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Stat label="Backups" value={String(archives.length)} />
-        <Stat label="Stored on Discord" value={formatBytes(totalBytes)} />
+        <Stat
+          label="Stored on Discord"
+          value={formatBytes(totalCompressedBytes)}
+          sub={
+            archives.length > 0
+              ? `Original: ${hasAnyOriginal ? formatBytes(totalOriginalBytes) : "—"} · Compressed: ${formatBytes(totalCompressedBytes)}`
+              : undefined
+          }
+        />
         <Stat label="Chunks" value={String(totalChunks)} />
-        <Stat label="Need attention" value={String(needAttention)} tone={needAttention ? "warn" : undefined} />
+        <Stat
+          label="Need attention"
+          value={String(needAttention)}
+          tone={needAttention ? "warn" : undefined}
+          active={attentionActive && needAttention > 0}
+          sub={
+            needAttention > 0
+              ? attentionActive
+                ? needAttention > 1
+                  ? "Highlighted · click for next"
+                  : "Highlighted · click to clear"
+                : "Click to highlight"
+              : undefined
+          }
+          onClick={needAttention > 0 ? handleAttentionClick : undefined}
+        />
       </div>
 
       <Card className="mt-5 gap-0 py-0">
@@ -206,7 +262,8 @@ export function ArchivesPage() {
                 <col style={colStyle("backup")} />
                 <col style={colStyle("status")} />
                 <col style={colStyle("chunks")} />
-                <col style={colStyle("size")} />
+                <col style={colStyle("originalSize")} />
+                <col style={colStyle("compressedSize")} />
                 <col style={colStyle("updated")} />
                 {advanced && <col style={colStyle("thread")} />}
                 <col style={colStyle("actions")} />
@@ -249,16 +306,28 @@ export function ArchivesPage() {
                     Chunks
                   </ResizableHead>
                   <ResizableHead
-                    colKey="size"
-                    label="Size"
+                    colKey="originalSize"
+                    label="Original"
                     className="text-right"
                     setRef={(el) => {
-                      headerRefs.current.size = el
+                      headerRefs.current.originalSize = el
                     }}
                     onResizeStart={startResize}
                     onReset={resetColumn}
                   >
-                    Size
+                    Original
+                  </ResizableHead>
+                  <ResizableHead
+                    colKey="compressedSize"
+                    label="Compressed"
+                    className="text-right"
+                    setRef={(el) => {
+                      headerRefs.current.compressedSize = el
+                    }}
+                    onResizeStart={startResize}
+                    onReset={resetColumn}
+                  >
+                    Compressed
                   </ResizableHead>
                   <ResizableHead
                     colKey="updated"
@@ -288,8 +357,26 @@ export function ArchivesPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {rows.map((a) => (
-                  <TableRow key={a.name} className="group">
+                {rows.map((a) => {
+                  const needsAttention = a.status !== "complete"
+                  const isFocused = attentionActive && focusedAttention === a.name
+                  const isHighlighted = attentionActive && needsAttention
+                  return (
+                  <TableRow
+                    key={a.name}
+                    ref={(el) => {
+                      rowRefs.current[a.name] = el
+                    }}
+                    data-attention-highlighted={isHighlighted ? "true" : undefined}
+                    className={cn(
+                      "group",
+                      isFocused
+                        ? "bg-warning/15 hover:bg-warning/20 shadow-[inset_3px_0_0_var(--warning)]"
+                        : isHighlighted
+                          ? "bg-warning/8 hover:bg-warning/14 shadow-[inset_2px_0_0_var(--warning)]"
+                          : undefined,
+                    )}
+                  >
                     <TableCell className="min-w-0 overflow-hidden pl-4">
                       <div className="flex min-w-0 items-center gap-2">
                         <span className="min-w-0 truncate font-medium" title={a.originalName}>
@@ -320,7 +407,12 @@ export function ArchivesPage() {
                     <TableCell className="truncate text-right tabular-nums">
                       {a.chunks}/{a.expectedChunks ?? "?"}
                     </TableCell>
-                    <TableCell className="truncate text-right tabular-nums">{formatBytes(a.sizeBytes)}</TableCell>
+                    <TableCell className="truncate text-right text-muted-foreground tabular-nums">
+                      {a.originalSizeBytes != null ? formatBytes(a.originalSizeBytes) : "—"}
+                    </TableCell>
+                    <TableCell className="truncate text-right tabular-nums">
+                      {formatBytes(a.compressedSizeBytes ?? a.sizeBytes)}
+                    </TableCell>
                     <TableCell className="truncate text-muted-foreground">{relativeTime(a.updatedAt)}</TableCell>
                     {advanced && (
                       <TableCell className="truncate font-mono text-[11px] text-muted-foreground" title={a.threadId}>
@@ -358,10 +450,11 @@ export function ArchivesPage() {
                       </div>
                     </TableCell>
                   </TableRow>
-                ))}
+                  )
+                })}
                 {rows.length === 0 && (
                   <TableRow>
-                    <TableCell colSpan={advanced ? 7 : 6} className="py-10 text-center text-muted-foreground">
+                    <TableCell colSpan={advanced ? 8 : 7} className="py-10 text-center text-muted-foreground">
                       No backups match “{q}”.
                     </TableCell>
                   </TableRow>
@@ -477,11 +570,39 @@ function ResizableHead({
   )
 }
 
-function Stat({ label, value, tone }: { label: string; value: string; tone?: "warn" }) {
-  return (
-    <div className="rounded-xl border border-border bg-card px-4 py-3.5">
+function Stat({
+  label,
+  value,
+  sub,
+  tone,
+  onClick,
+  active,
+}: {
+  label: string
+  value: string
+  sub?: string
+  tone?: "warn"
+  onClick?: () => void
+  active?: boolean
+}) {
+  const cls = cn(
+    "rounded-xl border border-border bg-card px-4 py-3.5 text-left transition-colors",
+    onClick && "cursor-pointer hover:border-warning/60 hover:bg-warning/5",
+    active && "border-warning/70 bg-warning/10 ring-1 ring-warning/30",
+  )
+  const content = (
+    <>
       <div className="text-xs text-muted-foreground">{label}</div>
       <div className={`mt-1 text-2xl font-semibold tracking-tight tabular-nums ${tone === "warn" ? "text-warning" : ""}`}>{value}</div>
-    </div>
+      {sub && <div className="mt-1 truncate text-[11px] text-muted-foreground tabular-nums" title={sub}>{sub}</div>}
+    </>
   )
+  if (onClick) {
+    return (
+      <button type="button" onClick={onClick} aria-pressed={active} className={cls}>
+        {content}
+      </button>
+    )
+  }
+  return <div className={cls}>{content}</div>
 }

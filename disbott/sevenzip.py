@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
 import re
 import subprocess
 import threading
@@ -15,6 +16,14 @@ from .logging_utils import scrub_text
 _LOG = logging.getLogger("disbott.sevenzip")
 _PROGRESS_RE = re.compile(r"(?:^|[\r\n])\s*(\d{1,3})%")
 _VOLUME_SPEC_RE = re.compile(r"^[1-9]\d*[bkmgBKMG]?$")
+
+
+def _sanitized_child_env() -> dict[str, str]:
+    """Return environment copy stripped of sensitive vault/app tokens for child processes like 7z."""
+    env = os.environ.copy()
+    for key in ("BW_SESSION", "BW_MASTER_PASS", "BW_PASSWORD", "DISBOTT_BOT_TOKEN"):
+        env.pop(key, None)
+    return env
 
 
 def _safe_cli_path(path: Path) -> str:
@@ -230,6 +239,68 @@ class SevenZipClient:
                 details=err.details,
             )
 
+    def _inspect_archive_entries(self, first_volume_path: Path, password: str) -> None:
+        """Inspect archive entries via '7z l -slt' before extraction to block symlinks and path traversal."""
+        cmd = [
+            str(self.exe_path),
+            "l",
+            "-slt",
+            _safe_cli_path(first_volume_path),
+        ]
+        code, stdout_text, stderr_text = self._run_with_stdin_password(cmd, password=password)
+        if code != 0:
+            raise self._map_exit_error("Archive entry inspection", code, stderr_text)
+
+        in_entries = False
+        current: dict[str, str] = {}
+
+        def _check_entry(entry: dict[str, str]) -> None:
+            if not entry:
+                return
+            entry_path = entry.get("Path", "")
+            if entry_path:
+                norm = entry_path.replace("\\", "/")
+                parts = [p for p in norm.split("/") if p]
+                if (
+                    norm.startswith("/")
+                    or PureWindowsPath(entry_path).is_absolute()
+                    or ".." in parts
+                ):
+                    raise SevenZipError(
+                        f"Blocked unsafe archive member path before extraction: {entry_path}",
+                        code="ERR_UNSAFE_PATH",
+                        remediation="Inspect the archive contents manually before extracting.",
+                    )
+            attrs = entry.get("Attributes", "")
+            mode = entry.get("Mode", "")
+            if (
+                "Symbolic Link" in entry
+                or "Hard Link" in entry
+                or "L" in attrs.split()[0:1]
+                or mode.lower().startswith("l")
+                or (attrs and "L" in attrs and not attrs.startswith("D"))
+            ):
+                raise SevenZipError(
+                    f"Blocked unsafe symlink/link entry before extraction: {entry_path or '<unknown>'}",
+                    code="ERR_UNSAFE_SYMLINK",
+                    remediation="Inspect the archive contents manually in 7-Zip before extracting.",
+                )
+
+        for raw_line in stdout_text.splitlines():
+            line = raw_line.rstrip("\r\n")
+            if not in_entries:
+                if line.strip() == "----------":
+                    in_entries = True
+                continue
+            if not line.strip():
+                _check_entry(current)
+                current = {}
+                continue
+            if " = " in line:
+                k, v = line.split(" = ", 1)
+                current[k.strip()] = v.strip()
+        _check_entry(current)
+
     def extract_archive(
         self,
         first_volume_path: Path,
@@ -246,6 +317,7 @@ class SevenZipClient:
                 remediation="Verify all downloaded .7z.NNN chunks are stored in the same restore directory.",
             )
         _validate_stdin_password(password)
+        self._inspect_archive_entries(first_volume_path, password)
         output_dir.mkdir(parents=True, exist_ok=True)
         resolved_out = output_dir.resolve()
         cmd = [
@@ -286,6 +358,7 @@ class SevenZipClient:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=_sanitized_child_env(),
             creationflags=creationflags,
         )
         assert proc.stdin is not None
