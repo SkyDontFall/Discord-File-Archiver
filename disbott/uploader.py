@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from .bot.tracker import ArchiveTrackerStore, parse_chunk_filename
 from .exceptions import BrowserUploadError, DisbottError
 from .hashing import format_bytes
-from .logging_utils import register_secret
+from .logging_utils import register_secret, scrub_text
 from .models import StagingManifest, validate_safe_filename
 
 _LOG = logging.getLogger("disbott.uploader")
@@ -751,6 +751,12 @@ def generate_discord_paste_script(
       if (findForumNewPostButton() || findForumTitleInput()) break;
       await sleep(150);
     }}
+  }} else if (manifest.thread_id && !getBox()) {{
+    const threadWaitStart = Date.now();
+    while (Date.now() - threadWaitStart < 5000 && !stopped) {{
+      if (getBox()) break;
+      await sleep(150);
+    }}
   }}
   const preExistingBoxes = new Set(Array.from(document.querySelectorAll(BOX_SELECTOR)));
   const newPostBtn = findForumNewPostButton();
@@ -894,6 +900,8 @@ def generate_discord_paste_script(
               const totalSize = Number(meta.size || 0);
               const totalSlices = Math.ceil(totalSize / SLICE_BYTES);
               const parts = [];
+              let receivedSlices = 0;
+              let lastSliceReportAt = 0;
               for (let sIdx = 0; sIdx < totalSlices && !stopped; sIdx += 1) {{
                 const start = sIdx * SLICE_BYTES;
                 const end = Math.min(totalSize - 1, start + SLICE_BYTES - 1);
@@ -907,7 +915,17 @@ def generate_discord_paste_script(
                   err.httpStatus = sliceRes.status;
                   throw err;
                 }}
-                parts.push(await sliceRes.blob());
+                const sliceBlob = await sliceRes.blob();
+                parts.push(sliceBlob);
+                receivedSlices += sliceBlob.size ?? (end - start + 1);
+                if (totalSize > 0) {{
+                  const now = Date.now();
+                  const fetchPct = Math.max(1, Math.min(2, Math.round((receivedSlices / totalSize) * 2)));
+                  if (sIdx === totalSlices - 1 || now - lastSliceReportAt >= 500) {{
+                    lastSliceReportAt = now;
+                    await report({{ event: 'file_progress', filename: meta.name, index: i + 1, total: queue.length, percent: fetchPct }});
+                  }}
+                }}
               }}
               if (stopped) return;
               file = new File(parts, meta.name, {{ type: meta.mime || 'application/octet-stream' }});
@@ -1185,6 +1203,7 @@ class LocalUploadServer:
         self.staging_live_override = staging_live_override
         self.manifest_fetched: bool = False
         self.last_progress_at: float = 0.0
+        self.last_contact_at: float = 0.0
         self.done_event = threading.Event()
         self.error_message: str | None = None
         self.stopped_by_user: bool = False
@@ -1329,6 +1348,13 @@ class LocalUploadServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 _LOG.debug("LocalUploadServer: " + format, *args)
 
+            def log_error(self, format: str, *args: Any) -> None:  # noqa: A002
+                try:
+                    msg = format % args if args else format
+                except Exception:
+                    msg = str(format)
+                _LOG.warning("LocalUploadServer error: %s", scrub_text(msg))
+
             def _send_cors_headers(self) -> None:
                 origin = (self.headers.get("Origin") or "").strip()
                 if origin in _ALLOWED_CORS_ORIGINS:
@@ -1338,6 +1364,7 @@ class LocalUploadServer:
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Disbott-Token, Range")
                 self.send_header("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length")
                 self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.send_header("Access-Control-Max-Age", "600")
 
             def _check_host_and_origin(self) -> bool:
                 host = (self.headers.get("Host") or "").strip().lower()
@@ -1356,6 +1383,7 @@ class LocalUploadServer:
                 q_tok = parsed_query.get("token", [""])[0]
                 h_tok = self.headers.get("X-Disbott-Token", "")
                 if secrets.compare_digest(q_tok, parent.token) or secrets.compare_digest(h_tok, parent.token):
+                    parent.last_contact_at = time.monotonic()
                     parent._reset_idle_timer()
                     return True
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid or missing upload token"})
@@ -1367,8 +1395,14 @@ class LocalUploadServer:
                 self._send_cors_headers()
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(raw)
+                self.close_connection = True
+                try:
+                    self.wfile.write(raw)
+                    self.wfile.flush()
+                except (ConnectionError, TimeoutError):
+                    return
 
             def do_OPTIONS(self) -> None:  # noqa: N802
                 if not self._check_host_and_origin():
@@ -1376,7 +1410,9 @@ class LocalUploadServer:
                 self.send_response(HTTPStatus.NO_CONTENT)
                 self._send_cors_headers()
                 self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
                 self.end_headers()
+                self.close_connection = True
 
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
@@ -1529,8 +1565,9 @@ class LocalUploadServer:
                                     break
                                 self.wfile.write(buf)
                                 remaining -= len(buf)
+                                parent.last_contact_at = time.monotonic()
                             self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                    except (ConnectionError, TimeoutError):
                         return
                     except OSError as exc:
                         _LOG.warning("LocalUploadServer stream error for %s: %s", filename, exc)
