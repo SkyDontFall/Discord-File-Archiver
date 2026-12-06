@@ -13,6 +13,7 @@ import json
 import logging
 import mimetypes
 from pathlib import Path
+import re
 import secrets
 import threading
 from typing import Any, Callable
@@ -940,6 +941,12 @@ class LocalUploadServer:
         self._thread: threading.Thread | None = None
         self._idle_timer: threading.Timer | None = None
         self._timer_lock = threading.Lock()
+        self._baseline_thread_id: str = ""
+        self._baseline_urls: dict[str, str] = {}
+        if not self.skip_uploaded:
+            _sr, _cf, base_urls, _gid, base_tid = self._load_tracker_confirmed()
+            self._baseline_thread_id = base_tid
+            self._baseline_urls = {self._discord_norm(k): v for k, v in base_urls.items()}
 
     @property
     def port(self) -> int:
@@ -956,6 +963,10 @@ class LocalUploadServer:
         if self.progress_cb:
             self.progress_cb(max(0.0, min(100.0, pct)))
 
+    @staticmethod
+    def _discord_norm(name: str) -> str:
+        return re.sub(r"[^A-Za-z0-9._-]+", "", name).lower()
+
     def _load_tracker_confirmed(self) -> tuple[bool, set[str], dict[str, str], str, str]:
         """Read bot tracker_state.json safely to identify already-confirmed files and thread resume target."""
         if self.bot_data_dir is None:
@@ -967,9 +978,19 @@ class LocalUploadServer:
             store = ArchiveTrackerStore(state_file)
             entry = store.archives.get(self.manifest.archive_name.lower())
             if entry is None:
+                target_norm = self._discord_norm(self.manifest.archive_name)
+                for key, cand in store.archives.items():
+                    if self._discord_norm(key) == target_norm:
+                        entry = cand
+                        break
+            if entry is None:
                 return False, set(), {}, "", ""
             staging_registered = bool(entry.expected_chunks and entry.total_chunks)
-            confirmed = store.get_confirmed_filenames(self.manifest.archive_name)
+            confirmed = {
+                str(rec["filename"])
+                for rec in entry.recorded_chunks.values()
+                if rec.get("status") == "VERIFIED" and rec.get("filename")
+            }
             urls = {
                 str(rec["filename"]): str(rec["message_url"])
                 for rec in entry.recorded_chunks.values()
@@ -1126,7 +1147,7 @@ class LocalUploadServer:
                         )
                     resume_url = (
                         f"https://discord.com/channels/{guild_id}/{thread_id}"
-                        if (staging_reg and guild_id and thread_id)
+                        if (parent.skip_uploaded and staging_reg and guild_id and thread_id)
                         else ""
                     )
                     forum_title = (
@@ -1154,16 +1175,30 @@ class LocalUploadServer:
 
                 if parsed.path == "/bot-confirm":
                     fname = query.get("filename", [""])[0]
-                    staging_reg, confirmed_names, msg_urls, _gid, _tid = parent._load_tracker_confirmed()
+                    staging_reg, confirmed_names, msg_urls, _gid, thread_id = parent._load_tracker_confirmed()
+                    norm_confirmed = {parent._discord_norm(c) for c in confirmed_names}
+                    norm_urls = {parent._discord_norm(k): v for k, v in msg_urls.items()}
+                    fname_norm = parent._discord_norm(fname)
                     is_staging = fname == parent.manifest_path.name
-                    confirmed = staging_reg if is_staging else (fname in confirmed_names)
+                    if not parent.skip_uploaded:
+                        if is_staging:
+                            confirmed = bool(staging_reg and thread_id and thread_id != parent._baseline_thread_id)
+                        else:
+                            new_url = norm_urls.get(fname_norm, "")
+                            confirmed = bool(
+                                fname_norm in norm_confirmed
+                                and new_url
+                                and new_url != parent._baseline_urls.get(fname_norm, "")
+                            )
+                    else:
+                        confirmed = staging_reg if is_staging else (fname in confirmed_names or fname_norm in norm_confirmed)
                     self._send_json(
                         HTTPStatus.OK,
                         {
                             "filename": fname,
                             "confirmed": confirmed,
                             "bot_active": bool(parent.bot_active_fn and parent.bot_active_fn()),
-                            "message_url": msg_urls.get(fname, ""),
+                            "message_url": msg_urls.get(fname) or norm_urls.get(fname_norm, ""),
                         },
                     )
                     return

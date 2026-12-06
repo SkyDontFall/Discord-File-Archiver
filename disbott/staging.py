@@ -26,8 +26,8 @@ _LOG = logging.getLogger("disbott.staging")
 
 
 def sanitize_archive_name(name: str) -> str:
-    """Normalize an archive base name so it matches Discord CDN filenames (spaces -> '_')."""
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\s]+', "_", name.strip())
+    """Normalize an archive base name so it matches Discord CDN filenames (ASCII [A-Za-z0-9._-] only)."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip())
     cleaned = re.sub(r"_+", "_", cleaned)
     cleaned = re.sub(r"\.7z$", "", cleaned, flags=re.IGNORECASE).strip(" ._")
     return cleaned or "DisbottArchive"

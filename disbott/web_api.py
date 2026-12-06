@@ -186,6 +186,7 @@ class DisbottWebApi:
         self._manifest_path: Path | None = None
         self._chunks: dict[str, _ChunkView] = {}
         self._server: LocalUploadServer | None = None
+        self._upload_thread: threading.Thread | None = None
 
         # Restore
         self._index: IndexManifest | None = None
@@ -277,7 +278,7 @@ class DisbottWebApi:
         self._pending_confirms.pop(cid, None)
         return box["value"]
 
-    def _thread(self, target: Callable[[], None], name: str) -> None:
+    def _thread(self, target: Callable[[], None], name: str) -> threading.Thread:
         def run() -> None:
             try:
                 target()
@@ -288,7 +289,9 @@ class DisbottWebApi:
                 self._log(f"Unexpected error: {exc}", level="error")
                 self._toast("error", "Something went wrong", str(exc))
 
-        threading.Thread(target=run, name=name, daemon=True).start()
+        t = threading.Thread(target=run, name=name, daemon=True)
+        t.start()
+        return t
 
     # ================================================================== state snapshots
     def _locked_state(self) -> dict[str, Any]:
@@ -801,7 +804,14 @@ class DisbottWebApi:
     @_requires_unlock
     def reset_backup(self) -> Result:
         if self._busy:
-            return _fail("Wait for the current step to finish (or stop the upload) first.")
+            if self._step == "upload":
+                self._stop_upload()
+                if self._upload_thread is not None and self._upload_thread.is_alive():
+                    self._upload_thread.join(timeout=5.0)
+                if self._upload_thread is not None and self._upload_thread.is_alive():
+                    return _fail("Upload is still stopping; try again in a moment.")
+            else:
+                return _fail("Wait for the current step to finish first.")
         self._reset_backup()
         self._push("backup", "health")
         return _ok()
@@ -941,7 +951,7 @@ class DisbottWebApi:
             self._push("backup")
 
     @_requires_unlock
-    def start_upload(self) -> Result:
+    def start_upload(self, *, skip_uploaded: bool | None = None) -> Result:
         if self._server is not None or self._browser.is_running:
             return _fail("An upload is already running.")
         if self._manifest is None or self._manifest_path is None or not self._manifest_path.is_file():
@@ -954,6 +964,7 @@ class DisbottWebApi:
         if bot_err:
             return _fail(bot_err, needs="settings")
         manifest, manifest_path = self._manifest, self._manifest_path
+        effective_skip = self._skip_uploaded if skip_uploaded is None else bool(skip_uploaded)
 
         def on_progress(pct: float) -> None:
             self._upload_progress = pct
@@ -963,7 +974,7 @@ class DisbottWebApi:
             manifest,
             manifest_path,
             bot_data_dir=self._config.resolved_bot_data_dir(),
-            skip_uploaded=self._skip_uploaded,
+            skip_uploaded=effective_skip,
             status_cb=lambda m: self._log(m, source="upload"),
             progress_cb=on_progress,
             event_cb=self._on_upload_event,
@@ -974,7 +985,7 @@ class DisbottWebApi:
         self._busy = True
         self._upload_progress = 0.0
         for c in self._chunks.values():
-            if c.state != "confirmed":
+            if not effective_skip or c.state != "confirmed":
                 c.state, c.progress = "staged", 0.0
         self._log(
             f"Uploading {manifest.archive_filename} through Discord Web…",
@@ -1033,7 +1044,7 @@ class DisbottWebApi:
                     self._toast("success", "Upload complete", "Every chunk was posted. Verify to clean up local files.")
             self._push("backup", "health", "archives")
 
-        self._thread(work, "disbott-upload")
+        self._upload_thread = self._thread(work, "disbott-upload")
         return _ok()
 
     def _stop_upload(self) -> None:
@@ -1048,6 +1059,27 @@ class DisbottWebApi:
         self._log("Stopped the Discord upload.", source="upload")
         self._push("backup", "health")
         return _ok()
+
+    @_requires_unlock
+    def restart_upload(self) -> Result:
+        """Stop any active upload and restart from .staging.json and all .7z chunks."""
+        if self._step != "upload" or self._manifest is None:
+            return _fail("Nothing is staged to upload.")
+        if self._busy or self._server is not None or self._browser.is_running:
+            self._stop_upload()
+            if self._upload_thread is not None and self._upload_thread.is_alive():
+                self._upload_thread.join(timeout=5.0)
+            if self._upload_thread is not None and self._upload_thread.is_alive():
+                return _fail("Upload is still stopping; try again in a moment.")
+        with self._lock:
+            self._busy = False
+            for c in self._chunks.values():
+                c.state = "staged"
+                c.progress = 0.0
+            self._upload_progress = 0.0
+        self._log("Restarting Discord upload from .staging.json…", source="upload")
+        self._push("backup", "health")
+        return self.start_upload(skip_uploaded=False)
 
     def _try_auto_verify_and_clean(self) -> bool:
         """Verify against tracker and delete local staging if all chunks are already confirmed."""
