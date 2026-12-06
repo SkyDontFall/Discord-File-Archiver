@@ -553,6 +553,151 @@ def test_multi_folder_selection_names_archive_from_parent_and_children(tmp_path:
     assert api.set_subfolders([str(boat), str(yot)])["ok"] is True
     b_state = api.get_state()["backup"]
     assert b_state["sourcePath"] == "Dock - Boat & Yot"
-    assert b_state["archiveName"] == "Dock_-_Boat_&_Yot"
+    assert b_state["archiveName"] == "Dock_-_Boat_Yot"
     assert b_state["sourceSizeBytes"] == 12
     assert b_state["sourcePaths"] == [str(boat), str(yot)]
+
+
+def test_restart_upload_and_start_over_during_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from disbott.models import StagingChunk, StagingManifest
+
+    api, _events, _ = _unlocked(tmp_path)
+    cfg = AppConfig.load(tmp_path)
+    cfg.discord_bot_token = "tok"
+    cfg.discord_guild_id = "111"
+    cfg.discord_channel_id = "222"
+    cfg.save()
+    api._config = cfg
+
+    stage_dir = cfg.resolved_staging_dir() / "RestartArc"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    (stage_dir / "RestartArc.7z.001").write_bytes(b"data")
+    m = StagingManifest(
+        archive_name="RestartArc",
+        archive_filename="RestartArc.7z",
+        original_name="restart.txt",
+        original_size=4,
+        original_sha256="a" * 64,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=1,
+        bitwarden_item_name="RestartArc.7z",
+        bitwarden_item_id="bw-r1",
+        staging_dir=str(stage_dir),
+        chunks=[StagingChunk(1, "RestartArc.7z.001", 4, "b" * 64)],
+    )
+    mp = stage_dir / "RestartArc.staging.json"
+    m.save(mp)
+    assert api.resume_staged(str(mp))["ok"] is True
+
+    class _FakeBot:
+        state = "RUNNING"
+        last_error = None
+        is_active = True
+
+        def start(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def stop(self, **_kw: Any) -> bool:
+            return True
+
+    api._bot = _FakeBot()  # type: ignore[assignment]
+    runs = {"count": 0}
+
+    seen_skip: list[bool] = []
+
+    def fake_run_upload(server: Any, *_a: Any, **_kw: Any) -> None:
+        runs["count"] += 1
+        seen_skip.append(server.skip_uploaded)
+        server.stopped_by_user = True
+        server.done_event.set()
+
+    monkeypatch.setattr(api._browser, "run_upload", fake_run_upload)
+    api._chunks["RestartArc.7z.001"].state = "confirmed"
+    assert api.restart_upload()["ok"] is True
+    if api._upload_thread is not None:
+        api._upload_thread.join(timeout=2.0)
+    assert runs["count"] == 1
+    assert seen_skip == [False]
+    assert api._chunks["RestartArc.7z.001"].state == "staged"
+    assert (stage_dir / "RestartArc.7z.001").is_file()
+    assert mp.is_file()
+
+    assert api.reset_backup()["ok"] is True
+    assert api._step == "source"
+    assert api._manifest is None
+
+
+def test_bot_confirm_matches_discord_stripped_parens_and_ignores_restart_baseline(tmp_path: Path) -> None:
+    import requests
+    from disbott.bot.tracker import ArchiveTrackerStore
+    from disbott.models import StagingChunk, StagingManifest
+    from disbott.uploader import LocalUploadServer
+
+    stage_dir = tmp_path / "staging" / "Pentum_(Test)"
+    stage_dir.mkdir(parents=True)
+    (stage_dir / "Pentum_(Test).7z.001").write_bytes(b"data")
+    m = StagingManifest(
+        archive_name="Pentum_(Test)",
+        archive_filename="Pentum_(Test).7z",
+        original_name="Pentum (Test)",
+        original_size=4,
+        original_sha256="a" * 64,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=1,
+        bitwarden_item_name="Pentum_(Test).7z",
+        bitwarden_item_id="bw-p1",
+        staging_dir=str(stage_dir),
+        chunks=[StagingChunk(1, "Pentum_(Test).7z.001", 4, "b" * 64)],
+    )
+    mp = stage_dir / "Pentum_(Test).staging.json"
+    m.save(mp)
+
+    bot_data = tmp_path / "bot_data"
+    bot_data.mkdir()
+    store = ArchiveTrackerStore(bot_data / "tracker_state.json")
+    # Discord CDN stripped '(' and ')' when recording the chunk
+    store.record_uploaded_attachment(
+        filename="Pentum_Test.7z.001",
+        size=4,
+        message_id="1001",
+        channel_id="222",
+        guild_id="111",
+        attachment_url="https://cdn.discordapp.com/attachments/222/1001/Pentum_Test.7z.001",
+    )
+    # Ingesting the manifest with parens links into the same tracker entry
+    assert store.ingest_staging_manifest(m, guild_id="111", channel_id="222") == "registered"
+
+    # Restart mode (skip_uploaded=False) snapshots the old baseline so /bot-confirm waits for new uploads
+    srv = LocalUploadServer(m, mp, bot_data_dir=bot_data, skip_uploaded=False)
+    port = srv.start()
+    try:
+        headers = {"Origin": "https://discord.com"}
+        r1 = requests.get(
+            f"http://127.0.0.1:{port}/bot-confirm?filename=Pentum_(Test).7z.001&token={srv.token}",
+            headers=headers,
+            timeout=5,
+        )
+        assert r1.status_code == 200
+        assert r1.json()["confirmed"] is False
+
+        # New upload arrives with a new message ID
+        store2 = ArchiveTrackerStore(bot_data / "tracker_state.json")
+        store2.record_uploaded_attachment(
+            filename="Pentum_Test.7z.001",
+            size=4,
+            message_id="1002",
+            channel_id="333",
+            guild_id="111",
+            attachment_url="https://cdn.discordapp.com/attachments/333/1002/Pentum_Test.7z.001",
+        )
+        r2 = requests.get(
+            f"http://127.0.0.1:{port}/bot-confirm?filename=Pentum_(Test).7z.001&token={srv.token}",
+            headers=headers,
+            timeout=5,
+        )
+        assert r2.status_code == 200
+        assert r2.json()["confirmed"] is True
+    finally:
+        srv.stop()

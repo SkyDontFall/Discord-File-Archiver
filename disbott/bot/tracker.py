@@ -141,6 +141,12 @@ class ArchiveTrackerStore:
     def _get_or_create(self, archive_name: str, *, guild_id: str = "", channel_id: str = "") -> TrackedArchive:
         key = archive_name.lower()
         if key not in self.archives:
+            norm = re.sub(r"[^a-z0-9._-]+", "", key)
+            for existing_key in self.archives:
+                if re.sub(r"[^a-z0-9._-]+", "", existing_key) == norm:
+                    key = existing_key
+                    break
+        if key not in self.archives:
             self.archives[key] = TrackedArchive(
                 archive_name=archive_name,
                 archive_filename=f"{archive_name}.7z",

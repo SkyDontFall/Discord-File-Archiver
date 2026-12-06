@@ -12,6 +12,7 @@ import {
   HistoryIcon,
   Loader2Icon,
   LockIcon,
+  RotateCcwIcon,
   ShieldCheckIcon,
   SquareIcon,
   XIcon,
@@ -287,18 +288,33 @@ function SourceCard() {
           )}
           {backup.step === "upload" &&
             (backup.busy ? (
-              <Button size="lg" variant="destructive" onClick={() => void run("stop_upload")}>
-                <SquareIcon /> Stop upload
-              </Button>
+              <>
+                <Button size="lg" variant="destructive" onClick={() => void run("stop_upload")}>
+                  <SquareIcon /> Stop upload
+                </Button>
+                <Button size="lg" variant="outline" onClick={() => void run("restart_upload")} title="Restart uploading from .staging.json and all .7z chunks">
+                  <RotateCcwIcon /> Restart upload
+                </Button>
+              </>
             ) : (
-              <Button size="lg" onClick={() => void run("start_upload")}>
-                <CloudUploadIcon /> Upload to Discord
-              </Button>
+              <>
+                <Button size="lg" onClick={() => void run("start_upload")}>
+                  <CloudUploadIcon /> Upload to Discord
+                </Button>
+                <Button size="lg" variant="outline" onClick={() => void run("restart_upload")} title="Restart uploading from .staging.json and all .7z chunks">
+                  <RotateCcwIcon /> Restart upload
+                </Button>
+              </>
             ))}
           {backup.step === "verify" && (
-            <Button size="lg" onClick={() => void run("verify_and_clean")}>
-              <ShieldCheckIcon /> Verify & clean up
-            </Button>
+            <>
+              <Button size="lg" onClick={() => void run("verify_and_clean")}>
+                <ShieldCheckIcon /> Verify & clean up
+              </Button>
+              <Button size="lg" variant="ghost" onClick={() => void run("reset_backup")} title="Start a new backup">
+                <XIcon /> Start over
+              </Button>
+            </>
           )}
           {backup.step !== "source" && (
             <Button size="lg" variant="ghost" onClick={() => void run("open_staging_folder")}>
