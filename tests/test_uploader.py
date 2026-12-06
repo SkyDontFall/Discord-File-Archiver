@@ -275,6 +275,90 @@ def test_build_forum_post_body_public_vs_private(tmp_path: Path) -> None:
     assert "Total Chunks: 2" in priv_body
 
 
+def test_local_upload_server_range_and_normalized_manifest_skip(tmp_path: Path) -> None:
+    job_dir = tmp_path / "staging" / "Pentum_(Test)"
+    job_dir.mkdir(parents=True)
+    c1 = job_dir / "Pentum_(Test).7z.001"
+    c2 = job_dir / "Pentum_(Test).7z.002"
+    c1.write_bytes(b"0123456789ABCDEF")
+    c2.write_bytes(b"chunk-two-payload")
+    manifest = StagingManifest(
+        archive_name="Pentum_(Test)",
+        archive_filename="Pentum_(Test).7z",
+        original_name="Pentum (Test)",
+        original_size=33,
+        original_sha256=None,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=2,
+        bitwarden_item_name="Pentum_(Test).7z",
+        bitwarden_item_id="bw-p1",
+        staging_dir=str(job_dir),
+        chunks=[
+            StagingChunk(index=1, filename="Pentum_(Test).7z.001", size=16, sha256="a" * 64),
+            StagingChunk(index=2, filename="Pentum_(Test).7z.002", size=17, sha256="b" * 64),
+        ],
+    )
+    mp = job_dir / "Pentum_(Test).staging.json"
+    manifest.save(mp)
+
+    bot_data = tmp_path / "bot_data"
+    store = ArchiveTrackerStore(bot_data / "tracker_state.json")
+    store.register_staging_manifest(manifest, guild_id="111", channel_id="222")
+    store.record_uploaded_attachment(
+        filename="Pentum_Test.7z.001",
+        size=16,
+        message_id="msg-1",
+        channel_id="222",
+        guild_id="111",
+        attachment_url="https://cdn.example/1",
+    )
+
+    server = LocalUploadServer(
+        manifest,
+        mp,
+        bot_data_dir=bot_data,
+        skip_uploaded=True,
+        staging_live_override=False,
+    )
+    port = server.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        hdrs = {"Origin": "https://discord.com"}
+        opt = requests.options(f"{base}/files/Pentum_(Test).7z.002", headers=hdrs, timeout=5)
+        assert opt.status_code == 204
+        assert "Range" in opt.headers.get("Access-Control-Allow-Headers", "")
+
+        m_res = requests.get(f"{base}/manifest", params={"token": server.token}, headers=hdrs, timeout=5).json()
+        assert m_res["thread_id"] == "222"
+        assert [(f["name"], f["already_uploaded"]) for f in m_res["files"]] == [
+            ("Pentum_(Test).staging.json", False),
+            ("Pentum_(Test).7z.001", True),
+            ("Pentum_(Test).7z.002", False),
+        ]
+
+        part = requests.get(
+            f"{base}/files/Pentum_(Test).7z.001",
+            params={"token": server.token},
+            headers={**hdrs, "Range": "bytes=4-9"},
+            timeout=5,
+        )
+        assert part.status_code == 206
+        assert part.content == b"456789"
+        assert part.headers.get("Content-Range") == "bytes 4-9/16"
+        assert part.headers.get("Connection", "").lower() == "close"
+
+        bad_range = requests.get(
+            f"{base}/files/Pentum_(Test).7z.001",
+            params={"token": server.token},
+            headers={**hdrs, "Range": "bytes=100-200"},
+            timeout=5,
+        )
+        assert bad_range.status_code == 416
+    finally:
+        server.stop()
+
+
 @pytest.mark.skipif(_NODE is None, reason="Node.js is not installed")
 @pytest.mark.parametrize("dom_mode", ["keypress_submit", "ctrl_enter_submit", "forum_split_view"])
 def test_js_paste_script_submits_via_keypress_and_ctrl_enter_fallback(tmp_path: Path, dom_mode: str) -> None:
@@ -318,3 +402,87 @@ def test_build_forum_post_body_public_vs_private(tmp_path: Path) -> None:
     assert "source.bin" not in priv_body
     assert "Source Type: Folder" in priv_body
     assert "Total Chunks: 2" in priv_body
+
+
+def test_local_upload_server_range_and_normalized_manifest_skip(tmp_path: Path) -> None:
+    job_dir = tmp_path / "staging" / "Pentum_(Test)"
+    job_dir.mkdir(parents=True)
+    c1 = job_dir / "Pentum_(Test).7z.001"
+    c2 = job_dir / "Pentum_(Test).7z.002"
+    c1.write_bytes(b"0123456789ABCDEF")
+    c2.write_bytes(b"chunk-two-payload")
+    manifest = StagingManifest(
+        archive_name="Pentum_(Test)",
+        archive_filename="Pentum_(Test).7z",
+        original_name="Pentum (Test)",
+        original_size=33,
+        original_sha256=None,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=2,
+        bitwarden_item_name="Pentum_(Test).7z",
+        bitwarden_item_id="bw-p1",
+        staging_dir=str(job_dir),
+        chunks=[
+            StagingChunk(index=1, filename="Pentum_(Test).7z.001", size=16, sha256="a" * 64),
+            StagingChunk(index=2, filename="Pentum_(Test).7z.002", size=17, sha256="b" * 64),
+        ],
+    )
+    mp = job_dir / "Pentum_(Test).staging.json"
+    manifest.save(mp)
+
+    bot_data = tmp_path / "bot_data"
+    store = ArchiveTrackerStore(bot_data / "tracker_state.json")
+    store.register_staging_manifest(manifest, guild_id="111", channel_id="222")
+    store.record_uploaded_attachment(
+        filename="Pentum_Test.7z.001",
+        size=16,
+        message_id="msg-1",
+        channel_id="222",
+        guild_id="111",
+        attachment_url="https://cdn.example/1",
+    )
+
+    server = LocalUploadServer(
+        manifest,
+        mp,
+        bot_data_dir=bot_data,
+        skip_uploaded=True,
+        staging_live_override=False,
+    )
+    port = server.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        hdrs = {"Origin": "https://discord.com"}
+        opt = requests.options(f"{base}/files/Pentum_(Test).7z.002", headers=hdrs, timeout=5)
+        assert opt.status_code == 204
+        assert "Range" in opt.headers.get("Access-Control-Allow-Headers", "")
+
+        m_res = requests.get(f"{base}/manifest", params={"token": server.token}, headers=hdrs, timeout=5).json()
+        assert m_res["thread_id"] == "222"
+        assert [(f["name"], f["already_uploaded"]) for f in m_res["files"]] == [
+            ("Pentum_(Test).staging.json", False),
+            ("Pentum_(Test).7z.001", True),
+            ("Pentum_(Test).7z.002", False),
+        ]
+
+        part = requests.get(
+            f"{base}/files/Pentum_(Test).7z.001",
+            params={"token": server.token},
+            headers={**hdrs, "Range": "bytes=4-9"},
+            timeout=5,
+        )
+        assert part.status_code == 206
+        assert part.content == b"456789"
+        assert part.headers.get("Content-Range") == "bytes 4-9/16"
+        assert part.headers.get("Connection", "").lower() == "close"
+
+        bad_range = requests.get(
+            f"{base}/files/Pentum_(Test).7z.001",
+            params={"token": server.token},
+            headers={**hdrs, "Range": "bytes=100-200"},
+            timeout=5,
+        )
+        assert bad_range.status_code == 416
+    finally:
+        server.stop()

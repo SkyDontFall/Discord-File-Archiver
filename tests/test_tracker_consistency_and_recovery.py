@@ -236,3 +236,108 @@ def test_scan_detects_missing_threads_and_deleted_chunk_files(tmp_path: Path, mo
     assert res.partially_deleted[0]["name"] == "PartialArchive"
     assert res.partially_deleted[0]["remainingCount"] == 1
     assert res.partially_deleted[0]["missingCount"] == 1
+
+
+def test_sync_archive_with_discord_discovers_live_forum_thread_and_handles_deleted_thread(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from disbott.exceptions import DiscordNotFoundError
+    from disbott.models import StagingChunk, StagingManifest
+    from disbott.scan import sync_archive_with_discord
+
+    manifest = StagingManifest(
+        archive_name="Pentum_(Live)",
+        archive_filename="Pentum_(Live).7z",
+        original_name="Pentum (Live)",
+        original_size=8,
+        original_sha256="a" * 64,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=2,
+        bitwarden_item_name="Pentum_(Live).7z",
+        bitwarden_item_id="bw-live-1",
+        staging_dir=".",
+        chunks=[
+            StagingChunk(1, "Pentum_(Live).7z.001", 4, "b" * 64),
+            StagingChunk(2, "Pentum_(Live).7z.002", 4, "c" * 64),
+        ],
+    )
+    mp = tmp_path / "Pentum_(Live).staging.json"
+    manifest.save(mp)
+    state_file = tmp_path / "tracker_state.json"
+
+    monkeypatch.setattr(
+        "disbott.scan.DiscordRestClient.verify_forum_channel_access",
+        lambda _s, cid: {"id": cid, "type": 15, "guild_id": "111"},
+    )
+    monkeypatch.setattr(
+        "disbott.scan.DiscordRestClient.list_forum_threads",
+        lambda _s, _g, _f: [{"id": "555", "name": "Pentum (Live)"}],
+    )
+    monkeypatch.setattr(
+        "disbott.scan.DiscordRestClient.fetch_attachment_bytes",
+        lambda _s, _url: mp.read_bytes(),
+    )
+    monkeypatch.setattr(
+        "disbott.scan.DiscordRestClient.iter_channel_messages",
+        lambda _s, cid: iter(
+            [
+                {
+                    "id": "m2",
+                    "timestamp": "2026-12-06T12:01:00Z",
+                    "attachments": [
+                        {
+                            "filename": "Pentum_Live.7z.001",
+                            "size": 4,
+                            "url": "https://cdn.discordapp.com/attachments/555/m2/Pentum_Live.7z.001",
+                        }
+                    ],
+                },
+                {
+                    "id": "m1",
+                    "timestamp": "2026-12-06T12:00:00Z",
+                    "attachments": [
+                        {
+                            "filename": "Pentum_Live.staging.json",
+                            "size": mp.stat().st_size,
+                            "url": "https://cdn.discordapp.com/attachments/555/m1/Pentum_Live.staging.json",
+                        }
+                    ],
+                },
+            ]
+            if cid == "555"
+            else []
+        ),
+    )
+
+    res = sync_archive_with_discord(
+        manifest,
+        token="tok",
+        channel_id="222",
+        guild_id="111",
+        state_file=state_file,
+    )
+    assert res.thread_id == "555"
+    assert res.staging_live is True
+    assert res.confirmed_filenames == {"Pentum_Live.7z.001"}
+    assert res.discovered_live_count == 1
+
+    # Now simulate thread 555 being deleted on Discord (404)
+    def _verify_deleted(_self: Any, cid: str) -> dict[str, Any]:
+        if cid == "555":
+            raise DiscordNotFoundError("Missing", status_code=404)
+        return {"id": cid, "type": 15, "guild_id": "111"}
+
+    monkeypatch.setattr("disbott.scan.DiscordRestClient.verify_channel_access", _verify_deleted)
+    monkeypatch.setattr("disbott.scan.DiscordRestClient.list_forum_threads", lambda _s, _g, _f: [])
+    res2 = sync_archive_with_discord(
+        manifest,
+        token="tok",
+        channel_id="222",
+        guild_id="111",
+        state_file=state_file,
+    )
+    assert res2.staging_live is False
+    assert res2.confirmed_filenames == set()
+    assert res2.removed_missing_count == 1

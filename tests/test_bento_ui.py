@@ -72,14 +72,14 @@ def test_bento_mode_toggle_persistence_and_settings_parity(tmp_path: Path) -> No
 
 def test_bento_responsive_grid_locked_heights_and_zero_tab_jump(tmp_path: Path) -> None:
     app = DisbottApp(base_dir=tmp_path)
-    app.geometry("1200x780")
+    app.geometry(app._fit_to_screen(1200, 780))
     _pump(app)
     app.setup_and_unlock("BentoPass!2026")
     _pump(app)
 
-    assert app.minsize() == (640, 480)
+    assert app.minsize() == (app._px(640), app._px(480))
 
-    # Wide layout (>= 1024px): 2/3 left, 1/3 right side-by-side
+    # Wide layout (>= 1024px scaled): 2/3 left, 1/3 right side-by-side
     left_w = app._left_col.winfo_width()
     tel_w = app._telemetry_panel.winfo_width()
     assert left_w > tel_w * 1.7
@@ -93,8 +93,8 @@ def test_bento_responsive_grid_locked_heights_and_zero_tab_jump(tmp_path: Path) 
         wide_heights.append((app._workspace_card.winfo_height(), app._telemetry_panel.winfo_height()))
     assert len(set(wide_heights)) == 1
 
-    # Narrow / Stacked (< 1024px): 1fr top, 268px fixed bottom Live Telemetry
-    app.geometry("860x760")
+    # Narrow / Stacked (< 1024px scaled): 1fr top, 268px (scaled) fixed bottom Live Telemetry
+    app.geometry(f"{app._px(860)}x{app._px(760)}")
     _pump(app)
     assert app._telemetry_panel.winfo_y() > app._left_col.winfo_y()
     stacked_heights: list[tuple[int, int]] = []
@@ -103,14 +103,14 @@ def test_bento_responsive_grid_locked_heights_and_zero_tab_jump(tmp_path: Path) 
         _pump(app)
         stacked_heights.append((app._workspace_card.winfo_height(), app._telemetry_panel.winfo_height()))
     assert len(set(stacked_heights)) == 1
-    assert stacked_heights[0][1] == 268
+    assert stacked_heights[0][1] == app._px(268)
 
     # At least 3 log lines visible in Pipeline Logs box
-    assert app._logs_box.winfo_height() >= 110
+    assert app._logs_box.winfo_height() >= app._px(110)
     assert int(app.telemetry_log.cget("height")) >= 3
 
-    # Minimum 640x480 window still keeps >= 3 log lines visible and zero tab jump
-    app.geometry("640x480")
+    # Minimum 640x480 (scaled) window still keeps >= 3 log lines visible and zero tab jump
+    app.geometry(f"{app._px(640)}x{app._px(480)}")
     _pump(app)
     min_heights: list[tuple[int, int]] = []
     for tab in (app.tab_stage, app.tab_restore, app.tab_index, app.tab_settings):
@@ -118,7 +118,7 @@ def test_bento_responsive_grid_locked_heights_and_zero_tab_jump(tmp_path: Path) 
         _pump(app)
         min_heights.append((app._workspace_card.winfo_height(), app._telemetry_panel.winfo_height()))
     assert len(set(min_heights)) == 1
-    assert app.telemetry_log.winfo_height() >= 48
+    assert app.telemetry_log.winfo_height() >= app._px(48)
 
     app._on_close()
 

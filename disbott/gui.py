@@ -38,7 +38,7 @@ from .logging_utils import configure_logging
 from .models import IndexManifest, StagingManifest
 from .preflight import run_preflight_checks
 from .retrieval import retrieve_and_restore
-from .scan import scan_discord_channel
+from .scan import scan_discord_channel, sync_archive_with_discord
 from .staging import cleanup_verified_staging, prepare_and_stage, verify_staging_against_index
 from .theme import (
     DARK_THEME,
@@ -3196,6 +3196,29 @@ class DisbottApp(tk.Tk):
         def _worker() -> None:
             err: str | None = None
             try:
+                if (
+                    server.skip_uploaded
+                    and self.config_obj.discord_bot_token
+                    and self.config_obj.discord_channel_id
+                ):
+                    self._append_log(self.telemetry_log, "Checking live Discord server for already-uploaded files...")
+                    try:
+                        sync_res = sync_archive_with_discord(
+                            manifest,
+                            token=self.config_obj.discord_bot_token,
+                            channel_id=self.config_obj.discord_channel_id,
+                            guild_id=self.config_obj.discord_guild_id,
+                            bot_runner=self.bot_runner,
+                            state_file=self.config_obj.resolved_bot_data_dir() / "tracker_state.json",
+                            status_cb=lambda m: self._append_log(self.telemetry_log, m),
+                        )
+                        server.staging_live_override = sync_res.staging_live
+                        self._append_log(
+                            self.telemetry_log,
+                            f"Live Discord check: {len(sync_res.confirmed_filenames)}/{manifest.total_chunks} chunk(s) already live on server.",
+                        )
+                    except Exception as exc:
+                        self._append_log(self.telemetry_log, f"Live Discord check warning (using local tracker): {exc}")
                 self.browser_runner.run_upload(
                     server,
                     safe_url,

@@ -246,3 +246,73 @@ def test_browser_runner_captures_and_scrubs_loopback_console_errors(
         assert any("Browser console (error):" in s and server.token not in s for s in statuses)
     finally:
         server.stop()
+
+
+def test_browser_runner_allows_js_retry_after_post_manifest_file_console_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_dir = tmp_path / "staging" / "demo"
+    job_dir.mkdir(parents=True)
+    (job_dir / "demo.7z.001").write_bytes(b"chunk1")
+    mp = job_dir / "demo.staging.json"
+    manifest = StagingManifest(
+        archive_name="demo",
+        archive_filename="demo.7z",
+        original_name="demo.bin",
+        original_size=6,
+        original_sha256=None,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=1,
+        bitwarden_item_name="demo.7z",
+        bitwarden_item_id="bw-1",
+        staging_dir=".",
+        chunks=[StagingChunk(1, "demo.7z.001", 6, "a" * 64)],
+    )
+    manifest.save(mp)
+
+    server = LocalUploadServer(manifest, mp)
+    port = server.start()
+    try:
+        url = "https://discord.com/channels/1100000000000000001/1200000000000000002"
+        page = _FakePage([{"status": "ready", "href": url}], url=url)
+        now = [100.0]
+        ticks = [0]
+
+        def _fake_evaluate(script: str, arg: Any = None) -> Any:
+            if "window.location.href" in script:
+                return {"status": "ready", "href": url}
+            if arg is not None:
+                server.manifest_fetched = True
+                page.emit_console(
+                    "error",
+                    f"Access to fetch at 'http://127.0.0.1:{port}/files/demo.7z.001?token={server.token}' "
+                    "from origin 'https://discord.com' has been blocked by CORS policy: "
+                    "Permission was denied for this request to access the `loopback` address space.",
+                )
+            return None
+
+        page.evaluate = _fake_evaluate  # type: ignore[method-assign]
+
+        def _fake_wait(_ms: int) -> None:
+            ticks[0] += 1
+            now[0] += 1.0
+            # At 3s (> 1.5s old grace, < 15s file retry grace), JS retry succeeds and posts progress + done
+            if ticks[0] == 3:
+                server.last_progress_at = now[0]
+            if ticks[0] == 4:
+                server.done_event.set()
+
+        page.wait_for_timeout = _fake_wait  # type: ignore[method-assign]
+        monkeypatch.setattr("disbott.browser_runner.time.monotonic", lambda: now[0])
+
+        ctx = _FakeContext(page)
+        pw_cm = _FakePlaywrightCM(ctx)
+        runner = BrowserUploadRunner(tmp_path / "profile", playwright_factory=lambda: pw_cm)
+        runner.run_upload(server, url)
+
+        assert server.done_event.is_set()
+        assert server.error_message is None
+    finally:
+        server.stop()

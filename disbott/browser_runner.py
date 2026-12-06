@@ -61,8 +61,8 @@ def _detect_resume_thread_url(server: LocalUploadServer, default_url: str) -> st
     """Use existing thread channel ID from tracker_state.json when resuming an upload."""
     if not server.skip_uploaded:
         return default_url
-    staging_reg, _confirmed, _urls, guild_id, thread_id = server._load_tracker_confirmed()
-    if staging_reg and guild_id and thread_id:
+    staging_reg, confirmed, _urls, guild_id, thread_id = server._load_tracker_confirmed()
+    if (staging_reg or confirmed) and guild_id and thread_id:
         candidate = f"https://discord.com/channels/{guild_id}/{thread_id}"
         try:
             return validate_discord_channel_url(candidate)
@@ -292,10 +292,11 @@ class BrowserUploadRunner:
                     emit("Browser: Injecting sequential paste uploader into Discord Web...")
                     fatal_console_err: str | None = None
                     fatal_seen_at: float | None = None
+                    fatal_grace_s = 1.5
                     seen_console: set[str] = set()
 
                     def _on_console(msg: Any) -> None:
-                        nonlocal fatal_console_err, fatal_seen_at
+                        nonlocal fatal_console_err, fatal_seen_at, fatal_grace_s
                         try:
                             msg_type = str(getattr(msg, "type", "") or "").lower()
                             raw_text = str(getattr(msg, "text", "") or "")
@@ -318,9 +319,13 @@ class BrowserUploadRunner:
                             or "loopback" in lower
                             or "local-network" in lower
                         ):
-                            if fatal_console_err is None:
+                            # Before /manifest succeeds, LNA denial is immediately fatal (1.5s).
+                            # Once /manifest succeeded, give JS time to retry transient /files/ stream glitches.
+                            is_file_stream_err = bool(getattr(server, "manifest_fetched", False)) and "/files/" in lower
+                            if fatal_console_err is None or not is_file_stream_err:
                                 fatal_console_err = cleaned
                                 fatal_seen_at = time.monotonic()
+                                fatal_grace_s = 15.0 if is_file_stream_err else 1.5
 
                     if hasattr(page, "on"):
                         try:
@@ -333,11 +338,16 @@ class BrowserUploadRunner:
                     page.evaluate("src => { setTimeout(() => (0, eval)(src), 0); }", script)
 
                     while not server.done_event.is_set():
-                        if fatal_seen_at is not None and (time.monotonic() - fatal_seen_at) >= 1.5:
-                            if not server.error_message:
-                                server.error_message = fatal_console_err or "Browser blocked connection to local upload server."
-                            server.done_event.set()
-                            break
+                        if fatal_seen_at is not None:
+                            last_prog = float(getattr(server, "last_progress_at", 0.0) or 0.0)
+                            if last_prog > fatal_seen_at:
+                                fatal_console_err = None
+                                fatal_seen_at = None
+                            elif (time.monotonic() - fatal_seen_at) >= fatal_grace_s:
+                                if not server.error_message:
+                                    server.error_message = fatal_console_err or "Browser blocked connection to local upload server."
+                                server.done_event.set()
+                                break
                         if self._stop_event.is_set():
                             try:
                                 page.evaluate("() => { if (window.__disbottUploadCleanup) window.__disbottUploadCleanup(); }")
