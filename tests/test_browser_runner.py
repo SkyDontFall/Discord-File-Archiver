@@ -147,7 +147,7 @@ def test_browser_runner_resumes_existing_forum_thread_and_injects_script(tmp_pat
     store.register_staging_manifest(manifest, guild_id="1575550818197839983", channel_id="1578079999999999999")
 
     server = LocalUploadServer(manifest, mp, bot_data_dir=bot_data, skip_uploaded=True)
-    server.start()
+    port = server.start()
     try:
         resume_url = _detect_resume_thread_url(
             server, "https://discord.com/channels/1575550818197839983/1578071565114019974"
@@ -165,6 +165,7 @@ def test_browser_runner_resumes_existing_forum_thread_and_injects_script(tmp_pat
         )
         assert page.goto_calls[0] == resume_url
         assert any("ClipboardEvent" in item for item in page.evaluated)
+        assert f"--ip-address-space-overrides=127.0.0.1:{port}=public" in pw_cm.launch_kwargs["args"]
     finally:
         server.stop()
 
@@ -314,5 +315,119 @@ def test_browser_runner_allows_js_retry_after_post_manifest_file_console_error(
 
         assert server.done_event.is_set()
         assert server.error_message is None
+    finally:
+        server.stop()
+
+
+def test_browser_runner_tolerates_transient_bot_confirm_and_status_console_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_dir = tmp_path / "staging" / "demo"
+    job_dir.mkdir(parents=True)
+    (job_dir / "demo.7z.001").write_bytes(b"chunk1")
+    mp = job_dir / "demo.staging.json"
+    manifest = StagingManifest(
+        archive_name="demo",
+        archive_filename="demo.7z",
+        original_name="demo.bin",
+        original_size=6,
+        original_sha256=None,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=1,
+        bitwarden_item_name="demo.7z",
+        bitwarden_item_id="bw-1",
+        staging_dir=".",
+        chunks=[StagingChunk(1, "demo.7z.001", 6, "a" * 64)],
+    )
+    manifest.save(mp)
+
+    server = LocalUploadServer(manifest, mp)
+    port = server.start()
+    try:
+        url = "https://discord.com/channels/1575550818197839983/1578071565114019974"
+        page = _FakePage([{"status": "ready", "href": url}], url=url)
+        now = [100.0]
+        ticks = [0]
+
+        def _fake_evaluate(script: str, arg: Any = None) -> Any:
+            if "window.location.href" in script:
+                return {"status": "ready", "href": url}
+            if arg is not None:
+                server.manifest_fetched = True
+                page.emit_console(
+                    "error",
+                    f"Access to fetch at 'http://127.0.0.1:{port}/bot-confirm?archive=demo&filename=demo.7z.001' "
+                    "from origin 'https://discord.com' has been blocked by CORS policy: "
+                    "Permission was denied for this request to access the `loopback` address space.",
+                )
+            return None
+
+        page.evaluate = _fake_evaluate  # type: ignore[method-assign]
+
+        def _fake_wait(_ms: int) -> None:
+            ticks[0] += 1
+            now[0] += 1.0
+            # Wait > 1.5s (would have fatally aborted before), then a subsequent /bot-confirm poll succeeds.
+            if ticks[0] == 3:
+                server.last_contact_at = now[0]
+            if ticks[0] == 4:
+                server.done_event.set()
+
+        page.wait_for_timeout = _fake_wait  # type: ignore[method-assign]
+        monkeypatch.setattr("disbott.browser_runner.time.monotonic", lambda: now[0])
+
+        ctx = _FakeContext(page)
+        pw_cm = _FakePlaywrightCM(ctx)
+        runner = BrowserUploadRunner(tmp_path / "profile", playwright_factory=lambda: pw_cm)
+        runner.run_upload(server, url)
+
+        assert server.done_event.is_set()
+        assert server.error_message is None
+    finally:
+        server.stop()
+
+
+def test_browser_runner_wraps_unreachable_discord_navigation_error(tmp_path: Path) -> None:
+    job_dir = tmp_path / "staging" / "demo"
+    job_dir.mkdir(parents=True)
+    (job_dir / "demo.7z.001").write_bytes(b"chunk1")
+    mp = job_dir / "demo.staging.json"
+    manifest = StagingManifest(
+        archive_name="demo",
+        archive_filename="demo.7z",
+        original_name="demo.bin",
+        original_size=6,
+        original_sha256=None,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=1,
+        bitwarden_item_name="demo.7z",
+        bitwarden_item_id="bw-1",
+        staging_dir=".",
+        chunks=[StagingChunk(1, "demo.7z.001", 6, "a" * 64)],
+    )
+    manifest.save(mp)
+
+    server = LocalUploadServer(manifest, mp)
+    server.start()
+    try:
+        url = "https://discord.com/channels/1575550818197839983/1578071565114019974"
+        page = _FakePage([{"status": "ready", "href": url}], url=url)
+
+        def _fail_goto(_url: str, **_kw: Any) -> None:
+            raise RuntimeError("Page.goto: net::ERR_NAME_NOT_RESOLVED\nCall log:\n  - navigating")
+
+        page.goto = _fail_goto  # type: ignore[method-assign]
+        ctx = _FakeContext(page)
+        pw_cm = _FakePlaywrightCM(ctx)
+        runner = BrowserUploadRunner(tmp_path / "profile", playwright_factory=lambda: pw_cm)
+        with pytest.raises(BrowserUploadError) as exc_info:
+            runner.run_upload(server, url)
+        assert exc_info.value.code == "ERR_DISCORD_UNREACHABLE"
+        assert "ERR_NAME_NOT_RESOLVED" in exc_info.value.message
+        assert "Call log:" not in exc_info.value.message
+        assert runner.is_running is False
     finally:
         server.stop()

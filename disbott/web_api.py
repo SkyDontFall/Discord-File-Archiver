@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import functools
 import itertools
+import logging
 import os
 from pathlib import Path
 import sys
@@ -44,7 +45,7 @@ from .discord_api import (
 from .exceptions import DisbottError
 from .guides import BOT_SETUP_GUIDE, CONSOLE_PASTE_GUIDE, DISCORD_DEV_PORTAL_URL
 from .hashing import compute_directory_size
-from .logging_utils import configure_logging
+from .logging_utils import configure_logging, scrub_text
 from .models import IndexManifest, StagingManifest
 from .preflight import run_preflight_checks
 from .retrieval import retrieve_and_restore
@@ -60,6 +61,7 @@ from .uploader import LocalUploadServer, discover_staging_manifests, resolve_sta
 Event = dict[str, Any]
 Result = dict[str, Any]
 
+_LOG = logging.getLogger("disbott.web_api")
 _SECURITY_TICK_S = 5.0
 _CLIPBOARD_CLEAR_S = 60.0
 
@@ -1115,8 +1117,10 @@ class DisbottWebApi:
                             server.done_event.set()
                             skip_browser = True
                     except Exception as exc:
+                        err_txt = scrub_text(str(exc))
+                        _LOG.warning("Live Discord check failed (using local tracker): %s", err_txt)
                         self._log(
-                            f"Live Discord check failed (using local tracker): {exc}",
+                            f"Live Discord check failed (using local tracker): {err_txt}",
                             level="warning",
                             source="upload",
                         )
@@ -1133,10 +1137,12 @@ class DisbottWebApi:
                 if server.stopped_by_user and not err:
                     err = "Upload stopped."
             except DisbottError as exc:
-                err = exc.message
-                self._log(exc.format_report(), level="error", source="upload")
+                err = scrub_text(exc.message)
+                _LOG.error("Upload failed (%s): %s", exc.code, err)
+                self._log(scrub_text(exc.format_report()), level="error", source="upload")
             except Exception as exc:
-                err = str(exc)
+                err = scrub_text(str(exc))
+                _LOG.error("Browser upload failed: %s", err)
                 self._log(f"Browser upload failed: {err}", level="error", source="upload")
             with self._lock:
                 if self._server is server:

@@ -35,10 +35,16 @@ function createFakeDom(testMode) {
     ? 'overview'
     : testMode === 'forum_split_view'
       ? 'split_loading'
-      : 'thread';
+      : testMode === 'thread_resume_split_view'
+        ? 'resume_hydrating'
+        : 'thread';
   let newBtnMounted = testMode !== 'forum_split_view';
+  let resumeBoxMounted = testMode !== 'thread_resume_split_view';
   if (testMode === 'forum_split_view') {
     setTimeout(() => { newBtnMounted = true; }, 350);
+  }
+  if (testMode === 'thread_resume_split_view') {
+    setTimeout(() => { resumeBoxMounted = true; }, 350);
   }
   let forumTitle = '';
   const forumSearchInput = { tagName: 'TEXTAREA', placeholder: 'Search or create a post...', closest: () => null };
@@ -48,6 +54,9 @@ function createFakeDom(testMode) {
     getAttribute: () => 'New Post',
     closest: () => null,
     click() {
+      if (testMode === 'thread_resume_split_view') {
+        assert.fail('Must wait for existing resumed thread composer instead of clicking New Post!');
+      }
       forumState = 'composing';
     },
   };
@@ -260,6 +269,9 @@ function createFakeDom(testMode) {
       if (forumState === 'new_thread') return [oldSplitThreadBox, newThreadBox];
       return [];
     }
+    if (testMode === 'thread_resume_split_view') {
+      return resumeBoxMounted ? [newThreadBox] : [];
+    }
     return forumState === 'overview' ? [] : [chatBox];
   }
 
@@ -294,6 +306,7 @@ function createFakeDom(testMode) {
       if (sel.includes('channelAttachmentArea')) return composerAttachmentEl ? [composerAttachmentEl] : [];
       if (sel === 'button, [role="button"]') {
         if (testMode === 'forum_split_view') return (newBtnMounted && forumState === 'split_loading') ? [newPostBtn] : [];
+        if (testMode === 'thread_resume_split_view') return [newPostBtn];
         return forumState === 'overview' ? [newPostBtn] : [];
       }
       if (sel.includes('Search or create a post')) return testMode === 'forum_split_view' ? [forumSearchInput] : [];

@@ -114,9 +114,13 @@ def test_local_upload_server_manifest_skip_uploaded_and_bot_confirm(tmp_path: Pa
         opt = requests.options(f"{base}/manifest", headers=hdrs, timeout=5)
         assert opt.status_code == 204
         assert opt.headers.get("Access-Control-Allow-Private-Network") == "true"
+        assert opt.headers.get("Access-Control-Max-Age") == "600"
+        assert opt.headers.get("Connection", "").lower() == "close"
 
         res = requests.get(f"{base}/manifest", params={"token": server.token}, headers=hdrs, timeout=5)
         assert res.status_code == 200
+        assert res.headers.get("Connection", "").lower() == "close"
+        assert server.last_contact_at > 0
         body = res.json()
         assert body["thread_id"] == "2"
         assert body["resume_url"] == "https://discord.com/channels/1/2"
@@ -569,5 +573,43 @@ def test_local_upload_server_range_and_normalized_manifest_skip(tmp_path: Path) 
             timeout=5,
         )
         assert bad_range.status_code == 416
+    finally:
+        server.stop()
+
+
+
+@pytest.mark.skipif(_NODE is None, reason="Node.js is not installed")
+def test_js_paste_script_waits_for_resumed_thread_composer_in_split_view(tmp_path: Path) -> None:
+    manifest, manifest_path = _create_sample_staging(tmp_path)
+    bot_data = tmp_path / "bot_data"
+    store = ArchiveTrackerStore(bot_data / "tracker_state.json")
+    store.register_staging_manifest(manifest, guild_id="1", channel_id="2")
+    store.record_uploaded_attachment(
+        filename="demo.7z.001",
+        size=manifest.chunks[0].size,
+        message_id="msg-1",
+        channel_id="2",
+        guild_id="1",
+        attachment_url="https://cdn.example/1",
+    )
+
+    server = LocalUploadServer(manifest, manifest_path, bot_data_dir=bot_data, skip_uploaded=True)
+    server.start()
+    try:
+        js_file = tmp_path / "paste_resume.js"
+        js_file.write_text(server.build_paste_script(delay_ms=50), encoding="utf-8")
+
+        proc = subprocess.run(
+            [_NODE, str(_JS_HARNESS), str(js_file), "thread_resume_split_view"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"Node harness failed: {proc.stderr}\n{proc.stdout}"
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert out["ok"] is True
+        assert [t["fname"] for t in out["uploadTimings"]] == ["demo.7z.002"]
+        assert server.done_event.wait(timeout=2)
+        assert server.error_message is None
     finally:
         server.stop()

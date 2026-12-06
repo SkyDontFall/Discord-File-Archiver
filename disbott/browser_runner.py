@@ -59,6 +59,19 @@ def _verify_page_origin(url: str) -> None:
         )
 
 
+def _goto_discord(page: Any, url: str) -> None:
+    """Navigate to a Discord Web URL, wrapping network/DNS failures cleanly."""
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=45000)
+    except Exception as exc:
+        detail = scrub_text(str(exc)).splitlines()[0] if str(exc) else "navigation failed"
+        raise BrowserUploadError(
+            f"Could not open Discord Web ({detail}).",
+            code="ERR_DISCORD_UNREACHABLE",
+            remediation="Check your internet connection / DNS and try uploading again.",
+        ) from exc
+
+
 def _detect_resume_thread_url(server: LocalUploadServer, default_url: str) -> str:
     """Use existing thread channel ID from tracker_state.json when resuming an upload."""
     if not server.skip_uploaded:
@@ -110,25 +123,28 @@ class BrowserUploadRunner:
                 remediation="Run setup_tools.ps1 or install playwright + 'playwright install chromium'.",
             ) from exc
 
-    def _launch_hardened_context(self, pw: Any) -> tuple[Any, Any]:
+    def _launch_hardened_context(self, pw: Any, *, upload_port: int | None = None) -> tuple[Any, Any]:
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         apply_restrictive_permissions(self.profile_dir, is_dir=True)
         child_env = os.environ.copy()
         for key in ("BW_SESSION", "BW_MASTER_PASS", "BW_PASSWORD", "DISBOTT_BOT_TOKEN"):
             child_env.pop(key, None)
+        args = [
+            "--disable-extensions",
+            "--disable-notifications",
+            "--block-third-party-cookies",
+            "--disable-background-networking",
+            "--no-default-browser-check",
+        ]
+        if upload_port is not None and int(upload_port) > 0:
+            args.append(f"--ip-address-space-overrides=127.0.0.1:{int(upload_port)}=public")
         context = pw.chromium.launch_persistent_context(
             user_data_dir=str(self.profile_dir),
             headless=False,
             permissions=[],
             ignore_https_errors=False,
             env=child_env,
-            args=[
-                "--disable-extensions",
-                "--disable-notifications",
-                "--block-third-party-cookies",
-                "--disable-background-networking",
-                "--no-default-browser-check",
-            ],
+            args=args,
         )
 
         # Chromium 142+ requires Local Network Access permission for https://discord.com -> http://127.0.0.1:*
@@ -176,7 +192,7 @@ class BrowserUploadRunner:
             context, page = self._launch_hardened_context(pw)
             try:
                 emit(f"Browser: Checking Discord Web session at {safe_url}...")
-                page.goto(safe_url, wait_until="domcontentloaded", timeout=45000)
+                _goto_discord(page, safe_url)
                 return self._wait_until_logged_in(
                     page,
                     safe_url,
@@ -230,7 +246,7 @@ class BrowserUploadRunner:
                 # If user finished login and is sitting on /app or another route, navigate back to target
                 cur = str(getattr(page, "url", "") or "")
                 if cur.startswith("https://discord.com/channels/@me"):
-                    page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+                    _goto_discord(page, target_url)
             if hasattr(page, "wait_for_timeout"):
                 page.wait_for_timeout(750)
             else:
@@ -269,12 +285,16 @@ class BrowserUploadRunner:
 
         pw_factory = self._get_playwright_factory()
         try:
+            upload_port: int | None = int(server.port)
+        except Exception:
+            upload_port = None
+        try:
             with pw_factory() as pw:
-                context, page = self._launch_hardened_context(pw)
+                context, page = self._launch_hardened_context(pw, upload_port=upload_port)
                 try:
                     nav_url = _detect_resume_thread_url(server, safe_url)
                     emit(f"Browser: Opening {nav_url}...")
-                    page.goto(nav_url, wait_until="domcontentloaded", timeout=45000)
+                    _goto_discord(page, nav_url)
 
                     ok = self._wait_until_logged_in(
                         page,
@@ -293,7 +313,7 @@ class BrowserUploadRunner:
 
                     # Ensure we're on the target Forum or resume thread URL before injecting script
                     if not current_url.startswith(nav_url):
-                        page.goto(nav_url, wait_until="domcontentloaded", timeout=45000)
+                        _goto_discord(page, nav_url)
                         _verify_page_origin(str(getattr(page, "url", "") or nav_url))
 
                     emit("Browser: Injecting sequential paste uploader into Discord Web...")
@@ -327,12 +347,16 @@ class BrowserUploadRunner:
                             or "local-network" in lower
                         ):
                             # Before /manifest succeeds, LNA denial is immediately fatal (1.5s).
-                            # Once /manifest succeeded, give JS time to retry transient /files/ stream glitches.
-                            is_file_stream_err = bool(getattr(server, "manifest_fetched", False)) and "/files/" in lower
-                            if fatal_console_err is None or not is_file_stream_err:
+                            # Once /manifest succeeded, allow JS polling (/bot-confirm, /status) and
+                            # chunk stream retries (/files/) time to recover across transient glitches.
+                            post_manifest = bool(getattr(server, "manifest_fetched", False))
+                            is_post_manifest_nonfatal = post_manifest and (
+                                "/files/" in lower or "/bot-confirm" in lower or "/status" in lower
+                            )
+                            if fatal_console_err is None or not is_post_manifest_nonfatal:
                                 fatal_console_err = cleaned
                                 fatal_seen_at = time.monotonic()
-                                fatal_grace_s = 15.0 if is_file_stream_err else 1.5
+                                fatal_grace_s = 30.0 if is_post_manifest_nonfatal else 1.5
 
                     if hasattr(page, "on"):
                         try:
@@ -347,7 +371,8 @@ class BrowserUploadRunner:
                     while not server.done_event.is_set():
                         if fatal_seen_at is not None:
                             last_prog = float(getattr(server, "last_progress_at", 0.0) or 0.0)
-                            if last_prog > fatal_seen_at:
+                            last_contact = float(getattr(server, "last_contact_at", 0.0) or 0.0)
+                            if max(last_prog, last_contact) > fatal_seen_at:
                                 fatal_console_err = None
                                 fatal_seen_at = None
                             elif (time.monotonic() - fatal_seen_at) >= fatal_grace_s:
@@ -404,7 +429,7 @@ class BrowserUploadRunner:
                 context, page = self._launch_hardened_context(pw)
                 try:
                     emit(f"Browser: Opening Discord Web at {safe_url}...")
-                    page.goto(safe_url, wait_until="domcontentloaded", timeout=45000)
+                    _goto_discord(page, safe_url)
                     emit("Browser: Discord Web window open. Sign in or inspect your Forum channel, then close the window when done.")
                     while not self._stop_event.is_set():
                         pages = getattr(context, "pages", None)
