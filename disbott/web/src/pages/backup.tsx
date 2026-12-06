@@ -425,7 +425,9 @@ function ChunkRow({ chunk, advanced }: { chunk: Chunk; advanced: boolean }) {
         {chunk.state === "uploading" && <Progress value={chunk.progress} className="mt-2" />}
         {advanced && <div className="mt-1 font-mono text-[10px] text-muted-foreground/70">sha256 {shortHash(chunk.sha256)}</div>}
       </div>
-      <span className={cn("w-20 shrink-0 text-right text-xs font-medium", meta.className)}>{meta.label}</span>
+      <span className={cn("w-24 shrink-0 text-right text-xs font-medium tabular-nums", meta.className)}>
+        {chunk.state === "uploading" ? `${Math.floor(chunk.progress)}%` : meta.label}
+      </span>
     </li>
   )
 }

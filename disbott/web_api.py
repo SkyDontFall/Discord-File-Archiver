@@ -981,8 +981,8 @@ class DisbottWebApi:
             return
         state_map = {
             "file_start": ("uploading", 1.0),
-            "file_pasted": ("uploading", 15.0),
-            "file_uploading": ("uploading", 15.0),
+            "file_pasted": ("uploading", 2.0),
+            "file_uploading": ("uploading", 2.0),
             "file_sent": ("confirmed", 100.0),
         }
         if event in state_map:

@@ -187,7 +187,8 @@ def test_js_paste_script_dom_lifecycle_waits_for_real_upload_completion(tmp_path
         assert server.done_event.wait(timeout=2)
         assert server.error_message is None
         assert any("Verified sent (3/3): demo.7z.002" in e for e in events)
-        assert any(fn == "demo.7z.002" and 15.0 < pct < 100.0 for fn, pct in chunk_pcts)
+        dom_pcts = [pct for fn, pct in chunk_pcts if fn == "demo.7z.002"]
+        assert 25.0 in dom_pcts
     finally:
         server.stop()
 

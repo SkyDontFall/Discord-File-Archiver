@@ -1,5 +1,5 @@
 import { DownloadIcon, ExternalLinkIcon, FileDownIcon, FileIcon, FolderIcon, RadarIcon, RefreshCwIcon, SearchIcon, Trash2Icon } from "lucide-react"
-import { useState } from "react"
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 
 import { PageHeader } from "@/components/page-header"
 import { StatusDot } from "@/components/status-dot"
@@ -12,11 +12,135 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { formatBytes, relativeTime } from "@/lib/format"
 import { useDisbott } from "@/lib/store"
 
+type ColKey = "backup" | "status" | "chunks" | "size" | "updated" | "thread" | "actions"
+
+const COL_STORAGE_KEY = "disbott.archives.colWidths.v1"
+
+const DEFAULT_WIDTHS: Record<Exclude<ColKey, "backup">, number> = {
+  status: 120,
+  chunks: 84,
+  size: 96,
+  updated: 112,
+  thread: 168,
+  actions: 144,
+}
+
+const MIN_WIDTHS: Record<ColKey, number> = {
+  backup: 180,
+  status: 84,
+  chunks: 68,
+  size: 72,
+  updated: 84,
+  thread: 96,
+  actions: 132,
+}
+
+let sessionColWidths: Partial<Record<ColKey, number>> | null = null
+
+function loadColWidths(): Partial<Record<ColKey, number>> {
+  if (sessionColWidths) return sessionColWidths
+  try {
+    const raw = window.localStorage.getItem(COL_STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      const out: Partial<Record<ColKey, number>> = {}
+      for (const k of Object.keys(MIN_WIDTHS) as ColKey[]) {
+        const v = parsed[k]
+        if (typeof v === "number" && Number.isFinite(v) && v >= MIN_WIDTHS[k]) {
+          out[k] = v
+        }
+      }
+      sessionColWidths = out
+      return out
+    }
+  } catch {
+    // private WebView / restricted storage fallback uses in-memory session cache
+  }
+  sessionColWidths = {}
+  return sessionColWidths
+}
+
+function saveColWidths(next: Partial<Record<ColKey, number>>) {
+  sessionColWidths = next
+  try {
+    window.localStorage.setItem(COL_STORAGE_KEY, JSON.stringify(next))
+  } catch {
+    // ignore storage errors in private mode
+  }
+}
+
 export function ArchivesPage() {
   const { state, run, setPage } = useDisbott()
   const { archives, health, advanced, settings, scanReconcile } = state
   const [q, setQ] = useState("")
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
+  const [colWidths, setColWidths] = useState<Partial<Record<ColKey, number>>>(() => loadColWidths())
+  const headerRefs = useRef<Partial<Record<ColKey, HTMLTableCellElement | null>>>({})
+  const dragCleanupRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => () => dragCleanupRef.current?.(), [])
+
+  const startResize = (key: ColKey, e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    e.stopPropagation()
+    dragCleanupRef.current?.()
+    const th = headerRefs.current[key]
+    const fallback = key === "backup" ? 360 : DEFAULT_WIDTHS[key]
+    const startW = th ? th.getBoundingClientRect().width : (colWidths[key] ?? fallback)
+    const startX = e.clientX
+    const prevCursor = document.body.style.cursor
+    document.body.style.cursor = "col-resize"
+
+    const onMove = (ev: PointerEvent) => {
+      const nextW = Math.max(MIN_WIDTHS[key], Math.round(startW + (ev.clientX - startX)))
+      setColWidths((prev) => {
+        const next = { ...prev, [key]: nextW }
+        saveColWidths(next)
+        return next
+      })
+    }
+    const onUp = () => {
+      cleanup()
+    }
+    const cleanup = () => {
+      document.body.style.cursor = prevCursor
+      window.removeEventListener("pointermove", onMove)
+      window.removeEventListener("pointerup", onUp)
+      window.removeEventListener("pointercancel", onUp)
+      dragCleanupRef.current = null
+    }
+    dragCleanupRef.current = cleanup
+    window.addEventListener("pointermove", onMove)
+    window.addEventListener("pointerup", onUp)
+    window.addEventListener("pointercancel", onUp)
+  }
+
+  const resetColumn = (key: ColKey) => {
+    setColWidths((prev) => {
+      const next = { ...prev }
+      delete next[key]
+      saveColWidths(next)
+      return next
+    })
+  }
+
+  const colWidth = (key: Exclude<ColKey, "backup">) => colWidths[key] ?? DEFAULT_WIDTHS[key]
+
+  const colStyle = (key: ColKey) => {
+    const w = colWidths[key] ?? (key === "backup" ? undefined : DEFAULT_WIDTHS[key])
+    return w ? { width: `${w}px` } : undefined
+  }
+
+  const explicitTableWidth = colWidths.backup
+    ? colWidths.backup +
+      colWidth("status") +
+      colWidth("chunks") +
+      colWidth("size") +
+      colWidth("updated") +
+      (advanced ? colWidth("thread") : 0) +
+      colWidth("actions")
+    : undefined
+
   const reconcileItem = scanReconcile?.[0] ?? null
   const rows = archives.filter((a) => `${a.name} ${a.originalName}`.toLowerCase().includes(q.toLowerCase()))
   const totalBytes = archives.reduce((s, a) => s + a.sizeBytes, 0)
@@ -74,36 +198,117 @@ export function ArchivesPage() {
               )}
             </div>
           ) : (
-            <Table>
+            <Table
+              className="table-fixed"
+              style={explicitTableWidth ? { width: `${explicitTableWidth}px`, minWidth: "100%" } : undefined}
+            >
+              <colgroup>
+                <col style={colStyle("backup")} />
+                <col style={colStyle("status")} />
+                <col style={colStyle("chunks")} />
+                <col style={colStyle("size")} />
+                <col style={colStyle("updated")} />
+                {advanced && <col style={colStyle("thread")} />}
+                <col style={colStyle("actions")} />
+              </colgroup>
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
-                  <TableHead className="pl-4">Backup</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead className="text-right">Chunks</TableHead>
-                  <TableHead className="text-right">Size</TableHead>
-                  <TableHead>Updated</TableHead>
-                  {advanced && <TableHead>Thread</TableHead>}
-                  <TableHead className="w-36 pr-4" />
+                  <ResizableHead
+                    colKey="backup"
+                    label="Backup"
+                    className="pl-4"
+                    setRef={(el) => {
+                      headerRefs.current.backup = el
+                    }}
+                    onResizeStart={startResize}
+                    onReset={resetColumn}
+                  >
+                    Backup
+                  </ResizableHead>
+                  <ResizableHead
+                    colKey="status"
+                    label="Status"
+                    setRef={(el) => {
+                      headerRefs.current.status = el
+                    }}
+                    onResizeStart={startResize}
+                    onReset={resetColumn}
+                  >
+                    Status
+                  </ResizableHead>
+                  <ResizableHead
+                    colKey="chunks"
+                    label="Chunks"
+                    className="text-right"
+                    setRef={(el) => {
+                      headerRefs.current.chunks = el
+                    }}
+                    onResizeStart={startResize}
+                    onReset={resetColumn}
+                  >
+                    Chunks
+                  </ResizableHead>
+                  <ResizableHead
+                    colKey="size"
+                    label="Size"
+                    className="text-right"
+                    setRef={(el) => {
+                      headerRefs.current.size = el
+                    }}
+                    onResizeStart={startResize}
+                    onReset={resetColumn}
+                  >
+                    Size
+                  </ResizableHead>
+                  <ResizableHead
+                    colKey="updated"
+                    label="Updated"
+                    setRef={(el) => {
+                      headerRefs.current.updated = el
+                    }}
+                    onResizeStart={startResize}
+                    onReset={resetColumn}
+                  >
+                    Updated
+                  </ResizableHead>
+                  {advanced && (
+                    <ResizableHead
+                      colKey="thread"
+                      label="Thread"
+                      setRef={(el) => {
+                        headerRefs.current.thread = el
+                      }}
+                      onResizeStart={startResize}
+                      onReset={resetColumn}
+                    >
+                      Thread
+                    </ResizableHead>
+                  )}
+                  <TableHead className="pr-4" />
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {rows.map((a) => (
                   <TableRow key={a.name} className="group">
-                    <TableCell className="pl-4">
-                      <div className="flex items-center gap-2">
-                        <span className="font-medium">{a.originalName}</span>
+                    <TableCell className="min-w-0 overflow-hidden pl-4">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="min-w-0 truncate font-medium" title={a.originalName}>
+                          {a.originalName}
+                        </span>
                         {a.sourceKind && (
-                          <Badge variant="outline" className="gap-1 px-1.5 py-0 text-[10px] font-normal text-muted-foreground">
+                          <Badge variant="outline" className="shrink-0 gap-1 px-1.5 py-0 text-[10px] font-normal text-muted-foreground">
                             {a.sourceKind === "folder" ? <FolderIcon className="size-3" /> : <FileIcon className="size-3" />}
                             {a.sourceKind === "folder" ? "Folder" : "Single file"}
                           </Badge>
                         )}
                       </div>
-                      <div className="font-mono text-[11px] text-muted-foreground">{a.name}</div>
+                      <div className="truncate font-mono text-[11px] text-muted-foreground" title={a.name}>
+                        {a.name}
+                      </div>
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="overflow-hidden">
                       {a.status === "complete" ? (
-                        <span className="flex items-center gap-2 text-xs">
+                        <span className="flex items-center gap-2 truncate text-xs">
                           <StatusDot tone="ok" /> Complete
                         </span>
                       ) : a.expectedChunks == null ? (
@@ -112,12 +317,16 @@ export function ArchivesPage() {
                         <Badge variant="destructive">{a.missing} missing</Badge>
                       )}
                     </TableCell>
-                    <TableCell className="text-right tabular-nums">
+                    <TableCell className="truncate text-right tabular-nums">
                       {a.chunks}/{a.expectedChunks ?? "?"}
                     </TableCell>
-                    <TableCell className="text-right tabular-nums">{formatBytes(a.sizeBytes)}</TableCell>
-                    <TableCell className="text-muted-foreground">{relativeTime(a.updatedAt)}</TableCell>
-                    {advanced && <TableCell className="font-mono text-[11px] text-muted-foreground">{a.threadId}</TableCell>}
+                    <TableCell className="truncate text-right tabular-nums">{formatBytes(a.sizeBytes)}</TableCell>
+                    <TableCell className="truncate text-muted-foreground">{relativeTime(a.updatedAt)}</TableCell>
+                    {advanced && (
+                      <TableCell className="truncate font-mono text-[11px] text-muted-foreground" title={a.threadId}>
+                        {a.threadId}
+                      </TableCell>
+                    )}
                     <TableCell className="pr-4">
                       <div className="flex justify-end gap-1 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100">
                         <Button
@@ -232,6 +441,39 @@ export function ArchivesPage() {
         </DialogContent>
       </Dialog>
     </>
+  )
+}
+
+function ResizableHead({
+  colKey,
+  label,
+  className,
+  setRef,
+  onResizeStart,
+  onReset,
+  children,
+}: {
+  colKey: ColKey
+  label: string
+  className?: string
+  setRef: (el: HTMLTableCellElement | null) => void
+  onResizeStart: (key: ColKey, e: ReactPointerEvent<HTMLDivElement>) => void
+  onReset: (key: ColKey) => void
+  children: React.ReactNode
+}) {
+  return (
+    <TableHead ref={setRef} className={`relative select-none pr-3 ${className ?? ""}`}>
+      <span className="block truncate">{children}</span>
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={`Resize ${label} column`}
+        title="Drag to resize · Double-click to reset"
+        onPointerDown={(e) => onResizeStart(colKey, e)}
+        onDoubleClick={() => onReset(colKey)}
+        className="absolute top-1.5 right-0 bottom-1.5 w-2 cursor-col-resize touch-none after:absolute after:top-1 after:bottom-1 after:right-0.5 after:w-px after:bg-border/60 after:transition-colors hover:after:w-0.5 hover:after:bg-primary"
+      />
+    </TableHead>
   )
 }
 
