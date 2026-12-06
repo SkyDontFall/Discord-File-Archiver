@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import secrets
 import threading
+import time
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -700,15 +701,62 @@ def generate_discord_paste_script(
         const diskFile = await localDiskHandles.get(meta.name).getFile();
         file = diskFile;
       }} else {{
-        activeAbort = new AbortController();
-        const fileRes = await fetch(
-          `${{BASE}}/files/${{encodeURIComponent(meta.name)}}?token=${{encodeURIComponent(TOKEN)}}`,
-          {{ signal: activeAbort.signal }}
-        );
-        if (!fileRes.ok) throw new Error(`HTTP ${{fileRes.status}}`);
-        let blob = await fileRes.blob();
-        file = new File([blob], meta.name, {{ type: meta.mime || 'application/octet-stream' }});
-        blob = null;
+        const fileUrl = `${{BASE}}/files/${{encodeURIComponent(meta.name)}}?token=${{encodeURIComponent(TOKEN)}}`;
+        const SLICE_BYTES = 64 * 1024 * 1024;
+        const maxAttempts = 3;
+        let lastErr = null;
+        for (let attempt = 1; attempt <= maxAttempts && !stopped; attempt += 1) {{
+          try {{
+            activeAbort = new AbortController();
+            const useSlices = attempt > 1 && (meta.size || 0) > SLICE_BYTES;
+            if (!useSlices) {{
+              const fileRes = await fetch(fileUrl, {{ signal: activeAbort.signal }});
+              if (!fileRes.ok) {{
+                const err = new Error(`HTTP ${{fileRes.status}}`);
+                err.httpStatus = fileRes.status;
+                throw err;
+              }}
+              let blob = await fileRes.blob();
+              file = new File([blob], meta.name, {{ type: meta.mime || 'application/octet-stream' }});
+              blob = null;
+            }} else {{
+              const totalSize = Number(meta.size || 0);
+              const totalSlices = Math.ceil(totalSize / SLICE_BYTES);
+              const parts = [];
+              for (let sIdx = 0; sIdx < totalSlices && !stopped; sIdx += 1) {{
+                const start = sIdx * SLICE_BYTES;
+                const end = Math.min(totalSize - 1, start + SLICE_BYTES - 1);
+                setHud(null, meta.name, `Fetching slice ${{sIdx + 1}} / ${{totalSlices}} (retry ${{attempt}}/${{maxAttempts}})...`);
+                const sliceRes = await fetch(fileUrl, {{
+                  signal: activeAbort.signal,
+                  headers: {{ Range: `bytes=${{start}}-${{end}}` }},
+                }});
+                if (!sliceRes.ok) {{
+                  const err = new Error(`HTTP ${{sliceRes.status}}`);
+                  err.httpStatus = sliceRes.status;
+                  throw err;
+                }}
+                parts.push(await sliceRes.blob());
+              }}
+              if (stopped) return;
+              file = new File(parts, meta.name, {{ type: meta.mime || 'application/octet-stream' }});
+            }}
+            lastErr = null;
+            break;
+          }} catch (attemptErr) {{
+            lastErr = attemptErr;
+            if (stopped || (attemptErr && (attemptErr.httpStatus === 403 || attemptErr.httpStatus === 404))) {{
+              throw attemptErr;
+            }}
+            if (attempt < maxAttempts) {{
+              setHud(null, meta.name, `Stream interrupted; retrying (${{attempt}}/${{maxAttempts - 1}})...`);
+              await sleep(1000 * attempt);
+            }}
+          }} finally {{
+            activeAbort = null;
+          }}
+        }}
+        if (lastErr) throw lastErr;
       }}
     }} catch (err) {{
       if (stopped) return;
@@ -918,6 +966,7 @@ class LocalUploadServer:
         progress_cb: Callable[[float], None] | None = None,
         event_cb: Callable[[str, str, int, int], None] | None = None,
         bot_active_fn: Callable[[], bool] | None = None,
+        staging_live_override: bool | None = None,
     ) -> None:
         self.manifest = manifest
         self.manifest_path = manifest_path
@@ -934,6 +983,9 @@ class LocalUploadServer:
         # Structured per-file events (event, filename, index, total) for UIs that show each chunk.
         self.event_cb = event_cb
         self.bot_active_fn = bot_active_fn
+        self.staging_live_override = staging_live_override
+        self.manifest_fetched: bool = False
+        self.last_progress_at: float = 0.0
         self.done_event = threading.Event()
         self.error_message: str | None = None
         self.stopped_by_user: bool = False
@@ -1062,7 +1114,7 @@ class LocalUploadServer:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
-            timeout = 30
+            timeout = 120
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 _LOG.debug("LocalUploadServer: " + format, *args)
@@ -1073,7 +1125,8 @@ class LocalUploadServer:
                     self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Disbott-Token")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Disbott-Token, Range")
+                self.send_header("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length")
                 self.send_header("Access-Control-Allow-Private-Network", "true")
 
             def _check_host_and_origin(self) -> bool:
@@ -1122,13 +1175,24 @@ class LocalUploadServer:
                     return
 
                 if parsed.path == "/manifest":
+                    parent.manifest_fetched = True
                     staging_reg, confirmed_names, msg_urls, guild_id, thread_id = parent._load_tracker_confirmed()
+                    staging_live = (
+                        parent.staging_live_override
+                        if parent.staging_live_override is not None
+                        else staging_reg
+                    )
+                    norm_confirmed = {parent._discord_norm(c) for c in confirmed_names}
+                    norm_urls = {parent._discord_norm(k): v for k, v in msg_urls.items()}
                     items = []
                     for fpath in parent.files:
                         mime, _ = mimetypes.guess_type(fpath.name)
                         is_staging = fpath.name == parent.manifest_path.name
+                        fnorm = parent._discord_norm(fpath.name)
                         already_up = (
-                            staging_reg if is_staging else (fpath.name in confirmed_names)
+                            staging_live
+                            if is_staging
+                            else (fpath.name in confirmed_names or fnorm in norm_confirmed)
                         )
                         items.append(
                             {
@@ -1136,12 +1200,13 @@ class LocalUploadServer:
                                 "size": fpath.stat().st_size,
                                 "mime": mime or "application/octet-stream",
                                 "already_uploaded": bool(already_up and parent.skip_uploaded),
-                                "message_url": msg_urls.get(fpath.name, ""),
+                                "message_url": msg_urls.get(fpath.name) or norm_urls.get(fnorm, ""),
                             }
                         )
+                    has_thread = bool((staging_live or confirmed_names) and guild_id and thread_id)
                     resume_url = (
                         f"https://discord.com/channels/{guild_id}/{thread_id}"
-                        if (parent.skip_uploaded and staging_reg and guild_id and thread_id)
+                        if (parent.skip_uploaded and has_thread)
                         else ""
                     )
                     forum_title = (
@@ -1159,7 +1224,7 @@ class LocalUploadServer:
                             "forum_title": forum_title,
                             "forum_post_body": build_forum_post_body(parent.manifest),
                             "bot_active": bool(parent.bot_active_fn and parent.bot_active_fn()),
-                            "thread_id": thread_id if staging_reg else "",
+                            "thread_id": thread_id if (staging_live or confirmed_names) else "",
                             "resume_url": resume_url,
                             "total_files": len(items),
                             "files": items,
@@ -1206,21 +1271,55 @@ class LocalUploadServer:
 
                     size = fpath.stat().st_size
                     mime, _ = mimetypes.guess_type(fpath.name)
-                    self.send_response(HTTPStatus.OK)
-                    self._send_cors_headers()
-                    self.send_header("Content-Type", mime or "application/octet-stream")
-                    self.send_header("Content-Length", str(size))
-                    self.end_headers()
-
-                    with fpath.open("rb") as fh:
-                        while True:
-                            buf = fh.read(_STREAM_CHUNK_BYTES)
-                            if not buf:
-                                break
-                            try:
-                                self.wfile.write(buf)
-                            except (BrokenPipeError, ConnectionResetError):
+                    range_hdr = (self.headers.get("Range") or "").strip()
+                    start = 0
+                    end = max(0, size - 1)
+                    is_partial = False
+                    if range_hdr and size > 0:
+                        m_range = re.fullmatch(r"bytes=(\d+)-(\d*)", range_hdr, re.IGNORECASE)
+                        if m_range:
+                            start = int(m_range.group(1))
+                            end = int(m_range.group(2)) if m_range.group(2) else (size - 1)
+                            if start >= size or end < start or end >= size:
+                                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                                self._send_cors_headers()
+                                self.send_header("Content-Range", f"bytes */{size}")
+                                self.send_header("Content-Length", "0")
+                                self.send_header("Connection", "close")
+                                self.end_headers()
+                                self.close_connection = True
                                 return
+                            is_partial = True
+                    content_len = (end - start + 1) if size > 0 else 0
+
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT if is_partial else HTTPStatus.OK)
+                    self._send_cors_headers()
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Type", mime or "application/octet-stream")
+                    if is_partial:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    self.send_header("Content-Length", str(content_len))
+                    # Dedicated connection per chunk avoids stale HTTP/1.1 keep-alive sockets after 90s uploads
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+
+                    remaining = content_len
+                    try:
+                        with fpath.open("rb") as fh:
+                            if start > 0:
+                                fh.seek(start)
+                            while remaining > 0:
+                                buf = fh.read(min(_STREAM_CHUNK_BYTES, remaining))
+                                if not buf:
+                                    break
+                                self.wfile.write(buf)
+                                remaining -= len(buf)
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                        return
+                    except OSError as exc:
+                        _LOG.warning("LocalUploadServer stream error for %s: %s", filename, exc)
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
@@ -1262,10 +1361,13 @@ class LocalUploadServer:
                 elif event == "file_start":
                     parent._emit_status(f"Fetching ({idx}/{total}): {filename}...")
                 elif event == "file_pasted":
+                    parent.last_progress_at = time.monotonic()
                     parent._emit_status(f"Pasted into Discord ({idx}/{total}): {filename}")
                 elif event == "file_uploading":
+                    parent.last_progress_at = time.monotonic()
                     parent._emit_status(f"Uploading to Discord servers ({idx}/{total}): {filename}...")
                 elif event == "file_sent":
+                    parent.last_progress_at = time.monotonic()
                     parent._emit_status(f"Verified sent ({idx}/{total}): {filename}")
                     if total > 0:
                         parent._emit_progress((idx / total) * 100.0)
@@ -1297,7 +1399,10 @@ class LocalUploadServer:
 
                 self._send_json(HTTPStatus.OK, {"ok": True})
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class _UploadThreadingHTTPServer(ThreadingHTTPServer):
+            daemon_threads = True
+
+        self._server = _UploadThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         self._reset_idle_timer()

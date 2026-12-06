@@ -758,3 +758,149 @@ def test_purge_archive_everywhere_deletes_discord_messages_thread_and_entry(tmp_
     assert deleted["msgs"] == [("555", "9001")]
     assert deleted["threads"] == ["555"]
     assert api._archives_state() == []
+
+
+def test_start_upload_syncs_live_discord_files_and_skips_already_live_chunks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from disbott.models import StagingChunk, StagingManifest
+
+    api, _events, _ = _unlocked(tmp_path)
+    cfg = AppConfig.load(tmp_path)
+    cfg.discord_bot_token = "tok"
+    cfg.discord_guild_id = "111"
+    cfg.discord_channel_id = "222"
+    cfg.discord_channel_url = "https://discord.com/channels/111/222"
+    cfg.save()
+    api._config = cfg
+
+    stage_dir = cfg.resolved_staging_dir() / "Pentum_(Sync)"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    (stage_dir / "Pentum_(Sync).7z.001").write_bytes(b"aaaa")
+    (stage_dir / "Pentum_(Sync).7z.002").write_bytes(b"bbbb")
+    m = StagingManifest(
+        archive_name="Pentum_(Sync)",
+        archive_filename="Pentum_(Sync).7z",
+        original_name="Pentum (Sync)",
+        original_size=8,
+        original_sha256="a" * 64,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=2,
+        bitwarden_item_name="Pentum_(Sync).7z",
+        bitwarden_item_id="bw-sync-1",
+        staging_dir=str(stage_dir),
+        chunks=[
+            StagingChunk(1, "Pentum_(Sync).7z.001", 4, "b" * 64),
+            StagingChunk(2, "Pentum_(Sync).7z.002", 4, "c" * 64),
+        ],
+    )
+    mp = stage_dir / "Pentum_(Sync).staging.json"
+    m.save(mp)
+    assert api.resume_staged(str(mp))["ok"] is True
+
+    # Stale tracker falsely thinks chunk 2 is uploaded and doesn't know chunk 1 is live
+    store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
+    store.register_staging_manifest(m, guild_id="111", channel_id="777")
+    store.record_uploaded_attachment(
+        filename="Pentum_Sync.7z.002",
+        size=4,
+        message_id="msg-stale-2",
+        channel_id="777",
+        guild_id="111",
+        attachment_url="https://cdn.discordapp.com/attachments/777/msg-stale-2/Pentum_Sync.7z.002",
+    )
+
+    class _FakeBot:
+        state = "RUNNING"
+        last_error = None
+        is_active = True
+
+        def start(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def stop(self, **_kw: Any) -> bool:
+            return True
+
+        def call_with_store(self, fn: Any) -> tuple[bool, Any]:
+            return True, fn(ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json"))
+
+    api._bot = _FakeBot()  # type: ignore[assignment]
+
+    # Live Discord thread 777 has .staging.json and .001 (stripped parens), while .002 was deleted
+    monkeypatch.setattr(
+        "disbott.scan.DiscordRestClient.verify_forum_channel_access",
+        lambda _s, cid: {"id": cid, "type": 15, "guild_id": "111"},
+    )
+    monkeypatch.setattr(
+        "disbott.scan.DiscordRestClient.verify_channel_access",
+        lambda _s, cid: {"id": cid, "type": 11, "guild_id": "111"},
+    )
+    monkeypatch.setattr(
+        "disbott.scan.DiscordRestClient.fetch_attachment_bytes",
+        lambda _s, _url: mp.read_bytes(),
+    )
+    monkeypatch.setattr(
+        "disbott.scan.DiscordRestClient.iter_channel_messages",
+        lambda _s, cid: iter(
+            [
+                {
+                    "id": "msg-live-1",
+                    "timestamp": "2026-12-06T12:00:00Z",
+                    "attachments": [
+                        {
+                            "filename": "Pentum_Sync.7z.001",
+                            "size": 4,
+                            "url": "https://cdn.discordapp.com/attachments/777/msg-live-1/Pentum_Sync.7z.001",
+                        }
+                    ],
+                },
+                {
+                    "id": "msg-live-0",
+                    "timestamp": "2026-12-06T11:59:00Z",
+                    "attachments": [
+                        {
+                            "filename": "Pentum_Sync.staging.json",
+                            "size": mp.stat().st_size,
+                            "url": "https://cdn.discordapp.com/attachments/777/msg-live-0/Pentum_Sync.staging.json",
+                        }
+                    ],
+                },
+            ]
+            if cid == "777"
+            else []
+        ),
+    )
+
+    seen_manifest_flags: list[tuple[str, bool]] = []
+
+    def fake_run_upload(server: Any, *_a: Any, **_kw: Any) -> None:
+        import requests
+
+        hdrs = {"Origin": "https://discord.com"}
+        body = requests.get(
+            f"http://127.0.0.1:{server.port}/manifest",
+            params={"token": server.token},
+            headers=hdrs,
+            timeout=5,
+        ).json()
+        for f in body["files"]:
+            seen_manifest_flags.append((f["name"], f["already_uploaded"]))
+        server.stopped_by_user = True
+        server.done_event.set()
+
+    monkeypatch.setattr(api._browser, "run_upload", fake_run_upload)
+    assert api.start_upload()["ok"] is True
+    if api._upload_thread is not None:
+        api._upload_thread.join(timeout=5.0)
+
+    # .staging.json and .001 are already live on Discord; deleted .002 is NOT skipped
+    assert seen_manifest_flags == [
+        ("Pentum_(Sync).staging.json", True),
+        ("Pentum_(Sync).7z.001", True),
+        ("Pentum_(Sync).7z.002", False),
+    ]
+    chunks = {c["name"]: c["state"] for c in api.get_state()["backup"]["chunks"]}
+    assert chunks["Pentum_(Sync).7z.001"] == "confirmed"
+    assert chunks["Pentum_(Sync).7z.002"] == "staged"

@@ -31,7 +31,7 @@ from . import clipboard
 from .auth import AppAuthManager
 from .bitwarden import BITWARDEN_FORMAT_PLACEHOLDERS, BitwardenClient, format_bitwarden_item_name
 from .bot.runner import BotRunner
-from .bot.tracker import ArchiveTrackerStore
+from .bot.tracker import ArchiveTrackerStore, _normalize_archive_key
 from .browser_runner import BrowserUploadRunner
 from .config import DEFAULT_BITWARDEN_ITEM_FORMAT, AppConfig
 from .discord_api import (
@@ -47,7 +47,7 @@ from .logging_utils import configure_logging
 from .models import IndexManifest, StagingManifest
 from .preflight import run_preflight_checks
 from .retrieval import retrieve_and_restore
-from .scan import scan_discord_channel
+from .scan import scan_discord_channel, sync_archive_with_discord
 from .staging import (
     cleanup_verified_staging,
     derive_multi_folder_display_name,
@@ -833,12 +833,46 @@ class DisbottWebApi:
         self._manifest_path = None
         self._chunks = {}
 
+    def _sync_chunk_views_from_confirmed(
+        self,
+        confirmed_filenames: set[str],
+        *,
+        reset_missing: bool = True,
+    ) -> tuple[int, int]:
+        norm_confirmed = {_normalize_archive_key(f) for f in confirmed_filenames}
+        confirmed_cnt = 0
+        for c in self._chunks.values():
+            is_up = (c.name in confirmed_filenames) or (_normalize_archive_key(c.name) in norm_confirmed)
+            if is_up:
+                c.state, c.progress = "confirmed", 100.0
+                confirmed_cnt += 1
+            elif reset_missing and c.state != "uploading":
+                c.state, c.progress = "staged", 0.0
+        total = len(self._chunks)
+        self._upload_progress = (confirmed_cnt / total * 100.0) if total > 0 else 0.0
+        return confirmed_cnt, total
+
     def _load_manifest(self, manifest: StagingManifest, manifest_path: Path) -> None:
         self._manifest = manifest
         self._manifest_path = manifest_path
         self._archive_name = manifest.archive_name
         self._private_title = manifest.private_title
         self._chunks = {c.filename: _ChunkView(c.filename, c.size, c.sha256) for c in manifest.chunks}
+        if self._skip_uploaded:
+            store = self._tracker_store()
+            entry = store.get_archive(manifest.archive_name) if store is not None else None
+            if entry is not None and (
+                not manifest.bitwarden_item_id
+                or not entry.bitwarden_item_id
+                or manifest.bitwarden_item_id == entry.bitwarden_item_id
+            ):
+                confirmed = {
+                    str(rec["filename"])
+                    for rec in entry.recorded_chunks.values()
+                    if rec.get("status") == "VERIFIED" and rec.get("filename")
+                }
+                if confirmed:
+                    self._sync_chunk_views_from_confirmed(confirmed, reset_missing=False)
 
     @_requires_unlock
     def resume_staged(self, manifest_path: str) -> Result:
@@ -1008,13 +1042,56 @@ class DisbottWebApi:
         def work() -> None:
             err: str | None = None
             try:
-                self._browser.run_upload(
-                    server,
-                    safe_url,
-                    delay_ms=self._paste_delay_ms,
-                    status_cb=lambda m: self._log(m, source="upload"),
-                    login_prompt_cb=login_prompt,
-                )
+                skip_browser = False
+                if effective_skip and self._config.discord_bot_token and self._config.discord_channel_id:
+                    self._log("Checking live Discord server for already-uploaded files…", source="upload")
+                    try:
+                        sync_res = sync_archive_with_discord(
+                            manifest,
+                            token=self._config.discord_bot_token,
+                            channel_id=self._config.discord_channel_id,
+                            guild_id=self._config.discord_guild_id,
+                            bot_runner=self._bot,
+                            state_file=self._config.resolved_bot_data_dir() / "tracker_state.json",
+                            status_cb=lambda m: self._log(m, source="upload"),
+                        )
+                        server.staging_live_override = sync_res.staging_live
+                        confirmed_cnt, total_cnt = self._sync_chunk_views_from_confirmed(
+                            sync_res.confirmed_filenames,
+                            reset_missing=True,
+                        )
+                        remaining_cnt = max(0, total_cnt - confirmed_cnt)
+                        msg = (
+                            f"Live Discord check: {confirmed_cnt}/{total_cnt} chunk(s) already live on server "
+                            f"({remaining_cnt} remaining)."
+                        )
+                        if sync_res.removed_missing_count:
+                            msg += f" Removed {sync_res.removed_missing_count} deleted chunk(s) from tracker."
+                        self._log(msg, source="upload")
+                        self._push("backup")
+                        if sync_res.staging_live and total_cnt > 0 and confirmed_cnt == total_cnt:
+                            self._log(
+                                "All staged files are already live on Discord — skipping browser upload.",
+                                level="success",
+                                source="upload",
+                            )
+                            server.done_event.set()
+                            skip_browser = True
+                    except Exception as exc:
+                        self._log(
+                            f"Live Discord check failed (using local tracker): {exc}",
+                            level="warning",
+                            source="upload",
+                        )
+
+                if not skip_browser and not server.done_event.is_set():
+                    self._browser.run_upload(
+                        server,
+                        safe_url,
+                        delay_ms=self._paste_delay_ms,
+                        status_cb=lambda m: self._log(m, source="upload"),
+                        login_prompt_cb=login_prompt,
+                    )
                 err = server.error_message
                 if server.stopped_by_user and not err:
                     err = "Upload stopped."

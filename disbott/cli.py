@@ -31,6 +31,7 @@ from .logging_utils import configure_logging
 from .models import IndexManifest
 from .preflight import run_preflight_checks
 from .retrieval import retrieve_and_restore
+from .scan import sync_archive_with_discord
 from .staging import cleanup_verified_staging, prepare_and_stage, verify_staging_against_index
 from .uploader import LocalUploadServer, resolve_staging_manifest
 
@@ -214,6 +215,22 @@ def _run_paste_upload(
     port = server.start()
 
     try:
+        if config is not None and config.discord_bot_token and config.discord_channel_id and resolved_bot_data is not None:
+            try:
+                sync_res = sync_archive_with_discord(
+                    manifest,
+                    token=config.discord_bot_token,
+                    channel_id=config.discord_channel_id,
+                    guild_id=config.discord_guild_id,
+                    state_file=resolved_bot_data / "tracker_state.json",
+                    status_cb=lambda msg: _CONSOLE.print(f"[cyan]•[/cyan] {msg}"),
+                )
+                server.staging_live_override = sync_res.staging_live
+                _CONSOLE.print(
+                    f"[cyan]•[/cyan] Live Discord check: {len(sync_res.confirmed_filenames)}/{manifest.total_chunks} chunk(s) already live."
+                )
+            except Exception as exc:
+                _CONSOLE.print(f"[yellow]Live Discord check warning: {exc}[/yellow]")
         target_url = config.resolved_discord_url() if config else ""
         if not manual_console and target_url:
             safe_url = validate_discord_channel_url(target_url)
