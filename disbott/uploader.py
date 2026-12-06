@@ -379,6 +379,73 @@ def generate_discord_paste_script(
     return null;
   }}
 
+  function parseSizeUnit(val, unit) {{
+    const n = parseFloat(val);
+    if (!Number.isFinite(n)) return 0;
+    const u = String(unit || '').toLowerCase();
+    if (u === 'b') return n;
+    if (u === 'kb') return n * 1e3;
+    if (u === 'kib') return n * 1024;
+    if (u === 'mb') return n * 1e6;
+    if (u === 'mib') return n * 1024 * 1024;
+    if (u === 'gb') return n * 1e9;
+    if (u === 'gib') return n * 1024 * 1024 * 1024;
+    return n;
+  }}
+
+  function readMessageUploadPercent(msgEl, filename = '') {{
+    if (!msgEl) return null;
+    const pbNodes = typeof msgEl.querySelectorAll === 'function'
+      ? Array.from(msgEl.querySelectorAll('[role="progressbar"], [aria-valuenow], [class*="progressBar" i]'))
+      : (typeof msgEl.querySelector === 'function'
+        ? [msgEl.querySelector('[role="progressbar"], [aria-valuenow], [class*="progressBar" i]')].filter(Boolean)
+        : []);
+    for (const node of pbNodes) {{
+      if (node && typeof node.getAttribute === 'function') {{
+        const rawNow = node.getAttribute('aria-valuenow');
+        if (rawNow !== null && rawNow !== '') {{
+          const now = parseFloat(rawNow);
+          const min = parseFloat(node.getAttribute('aria-valuemin') || '0');
+          const max = parseFloat(node.getAttribute('aria-valuemax') || '100');
+          if (Number.isFinite(now) && Number.isFinite(min) && Number.isFinite(max) && max > min) {{
+            return Math.max(0, Math.min(100, ((now - min) / (max - min)) * 100));
+          }}
+        }}
+      }}
+      const w = node && node.style && node.style.width ? String(node.style.width) : '';
+      const wm = w.match(/^(\\d+(?:\\.\\d+)?)%$/);
+      if (wm) {{
+        const pct = parseFloat(wm[1]);
+        if (Number.isFinite(pct)) return Math.max(0, Math.min(100, pct));
+      }}
+      if (node && typeof node.querySelector === 'function') {{
+        const inner = node.querySelector('[style*="width"]');
+        const iw = inner && inner.style && inner.style.width ? String(inner.style.width) : '';
+        const iwm = iw.match(/^(\\d+(?:\\.\\d+)?)%$/);
+        if (iwm) {{
+          const pct = parseFloat(iwm[1]);
+          if (Number.isFinite(pct)) return Math.max(0, Math.min(100, pct));
+        }}
+      }}
+    }}
+    let txt = msgEl.innerText || msgEl.textContent || '';
+    if (filename) {{
+      txt = txt.split(filename).join('').split(filename.replace(/\\s+/g, '_')).join('');
+    }}
+    const pctMatch = txt.match(/(\\d+(?:\\.\\d+)?)\\s*%/);
+    if (pctMatch) {{
+      const pct = parseFloat(pctMatch[1]);
+      if (Number.isFinite(pct) && pct >= 0 && pct <= 100) return pct;
+    }}
+    const ratioMatch = txt.match(/(\\d+(?:\\.\\d+)?)\\s*(B|Ki?B|Mi?B|Gi?B)\\s*(?:of|\\/)\\s*(\\d+(?:\\.\\d+)?)\\s*(B|Ki?B|Mi?B|Gi?B)/i);
+    if (ratioMatch) {{
+      const done = parseSizeUnit(ratioMatch[1], ratioMatch[2]);
+      const tot = parseSizeUnit(ratioMatch[3], ratioMatch[4]);
+      if (tot > 0) return Math.max(0, Math.min(100, (done / tot) * 100));
+    }}
+    return null;
+  }}
+
   function isMessageStillUploading(msgEl) {{
     if (!msgEl) return false;
     if (msgEl.querySelector('[role="progressbar"], [aria-valuenow], [class*="progressBar" i], [class*="uploading" i]')) {{
@@ -716,9 +783,39 @@ def generate_discord_paste_script(
                 err.httpStatus = fileRes.status;
                 throw err;
               }}
-              let blob = await fileRes.blob();
-              file = new File([blob], meta.name, {{ type: meta.mime || 'application/octet-stream' }});
-              blob = null;
+              if (fileRes.body && typeof fileRes.body.getReader === 'function') {{
+                const reader = fileRes.body.getReader();
+                const parts = [];
+                let received = 0;
+                const totalBytes = Number(meta.size || (fileRes.headers && typeof fileRes.headers.get === 'function' ? fileRes.headers.get('Content-Length') : 0) || 0);
+                let lastFetchReportAt = 0;
+                let lastFetchPct = 0;
+                while (!stopped) {{
+                  const {{ done, value }} = await reader.read();
+                  if (done) break;
+                  if (value) {{
+                    parts.push(value);
+                    received += value.byteLength ?? value.length ?? 0;
+                    if (totalBytes > 0) {{
+                      const fetchPct = Math.max(1, Math.min(14, Math.round((received / totalBytes) * 14)));
+                      const now = Date.now();
+                      if (fetchPct >= lastFetchPct + 2 || now - lastFetchReportAt >= 500) {{
+                        lastFetchPct = fetchPct;
+                        lastFetchReportAt = now;
+                        const rawPct = Math.min(100, Math.round((received / totalBytes) * 100));
+                        setHud(null, meta.name, `Fetching file (${{rawPct}}%)...`);
+                        await report({{ event: 'file_progress', filename: meta.name, index: i + 1, total: queue.length, percent: fetchPct }});
+                      }}
+                    }}
+                  }}
+                }}
+                if (stopped) return;
+                file = new File(parts, meta.name, {{ type: meta.mime || 'application/octet-stream' }});
+              }} else {{
+                let blob = await fileRes.blob();
+                file = new File([blob], meta.name, {{ type: meta.mime || 'application/octet-stream' }});
+                blob = null;
+              }}
             }} else {{
               const totalSize = Number(meta.size || 0);
               const totalSlices = Math.ceil(totalSize / SLICE_BYTES);
@@ -844,6 +941,8 @@ def generate_discord_paste_script(
     let uploadConfirmed = false;
     let botConfirmed = false;
     let botActive = Boolean(manifest.bot_active);
+    let lastUploadPct = 15;
+    let lastUploadReportAt = 0;
     const minDomSettleMs = 1500;
     while (Date.now() - uploadStart < 2700000 && !stopped) {{
       const modalErr = detectDiscordError();
@@ -856,6 +955,19 @@ def generate_discord_paste_script(
       const msgEl = findMessageForFile(meta.name, beforeIds);
       const domElapsed = Date.now() - uploadStart;
       const domFinished = Boolean(msgEl && !isMessageStillUploading(msgEl));
+      if (!domFinished && msgEl) {{
+        const domPct = readMessageUploadPercent(msgEl, meta.name);
+        if (domPct !== null) {{
+          const mappedPct = Math.round((15 + domPct * 0.83) * 10) / 10;
+          const now = Date.now();
+          if (mappedPct > lastUploadPct && (mappedPct - lastUploadPct >= 1 || now - lastUploadReportAt >= 500)) {{
+            lastUploadPct = mappedPct;
+            lastUploadReportAt = now;
+            setHud(null, meta.name, `Uploading to Discord servers (${{Math.round(domPct)}}%)...`);
+            await report({{ event: 'file_progress', filename: meta.name, index: i + 1, total: queue.length, percent: mappedPct }});
+          }}
+        }}
+      }}
       if (domFinished) {{
         const failedTxt = (msgEl.innerText || msgEl.textContent || '');
         if (/upload failed|retry upload/i.test(failedTxt)) {{
@@ -863,6 +975,11 @@ def generate_discord_paste_script(
           setHud(null, meta.name, msg);
           await report({{ event: 'error', filename: meta.name, index: i + 1, total: queue.length, message: msg }});
           return;
+        }}
+        if (botActive && !botConfirmed && lastUploadPct < 99) {{
+          lastUploadPct = 99;
+          setHud(null, meta.name, 'Waiting for tracker bot confirmation...');
+          await report({{ event: 'file_progress', filename: meta.name, index: i + 1, total: queue.length, percent: 99 }});
         }}
       }}
 
@@ -965,6 +1082,7 @@ class LocalUploadServer:
         status_cb: Callable[[str], None] | None = None,
         progress_cb: Callable[[float], None] | None = None,
         event_cb: Callable[[str, str, int, int], None] | None = None,
+        chunk_progress_cb: Callable[[str, float], None] | None = None,
         bot_active_fn: Callable[[], bool] | None = None,
         staging_live_override: bool | None = None,
     ) -> None:
@@ -976,12 +1094,18 @@ class LocalUploadServer:
         self.auto_shutdown_on_done = auto_shutdown_on_done
         self.files = collect_upload_files(manifest, manifest_path)
         self._file_map: dict[str, Path] = {p.name: p for p in self.files}
+        self._file_sizes: dict[str, int] = {
+            p.name: max(1, p.stat().st_size if p.is_file() else 0)
+            for p in self.files
+        }
+        self._file_progress: dict[str, float] = {p.name: 0.0 for p in self.files}
         self.token = secrets.token_urlsafe(16)
         register_secret(self.token)
         self.status_cb = status_cb
         self.progress_cb = progress_cb
         # Structured per-file events (event, filename, index, total) for UIs that show each chunk.
         self.event_cb = event_cb
+        self.chunk_progress_cb = chunk_progress_cb
         self.bot_active_fn = bot_active_fn
         self.staging_live_override = staging_live_override
         self.manifest_fetched: bool = False
@@ -1014,6 +1138,17 @@ class LocalUploadServer:
     def _emit_progress(self, pct: float) -> None:
         if self.progress_cb:
             self.progress_cb(max(0.0, min(100.0, pct)))
+
+    def _recompute_overall_progress(self) -> float:
+        """Compute overall upload percentage weighted by byte size across all staged files."""
+        total_bytes = sum(self._file_sizes.values())
+        if total_bytes <= 0:
+            return 0.0
+        done_bytes = sum(
+            self._file_sizes[name] * self._file_progress.get(name, 0.0)
+            for name in self._file_sizes
+        )
+        return max(0.0, min(100.0, (done_bytes / total_bytes) * 100.0))
 
     @staticmethod
     def _discord_norm(name: str) -> str:
@@ -1194,15 +1329,19 @@ class LocalUploadServer:
                             if is_staging
                             else (fpath.name in confirmed_names or fnorm in norm_confirmed)
                         )
+                        is_done = bool(already_up and parent.skip_uploaded)
+                        if is_done:
+                            parent._file_progress[fpath.name] = 1.0
                         items.append(
                             {
                                 "name": fpath.name,
                                 "size": fpath.stat().st_size,
                                 "mime": mime or "application/octet-stream",
-                                "already_uploaded": bool(already_up and parent.skip_uploaded),
+                                "already_uploaded": is_done,
                                 "message_url": msg_urls.get(fpath.name) or norm_urls.get(fnorm, ""),
                             }
                         )
+                    parent._emit_progress(parent._recompute_overall_progress())
                     has_thread = bool((staging_live or confirmed_names) and guild_id and thread_id)
                     resume_url = (
                         f"https://discord.com/channels/{guild_id}/{thread_id}"
@@ -1357,20 +1496,47 @@ class LocalUploadServer:
 
                 if event == "start":
                     parent._emit_status(f"Discord paste uploader connected ({msg or f'{total} file(s)'}).")
-                    parent._emit_progress(0.0)
+                    parent._emit_progress(parent._recompute_overall_progress())
                 elif event == "file_start":
+                    if filename in parent._file_progress:
+                        parent._file_progress[filename] = max(parent._file_progress[filename], 0.01)
+                        parent._emit_progress(parent._recompute_overall_progress())
                     parent._emit_status(f"Fetching ({idx}/{total}): {filename}...")
                 elif event == "file_pasted":
                     parent.last_progress_at = time.monotonic()
+                    if filename in parent._file_progress:
+                        parent._file_progress[filename] = max(parent._file_progress[filename], 0.15)
+                        parent._emit_progress(parent._recompute_overall_progress())
                     parent._emit_status(f"Pasted into Discord ({idx}/{total}): {filename}")
                 elif event == "file_uploading":
                     parent.last_progress_at = time.monotonic()
+                    if filename in parent._file_progress:
+                        parent._file_progress[filename] = max(parent._file_progress[filename], 0.15)
+                        parent._emit_progress(parent._recompute_overall_progress())
                     parent._emit_status(f"Uploading to Discord servers ({idx}/{total}): {filename}...")
+                elif event == "file_progress":
+                    parent.last_progress_at = time.monotonic()
+                    try:
+                        pct_val = max(0.0, min(99.0, float(data.get("percent", 0) or 0)))
+                    except (TypeError, ValueError):
+                        pct_val = 0.0
+                    if filename in parent._file_progress:
+                        parent._file_progress[filename] = max(
+                            parent._file_progress[filename],
+                            pct_val / 100.0,
+                        )
+                        parent._emit_progress(parent._recompute_overall_progress())
+                    if parent.chunk_progress_cb is not None and filename:
+                        try:
+                            parent.chunk_progress_cb(filename, pct_val)
+                        except Exception:
+                            _LOG.exception("Upload chunk progress callback failed")
                 elif event == "file_sent":
                     parent.last_progress_at = time.monotonic()
+                    if filename in parent._file_progress:
+                        parent._file_progress[filename] = 1.0
                     parent._emit_status(f"Verified sent ({idx}/{total}): {filename}")
-                    if total > 0:
-                        parent._emit_progress((idx / total) * 100.0)
+                    parent._emit_progress(parent._recompute_overall_progress())
                 elif event == "paused":
                     parent._emit_status("Discord paste uploader paused in browser HUD.")
                 elif event == "resumed":
@@ -1386,6 +1552,8 @@ class LocalUploadServer:
                     parent.done_event.set()
                     parent._schedule_completion_shutdown()
                 elif event == "done":
+                    for fname in parent._file_progress:
+                        parent._file_progress[fname] = 1.0
                     parent._emit_progress(100.0)
                     parent._emit_status(msg or f"All {total} staged file(s) uploaded and verified!")
                     parent.done_event.set()

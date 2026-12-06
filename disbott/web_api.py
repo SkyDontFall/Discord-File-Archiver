@@ -849,7 +849,9 @@ class DisbottWebApi:
             elif reset_missing and c.state != "uploading":
                 c.state, c.progress = "staged", 0.0
         total = len(self._chunks)
-        self._upload_progress = (confirmed_cnt / total * 100.0) if total > 0 else 0.0
+        total_bytes = sum(max(1, c.size) for c in self._chunks.values())
+        confirmed_bytes = sum(max(1, c.size) for c in self._chunks.values() if c.state == "confirmed")
+        self._upload_progress = (confirmed_bytes / total_bytes * 100.0) if total_bytes > 0 else 0.0
         return confirmed_cnt, total
 
     def _load_manifest(self, manifest: StagingManifest, manifest_path: Path) -> None:
@@ -978,14 +980,24 @@ class DisbottWebApi:
         if chunk is None:
             return
         state_map = {
-            "file_start": ("uploading", 5.0),
-            "file_pasted": ("uploading", 35.0),
-            "file_uploading": ("uploading", 65.0),
+            "file_start": ("uploading", 1.0),
+            "file_pasted": ("uploading", 15.0),
+            "file_uploading": ("uploading", 15.0),
             "file_sent": ("confirmed", 100.0),
         }
         if event in state_map:
-            chunk.state, chunk.progress = state_map[event]
+            new_state, min_prog = state_map[event]
+            chunk.state = new_state
+            chunk.progress = 100.0 if new_state == "confirmed" else max(chunk.progress, min_prog)
             self._push("backup")
+
+    def _on_upload_chunk_progress(self, filename: str, pct: float) -> None:
+        chunk = self._chunks.get(filename)
+        if chunk is None or chunk.state == "confirmed":
+            return
+        chunk.state = "uploading"
+        chunk.progress = max(chunk.progress, min(99.0, max(0.0, float(pct))))
+        self._push("backup")
 
     @_requires_unlock
     def start_upload(self, *, skip_uploaded: bool | None = None) -> Result:
@@ -1015,15 +1027,20 @@ class DisbottWebApi:
             status_cb=lambda m: self._log(m, source="upload"),
             progress_cb=on_progress,
             event_cb=self._on_upload_event,
+            chunk_progress_cb=self._on_upload_chunk_progress,
             bot_active_fn=lambda: self._bot.state == "RUNNING",
         )
         port = server.start()
         self._server = server
         self._busy = True
-        self._upload_progress = 0.0
         for c in self._chunks.values():
             if not effective_skip or c.state != "confirmed":
                 c.state, c.progress = "staged", 0.0
+        total_bytes = sum(max(1, c.size) for c in self._chunks.values())
+        confirmed_bytes = sum(max(1, c.size) for c in self._chunks.values() if c.state == "confirmed")
+        self._upload_progress = (
+            (confirmed_bytes / total_bytes * 100.0) if (effective_skip and total_bytes > 0) else 0.0
+        )
         self._log(
             f"Uploading {manifest.archive_filename} through Discord Web…",
             source="upload",
@@ -1619,16 +1636,10 @@ class DisbottWebApi:
         self._restore_label = "Refreshing Discord links"
         self._push("restore")
 
-        def on_chunk(i: int, total: int, filename: str) -> None:
-            self._restore_phase = "download"
-            self._restore_progress = (i - 1) / max(1, total) * 70
-            self._restore_label = f"Downloading {filename} ({i}/{total})"
-            self._push("restore")
-
-        def on_extract(pct: int) -> None:
-            self._restore_phase = "extract"
-            self._restore_progress = 70 + pct * 0.3
-            self._restore_label = "Decrypting and extracting"
+        def on_overall(phase: str, pct: float, label: str) -> None:
+            self._restore_phase = phase  # type: ignore[assignment]
+            self._restore_progress = pct
+            self._restore_label = label
             self._push("restore")
 
         def work() -> None:
@@ -1639,8 +1650,7 @@ class DisbottWebApi:
                     output_dir=out_dir,
                     bw_client=bw,
                     status_cb=lambda m: self._log(m, source="restore"),
-                    chunk_progress_cb=on_chunk,
-                    extract_progress_cb=on_extract,
+                    overall_progress_cb=on_overall,
                 )
             except BaseException:
                 self._restore_busy = False

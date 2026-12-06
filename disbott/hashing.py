@@ -32,32 +32,58 @@ def compute_sha256(
     return digest.hexdigest()
 
 
-def compute_directory_sha256(dir_path: Path) -> str:
+def compute_directory_sha256(
+    dir_path: Path,
+    *,
+    progress_cb: Callable[[int, int], None] | None = None,
+    total_bytes: int | None = None,
+) -> str:
     """Compute a deterministic SHA-256 digest across all files in a directory tree."""
     digest = hashlib.sha256()
     files = sorted(
         (entry for entry in dir_path.rglob("*") if entry.is_file()),
         key=lambda p: p.relative_to(dir_path).as_posix(),
     )
-    for entry in files:
+    sizes = [entry.stat().st_size for entry in files]
+    overall_total = total_bytes if total_bytes is not None else sum(sizes)
+    completed = 0
+    for entry, size in zip(files, sizes):
         rel = entry.relative_to(dir_path).as_posix()
-        size = entry.stat().st_size
-        file_hash = compute_sha256(entry)
+        file_cb = (
+            (lambda done, _ftot, base=completed, tot=overall_total: progress_cb(min(base + done, tot), tot))
+            if progress_cb is not None and overall_total > 0
+            else None
+        )
+        file_hash = compute_sha256(entry, progress_cb=file_cb)
+        completed += size
         digest.update(f"{rel}\0{size}\0{file_hash}\n".encode("utf-8"))
+    if progress_cb is not None:
+        progress_cb(overall_total, overall_total)
     return digest.hexdigest()
 
 
-def compute_sources_sha256(paths: Sequence[Path]) -> str:
+def compute_sources_sha256(
+    paths: Sequence[Path],
+    *,
+    progress_cb: Callable[[int, int], None] | None = None,
+    total_bytes: int | None = None,
+) -> str:
     """Compute a deterministic SHA-256 digest across one or more files/directories."""
     if len(paths) == 1:
         p = paths[0]
-        return compute_directory_sha256(p) if p.is_dir() else compute_sha256(p)
+        if p.is_dir():
+            return compute_directory_sha256(p, progress_cb=progress_cb, total_bytes=total_bytes)
+        res = compute_sha256(p, progress_cb=progress_cb)
+        if progress_cb is not None:
+            sz = total_bytes if total_bytes is not None else p.stat().st_size
+            progress_cb(sz, sz)
+        return res
+
     digest = hashlib.sha256()
+    entries: list[tuple[str, Path, int]] = []
     for root in sorted(paths, key=lambda p: p.name):
         if root.is_file():
-            size = root.stat().st_size
-            file_hash = compute_sha256(root)
-            digest.update(f"{root.name}\0{size}\0{file_hash}\n".encode("utf-8"))
+            entries.append((root.name, root, root.stat().st_size))
         else:
             files = sorted(
                 (entry for entry in root.rglob("*") if entry.is_file()),
@@ -65,9 +91,21 @@ def compute_sources_sha256(paths: Sequence[Path]) -> str:
             )
             for entry in files:
                 rel = entry.relative_to(root).as_posix()
-                size = entry.stat().st_size
-                file_hash = compute_sha256(entry)
-                digest.update(f"{root.name}/{rel}\0{size}\0{file_hash}\n".encode("utf-8"))
+                entries.append((f"{root.name}/{rel}", entry, entry.stat().st_size))
+
+    overall_total = total_bytes if total_bytes is not None else sum(sz for _, _, sz in entries)
+    completed = 0
+    for label, entry, size in entries:
+        file_cb = (
+            (lambda done, _ftot, base=completed, tot=overall_total: progress_cb(min(base + done, tot), tot))
+            if progress_cb is not None and overall_total > 0
+            else None
+        )
+        file_hash = compute_sha256(entry, progress_cb=file_cb)
+        completed += size
+        digest.update(f"{label}\0{size}\0{file_hash}\n".encode("utf-8"))
+    if progress_cb is not None:
+        progress_cb(overall_total, overall_total)
     return digest.hexdigest()
 
 

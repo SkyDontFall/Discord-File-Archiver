@@ -159,11 +159,13 @@ def test_js_paste_script_dom_lifecycle_waits_for_real_upload_completion(tmp_path
     # Mark chunk 001 uploaded so resume skips 001 + .staging.json and sends only 002 (or test 2 files)
     # Leave all 3 files pending to verify sequential completion waiting across multiple files!
     events: list[str] = []
+    chunk_pcts: list[tuple[str, float]] = []
     server = LocalUploadServer(
         manifest,
         manifest_path,
         skip_uploaded=False,
         status_cb=events.append,
+        chunk_progress_cb=lambda fn, pct: chunk_pcts.append((fn, pct)),
     )
     server.start()
     try:
@@ -185,6 +187,7 @@ def test_js_paste_script_dom_lifecycle_waits_for_real_upload_completion(tmp_path
         assert server.done_event.wait(timeout=2)
         assert server.error_message is None
         assert any("Verified sent (3/3): demo.7z.002" in e for e in events)
+        assert any(fn == "demo.7z.002" and 15.0 < pct < 100.0 for fn, pct in chunk_pcts)
     finally:
         server.stop()
 
@@ -228,6 +231,87 @@ def test_js_paste_script_detects_discord_size_error_modal_and_hud_stop(tmp_path:
         assert server2.stopped_by_user is True
     finally:
         server2.stop()
+
+
+def test_local_upload_server_byte_weighted_and_live_file_progress(tmp_path: Path) -> None:
+    staging_dir = tmp_path / "staging" / "BigOne"
+    staging_dir.mkdir(parents=True)
+    c1 = staging_dir / "BigOne.7z.001"
+    c2 = staging_dir / "BigOne.7z.002"
+    c1.write_bytes(b"a" * 10000)
+    c2.write_bytes(b"b" * 10000)
+    manifest = StagingManifest(
+        archive_name="BigOne",
+        archive_filename="BigOne.7z",
+        original_name="big.bin",
+        original_size=20000,
+        original_sha256="a" * 64,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=2,
+        bitwarden_item_name="BigOne.7z",
+        bitwarden_item_id="bw-big",
+        staging_dir=str(staging_dir),
+        chunks=[
+            StagingChunk(1, c1.name, 10000, "1" * 64),
+            StagingChunk(2, c2.name, 10000, "2" * 64),
+        ],
+    )
+    mpath = staging_dir / "BigOne.staging.json"
+    manifest.save(mpath)
+
+    bot_data = tmp_path / "bot_data"
+    store = ArchiveTrackerStore(bot_data / "tracker_state.json")
+    store.register_staging_manifest(manifest, guild_id="1", channel_id="2")
+    store.record_uploaded_attachment(
+        filename=c1.name,
+        size=10000,
+        message_id="m1",
+        channel_id="2",
+        guild_id="1",
+        attachment_url="https://cdn.example/1",
+    )
+
+    overall: list[float] = []
+    per_chunk: list[tuple[str, float]] = []
+    server = LocalUploadServer(
+        manifest,
+        mpath,
+        bot_data_dir=bot_data,
+        skip_uploaded=True,
+        progress_cb=overall.append,
+        chunk_progress_cb=lambda fn, pct: per_chunk.append((fn, pct)),
+    )
+    port = server.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        hdrs = {"Origin": "https://discord.com"}
+        # Fetching manifest initializes already_uploaded chunks (~50%) instead of 0%
+        assert requests.get(f"{base}/manifest", params={"token": server.token}, headers=hdrs, timeout=5).status_code == 200
+        assert overall and 45.0 <= overall[-1] <= 55.0
+
+        # 'start' preserves already-uploaded progress instead of resetting to 0%
+        requests.post(
+            f"{base}/status",
+            params={"token": server.token},
+            headers=hdrs,
+            json={"event": "start", "total": 1},
+            timeout=5,
+        )
+        assert overall[-1] >= 45.0
+
+        # Live file_progress advances both chunk and overall progress smoothly
+        requests.post(
+            f"{base}/status",
+            params={"token": server.token},
+            headers=hdrs,
+            json={"event": "file_progress", "filename": c2.name, "index": 1, "total": 1, "percent": 50},
+            timeout=5,
+        )
+        assert per_chunk[-1] == (c2.name, 50.0)
+        assert 70.0 <= overall[-1] <= 80.0
+    finally:
+        server.stop()
 
 
 @pytest.mark.skipif(_NODE is None, reason="Node.js is not installed")

@@ -452,3 +452,126 @@ def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: 
     removed = cleanup_verified_staging(index, staging_root)
     assert removed == job_dir.resolve()
     assert not job_dir.exists()
+
+
+def test_staging_and_restore_progress_callbacks_cover_all_phases(tmp_path: Path) -> None:
+    from disbott.hashing import compute_sources_sha256
+    from disbott.sevenzip import _PROGRESS_RE
+
+    # 1. 7z progress regex must ignore '%' inside filenames
+    assert _PROGRESS_RE.findall("\r    \r 42% 1 + 100%test.bin") == ["42"]
+
+    # 2. Directory SHA-256 reports intermediate byte progress
+    src_dir = tmp_path / "src_folder"
+    src_dir.mkdir()
+    (src_dir / "a.bin").write_bytes(b"a" * 4000)
+    (src_dir / "b.bin").write_bytes(b"b" * 6000)
+    hash_updates: list[tuple[int, int]] = []
+    compute_sources_sha256([src_dir], progress_cb=lambda d, t: hash_updates.append((d, t)))
+    assert (4000, 10000) in hash_updates
+    assert hash_updates[-1] == (10000, 10000)
+
+    # 3. prepare_and_stage emits progress across hashing, 7z create, 7z test, and chunk hashing
+    class _StubSz:
+        def create_split_archive(self, *, archive_base_path: Path, progress_cb=None, **_kw):
+            archive_base_path.parent.mkdir(parents=True, exist_ok=True)
+            if progress_cb:
+                progress_cb(0)
+                progress_cb(50)
+                progress_cb(100)
+            v1 = Path(f"{archive_base_path}.001")
+            v1.write_bytes(b"stub-encrypted-volume-data")
+            return [v1]
+
+        def test_archive(self, _vol, _pw, progress_cb=None):
+            if progress_cb:
+                progress_cb(50)
+                progress_cb(100)
+
+        def extract_archive(self, _vol, output_dir: Path, _pw, progress_cb=None):
+            output_dir.mkdir(parents=True, exist_ok=True)
+            (output_dir / "src_folder").mkdir(exist_ok=True)
+            if progress_cb:
+                progress_cb(50)
+                progress_cb(100)
+
+    cfg = AppConfig(base_dir=tmp_path)
+    bw = FakeBitwarden()
+    stage_pcts: list[int] = []
+    manifest, _mpath = prepare_and_stage(
+        src_dir,
+        cfg,
+        bw_client=bw,  # type: ignore[arg-type]
+        sz_client=_StubSz(),  # type: ignore[arg-type]
+        progress_cb=stage_pcts.append,
+    )
+    assert stage_pcts == sorted(stage_pcts)
+    assert any(0 < p <= 15 for p in stage_pcts)
+    assert any(17 <= p <= 68 for p in stage_pcts)
+    assert any(68 < p <= 84 for p in stage_pcts)
+    assert any(84 < p <= 99 for p in stage_pcts)
+    assert stage_pcts[-1] == 100
+
+    # 4. retrieve_and_restore reports smooth byte-level download progress even on a 1-chunk archive
+    chunk_bytes = (Path(manifest.staging_dir) / manifest.chunks[0].filename).read_bytes()
+    chunk_sha = manifest.chunks[0].sha256
+
+    class _StreamHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(chunk_bytes)))
+            self.end_headers()
+            self.wfile.write(chunk_bytes)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _StreamHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        idx_path = tmp_path / "one.index.json"
+        IndexManifest(
+            archive_name=manifest.archive_name,
+            archive_filename=manifest.archive_filename,
+            original_name=manifest.original_name,
+            original_size=manifest.original_size,
+            chunk_size_mb=950,
+            total_chunks=1,
+            bitwarden_item_name=manifest.bitwarden_item_name,
+            bitwarden_item_id=manifest.bitwarden_item_id,
+            verified_complete=True,
+            guild_id="1",
+            channel_id="2",
+            chunks=[
+                IndexChunk(
+                    1,
+                    manifest.chunks[0].filename,
+                    len(chunk_bytes),
+                    "10",
+                    "2",
+                    "1",
+                    "https://discord.com/channels/1/2/10",
+                    f"http://127.0.0.1:{port}/chunk.001",
+                    sha256=chunk_sha,
+                )
+            ],
+        ).save(idx_path)
+
+        restore_events: list[tuple[str, float, str]] = []
+        retrieve_and_restore(
+            idx_path,
+            cfg,
+            bw_client=bw,  # type: ignore[arg-type]
+            sz_client=_StubSz(),  # type: ignore[arg-type]
+            overall_progress_cb=lambda ph, pct, lbl: restore_events.append((ph, pct, lbl)),
+        )
+        phases = [ph for ph, _p, _l in restore_events]
+        pcts = [p for _ph, p, _l in restore_events]
+        assert "links" in phases and "download" in phases and "extract" in phases
+        assert pcts == sorted(pcts)
+        assert any(ph == "download" and p > 5.0 for ph, p, _l in restore_events)
+        assert restore_events[-1][:2] == ("done", 100.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
