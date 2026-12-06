@@ -393,13 +393,48 @@ def generate_discord_paste_script(
     return n;
   }}
 
+  function hasCompletedAttachmentLink(msgEl) {{
+    if (!msgEl) return false;
+    const links = typeof msgEl.querySelectorAll === 'function'
+      ? Array.from(msgEl.querySelectorAll('a[href]'))
+      : (typeof msgEl.querySelector === 'function'
+        ? [msgEl.querySelector('a[href*="cdn.discord"], a[href*="media.discord"], a[href*="/attachments/"]')].filter(Boolean)
+        : []);
+    return links.some((a) => {{
+      const href = String((a && (a.href || (typeof a.getAttribute === 'function' && a.getAttribute('href')))) || '');
+      return /cdn\\.discord|media\\.discord|\\/attachments\\//i.test(href);
+    }});
+  }}
+
+  function parseTransformPercent(transformStr) {{
+    if (!transformStr) return null;
+    const t = String(transformStr);
+    const tx = t.match(/translate(?:3d|X)\\(\\s*(-?\\d+(?:\\.\\d+)?)%/i);
+    if (tx) {{
+      const offset = parseFloat(tx[1]);
+      if (Number.isFinite(offset) && offset <= 0 && offset >= -100) {{
+        return Math.max(0, Math.min(100, 100 + offset));
+      }}
+    }}
+    const sx = t.match(/scale(?:3d|X)\\(\\s*(\\d+(?:\\.\\d+)?)/i);
+    if (sx) {{
+      const factor = parseFloat(sx[1]);
+      if (Number.isFinite(factor) && factor >= 0 && factor <= 1.01) {{
+        return Math.max(0, Math.min(100, factor * 100));
+      }}
+    }}
+    return null;
+  }}
+
   function readMessageUploadPercent(msgEl, filename = '') {{
     if (!msgEl) return null;
     const pbNodes = typeof msgEl.querySelectorAll === 'function'
-      ? Array.from(msgEl.querySelectorAll('[role="progressbar"], [aria-valuenow], [class*="progressBar" i]'))
+      ? Array.from(msgEl.querySelectorAll('[role="progressbar"], [aria-valuenow], [class*="progress" i]'))
       : (typeof msgEl.querySelector === 'function'
-        ? [msgEl.querySelector('[role="progressbar"], [aria-valuenow], [class*="progressBar" i]')].filter(Boolean)
+        ? [msgEl.querySelector('[role="progressbar"], [aria-valuenow], [class*="progress" i]')].filter(Boolean)
         : []);
+
+    // 1. Prefer explicit aria-valuenow attributes
     for (const node of pbNodes) {{
       if (node && typeof node.getAttribute === 'function') {{
         const rawNow = node.getAttribute('aria-valuenow');
@@ -412,22 +447,54 @@ def generate_discord_paste_script(
           }}
         }}
       }}
-      const w = node && node.style && node.style.width ? String(node.style.width) : '';
+    }}
+
+    // 2. Measure actual rendered fill/track pixel ratio (works for width, scaleX, translateX, or CSS vars)
+    const checkTrackFill = (trEl, fillEl) => {{
+      if (!trEl || !fillEl || typeof trEl.getBoundingClientRect !== 'function' || typeof fillEl.getBoundingClientRect !== 'function') return null;
+      const tr = trEl.getBoundingClientRect();
+      if (!tr || tr.width < 40 || tr.height <= 0 || tr.height > 28) return null;
+      const cr = fillEl.getBoundingClientRect();
+      if (!cr || cr.height <= 0 || cr.height > tr.height + 4) return null;
+      const visW = Math.max(0, Math.min(cr.right, tr.right) - Math.max(cr.left, tr.left));
+      if (visW <= tr.width + 1 && (cr.width < tr.width - 1 || cr.left < tr.left - 1 || cr.right < tr.right - 1)) {{
+        return Math.max(0, Math.min(100, (visW / tr.width) * 100));
+      }}
+      return null;
+    }};
+    for (const node of pbNodes) {{
+      if (node && node.children && node.children.length > 0) {{
+        for (const child of Array.from(node.children)) {{
+          const ratio = checkTrackFill(node, child);
+          if (ratio !== null) return ratio;
+        }}
+      }}
+      if (node && node.parentElement) {{
+        const ratio = checkTrackFill(node.parentElement, node);
+        if (ratio !== null) return ratio;
+      }}
+    }}
+
+    // 3. Inspect inline styles on innermost progress/styled nodes first (avoid outer width:100% tracks)
+    const styledNodes = typeof msgEl.querySelectorAll === 'function'
+      ? Array.from(msgEl.querySelectorAll('[role="progressbar"], [class*="progress" i], [style*="width" i], [style*="transform" i]'))
+      : pbNodes;
+    for (let idx = styledNodes.length - 1; idx >= 0; idx -= 1) {{
+      const node = styledNodes[idx];
+      if (!node || !node.style) continue;
+      const tPct = parseTransformPercent(node.style.transform);
+      if (tPct !== null) return tPct;
+      const w = node.style.width ? String(node.style.width) : '';
       const wm = w.match(/^(\\d+(?:\\.\\d+)?)%$/);
       if (wm) {{
         const pct = parseFloat(wm[1]);
-        if (Number.isFinite(pct)) return Math.max(0, Math.min(100, pct));
-      }}
-      if (node && typeof node.querySelector === 'function') {{
-        const inner = node.querySelector('[style*="width"]');
-        const iw = inner && inner.style && inner.style.width ? String(inner.style.width) : '';
-        const iwm = iw.match(/^(\\d+(?:\\.\\d+)?)%$/);
-        if (iwm) {{
-          const pct = parseFloat(iwm[1]);
-          if (Number.isFinite(pct)) return Math.max(0, Math.min(100, pct));
+        const hasStyledChild = typeof node.querySelector === 'function' && Boolean(node.querySelector('[style*="width" i], [style*="transform" i]'));
+        if (Number.isFinite(pct) && !(pct >= 100 && hasStyledChild)) {{
+          return Math.max(0, Math.min(100, pct));
         }}
       }}
     }}
+
     let txt = msgEl.innerText || msgEl.textContent || '';
     if (filename) {{
       txt = txt.split(filename).join('').split(filename.replace(/\\s+/g, '_')).join('');
@@ -448,14 +515,16 @@ def generate_discord_paste_script(
 
   function isMessageStillUploading(msgEl) {{
     if (!msgEl) return false;
-    if (msgEl.querySelector('[role="progressbar"], [aria-valuenow], [class*="progressBar" i], [class*="uploading" i]')) {{
+    const txt = msgEl.innerText || msgEl.textContent || '';
+    if (/upload failed|retry upload/i.test(txt)) return false;
+    if (msgEl.querySelector('[role="progressbar"], [aria-valuenow], [class*="progress" i], [class*="uploading" i]')) {{
       return true;
     }}
-    const txt = msgEl.innerText || msgEl.textContent || '';
     if (/\\b(Uploading|Sending)\\b/i.test(txt)) return true;
     if (/\\b\\d{{1,3}}%\\s*(uploaded|uploading|complete)?\\b/i.test(txt)) return true;
-    const cancelBtn = msgEl.querySelector('[aria-label*="Cancel" i], [aria-label*="Abort" i]');
+    const cancelBtn = msgEl.querySelector('[aria-label*="Cancel" i], [aria-label*="Abort" i], [aria-label*="Remove" i]');
     if (cancelBtn) return true;
+    if (!hasCompletedAttachmentLink(msgEl)) return true;
     return false;
   }}
 
@@ -797,9 +866,9 @@ def generate_discord_paste_script(
                     parts.push(value);
                     received += value.byteLength ?? value.length ?? 0;
                     if (totalBytes > 0) {{
-                      const fetchPct = Math.max(1, Math.min(14, Math.round((received / totalBytes) * 14)));
+                      const fetchPct = Math.max(1, Math.min(2, Math.round((received / totalBytes) * 2)));
                       const now = Date.now();
-                      if (fetchPct >= lastFetchPct + 2 || now - lastFetchReportAt >= 500) {{
+                      if (fetchPct > lastFetchPct || now - lastFetchReportAt >= 500) {{
                         lastFetchPct = fetchPct;
                         lastFetchReportAt = now;
                         const rawPct = Math.min(100, Math.round((received / totalBytes) * 100));
@@ -941,7 +1010,7 @@ def generate_discord_paste_script(
     let uploadConfirmed = false;
     let botConfirmed = false;
     let botActive = Boolean(manifest.bot_active);
-    let lastUploadPct = 15;
+    let lastUploadPct = 2;
     let lastUploadReportAt = 0;
     const minDomSettleMs = 1500;
     while (Date.now() - uploadStart < 2700000 && !stopped) {{
@@ -958,7 +1027,7 @@ def generate_discord_paste_script(
       if (!domFinished && msgEl) {{
         const domPct = readMessageUploadPercent(msgEl, meta.name);
         if (domPct !== null) {{
-          const mappedPct = Math.round((15 + domPct * 0.83) * 10) / 10;
+          const mappedPct = Math.min(99, Math.max(2, Math.round(domPct * 10) / 10));
           const now = Date.now();
           if (mappedPct > lastUploadPct && (mappedPct - lastUploadPct >= 1 || now - lastUploadReportAt >= 500)) {{
             lastUploadPct = mappedPct;
@@ -1505,13 +1574,13 @@ class LocalUploadServer:
                 elif event == "file_pasted":
                     parent.last_progress_at = time.monotonic()
                     if filename in parent._file_progress:
-                        parent._file_progress[filename] = max(parent._file_progress[filename], 0.15)
+                        parent._file_progress[filename] = max(parent._file_progress[filename], 0.02)
                         parent._emit_progress(parent._recompute_overall_progress())
                     parent._emit_status(f"Pasted into Discord ({idx}/{total}): {filename}")
                 elif event == "file_uploading":
                     parent.last_progress_at = time.monotonic()
                     if filename in parent._file_progress:
-                        parent._file_progress[filename] = max(parent._file_progress[filename], 0.15)
+                        parent._file_progress[filename] = max(parent._file_progress[filename], 0.02)
                         parent._emit_progress(parent._recompute_overall_progress())
                     parent._emit_status(f"Uploading to Discord servers ({idx}/{total}): {filename}...")
                 elif event == "file_progress":
