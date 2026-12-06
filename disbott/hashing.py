@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 _CHUNK_BUFFER_BYTES = 8 * 1024 * 1024  # 8 MB streaming buffer for multi-GB files
 
@@ -44,6 +44,30 @@ def compute_directory_sha256(dir_path: Path) -> str:
         size = entry.stat().st_size
         file_hash = compute_sha256(entry)
         digest.update(f"{rel}\0{size}\0{file_hash}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
+def compute_sources_sha256(paths: Sequence[Path]) -> str:
+    """Compute a deterministic SHA-256 digest across one or more files/directories."""
+    if len(paths) == 1:
+        p = paths[0]
+        return compute_directory_sha256(p) if p.is_dir() else compute_sha256(p)
+    digest = hashlib.sha256()
+    for root in sorted(paths, key=lambda p: p.name):
+        if root.is_file():
+            size = root.stat().st_size
+            file_hash = compute_sha256(root)
+            digest.update(f"{root.name}\0{size}\0{file_hash}\n".encode("utf-8"))
+        else:
+            files = sorted(
+                (entry for entry in root.rglob("*") if entry.is_file()),
+                key=lambda p: p.relative_to(root).as_posix(),
+            )
+            for entry in files:
+                rel = entry.relative_to(root).as_posix()
+                size = entry.stat().st_size
+                file_hash = compute_sha256(entry)
+                digest.update(f"{root.name}/{rel}\0{size}\0{file_hash}\n".encode("utf-8"))
     return digest.hexdigest()
 
 

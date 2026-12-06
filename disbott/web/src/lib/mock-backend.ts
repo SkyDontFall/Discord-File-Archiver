@@ -44,8 +44,8 @@ function initialState(): AppState {
       resolvedBitwarden: "C:\\Users\\you\\AppData\\Roaming\\npm\\bw.exe",
     },
     backup: {
-      sourcePath: null, sourceKind: null, sourceSizeBytes: 0, archiveName: "", privateTitle: true, step: "source", busy: false,
-      stageProgress: 0, uploadProgress: 0, chunkSizeMb: 950, chunks: [], stagingDir: null, archiveFilename: null,
+      sourcePath: null, sourceKind: null, sourceSizeBytes: 0, archiveName: "", privateTitle: true, autoUpload: false, step: "source", busy: false,
+      stageProgress: 0, stageLabel: "", uploadProgress: 0, chunkSizeMb: 950, chunks: [], stagingDir: null, archiveFilename: null,
       pending: [{ path: "staging/Music_Library/Music_Library.staging.json", name: "Music_Library", originalName: "Music Library", chunks: 2, sizeBytes: 1.4 * GB, createdAt: daysAgo(1) }],
     },
     archives,
@@ -141,6 +141,7 @@ export function createMockBackend(): Backend {
       b.busy = true
       b.step = "stage"
       b.stageProgress = 0
+      b.stageLabel = "Encrypting"
       log(`Encrypting ${b.sourcePath?.split("\\").pop()}…`, "info", "stage", `Exec: 7z a -t7z -mhe=on -v${s.settings.chunkSizeMb}m (password via stdin)`)
       push("backup")
       every(120, () => {
