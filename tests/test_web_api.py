@@ -701,3 +701,60 @@ def test_bot_confirm_matches_discord_stripped_parens_and_ignores_restart_baselin
         assert r2.json()["confirmed"] is True
     finally:
         srv.stop()
+
+
+def test_delete_archive_removes_tracker_entry(tmp_path: Path) -> None:
+    from disbott.bot.tracker import ArchiveTrackerStore
+
+    api, events, _ = _unlocked(tmp_path)
+    cfg = AppConfig.load(tmp_path)
+    api._config = cfg
+
+    store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
+    store.register_total_chunks("OldBackup_(1)", 2, guild_id="111", channel_id="222")
+    assert any(a["name"] == "OldBackup_(1)" for a in api._archives_state())
+
+    res = api.delete_archive("OldBackup_(1)")
+    assert res["ok"] is True
+    assert api._archives_state() == []
+    assert ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json").archives == {}
+
+    missing_res = api.delete_archive("DoesNotExist")
+    assert missing_res["ok"] is False
+
+
+def test_purge_archive_everywhere_deletes_discord_messages_thread_and_entry(tmp_path: Path, monkeypatch: Any) -> None:
+    from disbott.bot.tracker import ArchiveTrackerStore
+
+    api, _events, _ = _unlocked(tmp_path)
+    cfg = AppConfig.load(tmp_path)
+    cfg.discord_bot_token = "tok"
+    cfg.discord_channel_id = "222"
+    api._config = cfg
+
+    store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
+    store.register_total_chunks("PurgeMe", 2, guild_id="111", channel_id="555")
+    store.record_uploaded_attachment(
+        filename="PurgeMe.7z.001",
+        size=100,
+        message_id="9001",
+        channel_id="555",
+        guild_id="111",
+        attachment_url="https://cdn.discordapp.com/attachments/555/9001/PurgeMe.7z.001",
+    )
+
+    deleted: dict[str, Any] = {"msgs": [], "threads": []}
+    monkeypatch.setattr("disbott.web_api.DiscordRestClient.delete_message", lambda _s, c, m: deleted["msgs"].append((c, m)) or True)
+    monkeypatch.setattr("disbott.web_api.DiscordRestClient.delete_channel_or_thread", lambda _s, c: deleted["threads"].append(c) or True)
+
+    res = api.purge_archive_everywhere("PurgeMe")
+    assert res["ok"] is True
+
+    import time as _time
+    deadline = _time.time() + 5
+    while api._archives_state() and _time.time() < deadline:
+        _time.sleep(0.02)
+
+    assert deleted["msgs"] == [("555", "9001")]
+    assert deleted["threads"] == ["555"]
+    assert api._archives_state() == []

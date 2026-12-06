@@ -196,3 +196,108 @@ def test_publish_status_update_falls_back_to_plain_text_and_exports_on_403(tmp_p
     assert any(m["file"] == "DemoPerm.index.json" for m in fake_ch.sent)
     assert (bot.indexes_dir / "DemoPerm.index.json").is_file()
 
+
+def test_tracker_merges_discord_normalized_names_and_backfills_manifest(tmp_path: Path) -> None:
+    state_file = tmp_path / "tracker_state.json"
+    store = ArchiveTrackerStore(state_file)
+
+    # Chunk arrives first with Discord CDN stripping parentheses
+    res = store.record_uploaded_attachment(
+        filename="Pentum_-_Smaller_Files_Excluding_Env.7z.001",
+        size=100,
+        message_id="1001",
+        channel_id="555",
+        guild_id="111",
+        attachment_url="https://cdn.example/1",
+    )
+    assert res is not None
+    assert store.evaluate("Pentum_-_Smaller_Files_Excluding_Env").expected_total is None
+
+    # .staging.json arrives with original parentheses in archive_name
+    staging = StagingManifest(
+        archive_name="Pentum_-_Smaller_Files_(Excluding_Env)",
+        archive_filename="Pentum_-_Smaller_Files_(Excluding_Env).7z",
+        original_name="Pentum - Smaller Files (Excluding Env)",
+        original_size=90,
+        original_sha256="b" * 64,
+        is_directory=True,
+        chunk_size_mb=950,
+        total_chunks=2,
+        bitwarden_item_name="Pentum.7z",
+        bitwarden_item_id="bw-pentum",
+        staging_dir=".",
+        chunks=[
+            StagingChunk(1, "Pentum_-_Smaller_Files_(Excluding_Env).7z.001", 100, "c" * 64),
+            StagingChunk(2, "Pentum_-_Smaller_Files_(Excluding_Env).7z.002", 50, "d" * 64),
+        ],
+    )
+    outcome = store.ingest_staging_manifest(staging, guild_id="111", channel_id="555")
+    assert outcome == "registered"
+
+    # Both lookup variants resolve to the same unified entry with expected_total == 2
+    ev_norm = store.evaluate("Pentum_-_Smaller_Files_Excluding_Env")
+    ev_orig = store.evaluate("Pentum_-_Smaller_Files_(Excluding_Env)")
+    assert ev_norm is not None and ev_orig is not None
+    assert ev_norm.expected_total == 2
+    assert ev_orig.expected_total == 2
+    assert ev_norm.uploaded_count == 1
+    assert ev_norm.missing_indices == [2]
+    assert store.get_archive("Pentum_-_Smaller_Files_Excluding_Env").recorded_chunks["1"]["sha256"] == "c" * 64
+
+    # Simulate pre-existing split-brain entries on disk and verify load() merges them
+    store.archives["pentum_-_smaller_files_excluding_env"] = store.archives.pop("pentum_-_smaller_files_excluding_env", store.get_archive("Pentum_-_Smaller_Files_Excluding_Env"))
+    # Create a separate split entry directly to simulate older state file
+    from disbott.bot.tracker import TrackedArchive
+    store.archives["pentum_-_smaller_files_(excluding_env)"] = TrackedArchive(
+        archive_name="Pentum_-_Smaller_Files_(Excluding_Env)",
+        archive_filename="Pentum_-_Smaller_Files_(Excluding_Env).7z",
+        total_chunks=2,
+        expected_chunks={"1": {"filename": "a", "size": 100, "sha256": "c" * 64}, "2": {"filename": "b", "size": 50, "sha256": "d" * 64}},
+    )
+    store.archives["pentum_-_smaller_files_excluding_env"].total_chunks = None
+    store.archives["pentum_-_smaller_files_excluding_env"].expected_chunks = {}
+    store.save()
+
+    reloaded = ArchiveTrackerStore(state_file)
+    assert len(reloaded.archives) == 1
+    ev_reloaded = reloaded.evaluate("Pentum_-_Smaller_Files_Excluding_Env")
+    assert ev_reloaded is not None
+    assert ev_reloaded.expected_total == 2
+    assert ev_reloaded.uploaded_count == 1
+
+
+def test_on_raw_thread_delete_clears_chunks_and_prevents_false_duplicate(tmp_path: Path) -> None:
+    cfg = AppConfig(base_dir=tmp_path, discord_guild_id="111", discord_channel_id="222")
+    bot = DisbottTrackerBot(cfg)
+    bot.store.register_total_chunks("MyArchive", 2, guild_id="111", channel_id="555")
+    bot.store.record_uploaded_attachment(
+        filename="MyArchive.7z.001",
+        size=100,
+        message_id="1001",
+        channel_id="555",
+        guild_id="111",
+        attachment_url="https://cdn.example/1",
+    )
+
+    # User deletes Forum thread 555
+    event = discord.RawThreadDeleteEvent({"id": "555", "guild_id": "111", "parent_id": "222", "type": 11})
+    asyncio.run(bot.on_raw_thread_delete(event))
+
+    ev_after_delete = bot.store.evaluate("MyArchive")
+    assert ev_after_delete is not None
+    assert ev_after_delete.uploaded_count == 0
+
+    # User creates a new Forum thread 666 and re-uploads chunk 1 — no duplicate warning
+    bot.store.record_uploaded_attachment(
+        filename="MyArchive.7z.001",
+        size=100,
+        message_id="2001",
+        channel_id="666",
+        guild_id="111",
+        attachment_url="https://cdn.example/2",
+    )
+    ev_reupload = bot.store.evaluate("MyArchive")
+    assert ev_reupload is not None
+    assert ev_reupload.uploaded_count == 1
+    assert ev_reupload.duplicate_warnings == []
+

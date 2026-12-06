@@ -1,4 +1,4 @@
-import { DownloadIcon, ExternalLinkIcon, FileDownIcon, FileIcon, FolderIcon, RadarIcon, RefreshCwIcon, SearchIcon } from "lucide-react"
+import { DownloadIcon, ExternalLinkIcon, FileDownIcon, FileIcon, FolderIcon, RadarIcon, RefreshCwIcon, SearchIcon, Trash2Icon } from "lucide-react"
 import { useState } from "react"
 
 import { PageHeader } from "@/components/page-header"
@@ -6,6 +6,7 @@ import { StatusDot } from "@/components/status-dot"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { formatBytes, relativeTime } from "@/lib/format"
@@ -13,8 +14,10 @@ import { useDisbott } from "@/lib/store"
 
 export function ArchivesPage() {
   const { state, run, setPage } = useDisbott()
-  const { archives, health, advanced, settings } = state
+  const { archives, health, advanced, settings, scanReconcile } = state
   const [q, setQ] = useState("")
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
+  const reconcileItem = scanReconcile?.[0] ?? null
   const rows = archives.filter((a) => `${a.name} ${a.originalName}`.toLowerCase().includes(q.toLowerCase()))
   const totalBytes = archives.reduce((s, a) => s + a.sizeBytes, 0)
   const totalChunks = archives.reduce((s, a) => s + a.chunks, 0)
@@ -80,7 +83,7 @@ export function ArchivesPage() {
                   <TableHead className="text-right">Size</TableHead>
                   <TableHead>Updated</TableHead>
                   {advanced && <TableHead>Thread</TableHead>}
-                  <TableHead className="w-28 pr-4" />
+                  <TableHead className="w-36 pr-4" />
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -134,6 +137,15 @@ export function ArchivesPage() {
                         <Button variant="ghost" size="icon-sm" title="Open thread in Discord" disabled={!a.threadUrl} onClick={() => void run("open_thread", a.name)}>
                           <ExternalLinkIcon />
                         </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          title="Delete from tracker"
+                          className="text-muted-foreground hover:text-destructive"
+                          onClick={() => setDeleteTarget(a.name)}
+                        >
+                          <Trash2Icon />
+                        </Button>
                       </div>
                     </TableCell>
                   </TableRow>
@@ -150,6 +162,75 @@ export function ArchivesPage() {
           )}
         </CardContent>
       </Card>
+
+      <Dialog open={!!deleteTarget} onOpenChange={(o) => !o && setDeleteTarget(null)}>
+        <DialogContent className="sm:max-w-md" showCloseButton={false}>
+          <DialogHeader>
+            <DialogTitle>Delete tracker entry?</DialogTitle>
+            <DialogDescription>
+              This removes <span className="font-mono text-foreground">{deleteTarget}</span> from Disbott&apos;s local tracker.
+              Your Discord messages and Bitwarden entry are not deleted, and Scan Discord can re-import it later.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeleteTarget(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={async () => {
+                const target = deleteTarget
+                setDeleteTarget(null)
+                if (target) await run("delete_archive", target)
+              }}
+            >
+              Delete entry
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!reconcileItem} onOpenChange={(o) => !o && reconcileItem && void run("dismiss_scan_reconcile", reconcileItem.name)}>
+        <DialogContent className="sm:max-w-lg" showCloseButton={false}>
+          {reconcileItem && (
+            <>
+              <DialogHeader>
+                <DialogTitle>Missing files detected on Discord</DialogTitle>
+                <DialogDescription className="space-y-2">
+                  <span className="block">
+                    <span className="font-medium text-foreground">{reconcileItem.originalName}</span> (
+                    <span className="font-mono text-xs">{reconcileItem.name}</span>) has{" "}
+                    <span className="font-medium text-destructive">{reconcileItem.missingCount}</span> deleted chunk(s) on
+                    Discord ({reconcileItem.remainingCount}/{reconcileItem.totalChunks ?? "?"} remaining).
+                  </span>
+                  {!reconcileItem.hasLocalStaging && (
+                    <span className="block text-xs text-muted-foreground">
+                      Local staging files were already cleaned up, so re-uploading is unavailable without re-staging.
+                    </span>
+                  )}
+                </DialogDescription>
+              </DialogHeader>
+              <DialogFooter className="flex-col gap-2 sm:flex-row sm:justify-end">
+                <Button variant="outline" onClick={() => void run("dismiss_scan_reconcile", reconcileItem.name)}>
+                  Keep as-is
+                </Button>
+                <Button variant="destructive" onClick={() => void run("purge_archive_everywhere", reconcileItem.name)}>
+                  Delete files, thread &amp; entry
+                </Button>
+                <Button
+                  disabled={!reconcileItem.hasLocalStaging}
+                  onClick={async () => {
+                    const res = await run("reupload_missing_archive", reconcileItem.name)
+                    if (res.ok) setPage("backup")
+                  }}
+                >
+                  Re-upload missing files
+                </Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </>
   )
 }

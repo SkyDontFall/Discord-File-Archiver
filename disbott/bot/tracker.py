@@ -24,6 +24,11 @@ from ..models import (
 CHUNK_FILENAME_RE = re.compile(r"^(?P<archive>.+?)\.7z\.(?P<part>\d{3,})$", re.IGNORECASE)
 
 
+def _normalize_archive_key(archive_name: str) -> str:
+    """Normalize an archive name the same way Discord CDN sanitizes attachment filenames."""
+    return re.sub(r"[^a-z0-9._-]+", "", archive_name.lower())
+
+
 def parse_chunk_filename(filename: str) -> tuple[str, int] | None:
     """Extract (archive_name, part_index) from a safe split 7z chunk filename, or None."""
     cleaned = filename.strip()
@@ -120,9 +125,57 @@ class ArchiveTrackerStore:
         if "dpapi_state" in raw:
             raw = json.loads(unprotect_secret(str(raw["dpapi_state"])))
         loaded: dict[str, TrackedArchive] = {}
+        by_norm: dict[str, str] = {}
+        merged = False
         for key, item in raw.get("archives", {}).items():
-            loaded[key] = TrackedArchive(**item)
+            incoming = TrackedArchive(**item)
+            norm = _normalize_archive_key(key)
+            existing_key = by_norm.get(norm)
+            if existing_key is None:
+                by_norm[norm] = key
+                loaded[key] = incoming
+                continue
+
+            merged = True
+            existing = loaded[existing_key]
+            incoming_is_richer = (
+                (bool(incoming.expected_chunks) and not existing.expected_chunks)
+                or (incoming.total_chunks is not None and existing.total_chunks is None)
+            )
+            if incoming_is_richer:
+                base, other = incoming, existing
+                loaded.pop(existing_key)
+                loaded[key] = base
+                by_norm[norm] = key
+            else:
+                base, other = existing, incoming
+
+            for part_key, rec in other.recorded_chunks.items():
+                if part_key not in base.recorded_chunks:
+                    base.recorded_chunks[part_key] = rec
+                else:
+                    base_rec = base.recorded_chunks[part_key]
+                    dups = list(base_rec.get("duplicate_message_urls") or [])
+                    other_url = rec.get("message_url")
+                    if other_url and other_url != base_rec.get("message_url") and other_url not in dups:
+                        dups.append(other_url)
+                    for u in rec.get("duplicate_message_urls") or []:
+                        if u and u != base_rec.get("message_url") and u not in dups:
+                            dups.append(u)
+                    base_rec["duplicate_message_urls"] = dups
+
+            self._backfill_recorded_chunks(base)
+            if not base.guild_id and other.guild_id:
+                base.guild_id = other.guild_id
+            if not base.channel_id and other.channel_id:
+                base.channel_id = other.channel_id
+            if not base.status_message_id and other.status_message_id:
+                base.status_message_id = other.status_message_id
+            base.auto_exported = base.auto_exported and other.auto_exported
+
         self.archives = loaded
+        if merged:
+            self.save()
 
     def save(self) -> None:
         inner = {
@@ -138,12 +191,24 @@ class ArchiveTrackerStore:
             payload = inner
         save_json_atomic(self.state_path, payload)
 
+    def get_archive(self, archive_name: str) -> TrackedArchive | None:
+        """Look up a TrackedArchive by exact lowercase name or Discord-normalized name."""
+        key = archive_name.lower()
+        entry = self.archives.get(key)
+        if entry is not None:
+            return entry
+        norm = _normalize_archive_key(archive_name)
+        for existing_key, existing in self.archives.items():
+            if _normalize_archive_key(existing_key) == norm:
+                return existing
+        return None
+
     def _get_or_create(self, archive_name: str, *, guild_id: str = "", channel_id: str = "") -> TrackedArchive:
         key = archive_name.lower()
         if key not in self.archives:
-            norm = re.sub(r"[^a-z0-9._-]+", "", key)
+            norm = _normalize_archive_key(archive_name)
             for existing_key in self.archives:
-                if re.sub(r"[^a-z0-9._-]+", "", existing_key) == norm:
+                if _normalize_archive_key(existing_key) == norm:
                     key = existing_key
                     break
         if key not in self.archives:
@@ -187,9 +252,23 @@ class ArchiveTrackerStore:
             }
             for c in manifest.chunks
         }
+        self._backfill_recorded_chunks(entry)
         entry.updated_at = utc_now_iso()
         self.save()
         return entry
+
+    @staticmethod
+    def _backfill_recorded_chunks(entry: TrackedArchive) -> None:
+        """Populate missing sha256 and re-check size mismatches when expected_chunks arrive."""
+        for part_key, rec in entry.recorded_chunks.items():
+            exp = entry.expected_chunks.get(part_key)
+            if not exp:
+                continue
+            if not rec.get("sha256") and exp.get("sha256"):
+                rec["sha256"] = exp["sha256"]
+            exp_size = exp.get("size")
+            if exp_size is not None and int(exp_size) != int(rec.get("size", -1)):
+                rec["status"] = "SIZE_MISMATCH"
 
     def ingest_staging_manifest(
         self,
@@ -203,7 +282,7 @@ class ArchiveTrackerStore:
         'conflict' means a *different* backup (different Bitwarden item) is already tracked under the
         same name; it is never merged into the existing record.
         """
-        existing = self.archives.get(manifest.archive_name.lower())
+        existing = self.get_archive(manifest.archive_name)
         if existing is not None and existing.expected_chunks:
             if (
                 manifest.bitwarden_item_id
@@ -317,9 +396,55 @@ class ArchiveTrackerStore:
             self.save()
         return affected_archives
 
+    def remove_channel_chunks(self, channel_id: str) -> list[str]:
+        """Remove any recorded chunks belonging to a deleted Discord thread or channel."""
+        target_id = str(channel_id)
+        affected_archives: list[str] = []
+        changed = False
+
+        for entry in self.archives.values():
+            to_delete: list[str] = []
+            for part_key, rec in entry.recorded_chunks.items():
+                dups = rec.get("duplicate_message_urls") or []
+                filtered = [u for u in dups if f"/{target_id}/" not in u]
+                if len(filtered) != len(dups):
+                    rec["duplicate_message_urls"] = filtered
+                    changed = True
+                if str(rec.get("channel_id")) == target_id:
+                    to_delete.append(part_key)
+            if entry.channel_id == target_id:
+                entry.channel_id = ""
+                entry.status_message_id = None
+                changed = True
+            if to_delete:
+                for k in to_delete:
+                    entry.recorded_chunks.pop(k, None)
+                entry.auto_exported = False
+                entry.updated_at = utc_now_iso()
+                affected_archives.append(entry.archive_name)
+                changed = True
+
+        if changed:
+            self.save()
+        return affected_archives
+
+    def delete_archive(self, archive_name: str) -> TrackedArchive | None:
+        """Remove an archive entry from the local tracker store and persist."""
+        key = archive_name.lower()
+        if key not in self.archives:
+            norm = _normalize_archive_key(archive_name)
+            for existing_key in self.archives:
+                if _normalize_archive_key(existing_key) == norm:
+                    key = existing_key
+                    break
+        removed = self.archives.pop(key, None)
+        if removed is not None:
+            self.save()
+        return removed
+
     def get_confirmed_filenames(self, archive_name: str) -> set[str]:
         """Return filenames of verified chunks already recorded on Discord for an archive."""
-        entry = self.archives.get(archive_name.lower())
+        entry = self.get_archive(archive_name)
         if entry is None:
             return set()
         return {
@@ -330,7 +455,7 @@ class ArchiveTrackerStore:
 
     def evaluate(self, archive_name: str) -> ArchiveEvaluation | None:
         """Compute completeness, missing indices, duplicates, and size anomalies."""
-        entry = self.archives.get(archive_name.lower())
+        entry = self.get_archive(archive_name)
         if entry is None:
             return None
 
@@ -379,7 +504,7 @@ class ArchiveTrackerStore:
 
     def build_index_manifest(self, archive_name: str) -> IndexManifest | None:
         """Build an exportable IndexManifest mapping every segment to its Discord message link."""
-        entry = self.archives.get(archive_name.lower())
+        entry = self.get_archive(archive_name)
         if entry is None:
             return None
         ev = self.evaluate(archive_name)

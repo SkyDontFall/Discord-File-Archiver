@@ -141,6 +141,18 @@ class DisbottTrackerBot(discord.Client):
                 except Exception as exc:
                     _LOG.warning("Failed to refresh status after delete for '%s': %s", archive_name, exc)
 
+    async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent) -> None:
+        if not self._channel_matches(payload.thread_id, payload.guild_id, parent_id=payload.parent_id):
+            return
+        async with self._lock:
+            affected = self.store.remove_channel_chunks(str(payload.thread_id))
+        if affected:
+            _LOG.warning(
+                "Discord thread %s was deleted; cleared recorded segment(s) for %s.",
+                payload.thread_id,
+                ", ".join(f"'{name}'" for name in affected),
+            )
+
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot:
             return
@@ -216,7 +228,7 @@ class DisbottTrackerBot(discord.Client):
         archive_name: str,
     ) -> None:
         ev = self.store.evaluate(archive_name)
-        entry = self.store.archives.get(archive_name.lower())
+        entry = self.store.get_archive(archive_name)
         if ev is None or entry is None:
             return
 
@@ -317,7 +329,7 @@ class DisbottTrackerBot(discord.Client):
                     channel_id=str(interaction.channel_id or ""),
                 )
                 ev = self.store.evaluate(clean_name)
-                entry = self.store.archives.get(clean_name.lower())
+                entry = self.store.get_archive(clean_name)
             assert ev is not None and entry is not None
             await interaction.response.send_message(embed=_build_status_embed(entry, ev))
             if ev.is_complete and not entry.auto_exported and interaction.channel is not None:
@@ -339,7 +351,7 @@ class DisbottTrackerBot(discord.Client):
             if archive_name:
                 clean = archive_name.removesuffix(".7z")
                 ev = self.store.evaluate(clean)
-                entry = self.store.archives.get(clean.lower())
+                entry = self.store.get_archive(clean)
                 if ev is None or entry is None:
                     await interaction.response.send_message(
                         f"No tracked archive named `{clean}` found.", ephemeral=True
