@@ -173,3 +173,66 @@ def test_gui_scan_recovers_a_restorable_index_from_discord_alone(tmp_path: Path,
     assert index.total_chunks == 2
     assert index.bitwarden_item_id == "bw-42"
     assert index.original_size == 5000
+
+
+def test_scan_detects_missing_threads_and_deleted_chunk_files(tmp_path: Path, monkeypatch: Any) -> None:
+    from disbott.bot.runner import BotRunner
+    from disbott.exceptions import DiscordNotFoundError
+    from disbott.scan import scan_discord_channel
+
+    state_file = tmp_path / "tracker_state.json"
+    store = ArchiveTrackerStore(state_file)
+    # Archive A lives in thread 333 (which will be deleted -> 404)
+    store.register_total_chunks("GoneArchive", 2, guild_id="111", channel_id="333")
+    store.record_uploaded_attachment(
+        filename="GoneArchive.7z.001",
+        size=100,
+        message_id="8001",
+        channel_id="333",
+        guild_id="111",
+        attachment_url="https://cdn.discordapp.com/attachments/333/8001/GoneArchive.7z.001",
+    )
+    # Archive B lives in thread 444 (survives, but .002 message was deleted)
+    store.register_total_chunks("PartialArchive", 2, guild_id="111", channel_id="444")
+    for idx, mid in ((1, "9001"), (2, "9002")):
+        store.record_uploaded_attachment(
+            filename=f"PartialArchive.7z.00{idx}",
+            size=100,
+            message_id=mid,
+            channel_id="444",
+            guild_id="111",
+            attachment_url=f"https://cdn.discordapp.com/attachments/444/{mid}/PartialArchive.7z.00{idx}",
+        )
+
+    def _verify(_self: Any, cid: str) -> dict[str, Any]:
+        if cid == "333":
+            raise DiscordNotFoundError("Thread deleted", status_code=404)
+        return {"id": cid, "type": 15, "guild_id": "111"}
+
+    monkeypatch.setattr("disbott.scan.DiscordRestClient.verify_channel_access", _verify)
+    monkeypatch.setattr("disbott.scan.DiscordRestClient.list_forum_threads", lambda _s, _g, _f: [{"id": "444"}])
+    monkeypatch.setattr(
+        "disbott.scan.DiscordRestClient.iter_channel_messages",
+        lambda _s, cid: [
+            {
+                "id": "9001",
+                "timestamp": "2026-12-06T00:00:00Z",
+                "attachments": [
+                    {
+                        "filename": "PartialArchive.7z.001",
+                        "size": 100,
+                        "url": "https://cdn.discordapp.com/attachments/444/9001/PartialArchive.7z.001",
+                    }
+                ],
+            }
+        ]
+        if cid == "444"
+        else [],
+    )
+
+    res = scan_discord_channel("tok", "222", "111", bot_runner=BotRunner(), state_file=state_file)
+    assert res.missing_thread_archives == ["GoneArchive"]
+    assert len(res.partially_deleted) == 1
+    assert res.partially_deleted[0]["name"] == "PartialArchive"
+    assert res.partially_deleted[0]["remainingCount"] == 1
+    assert res.partially_deleted[0]["missingCount"] == 1

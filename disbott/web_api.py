@@ -197,6 +197,7 @@ class DisbottWebApi:
         self._restore_busy = False
         self._restore_final: str | None = None
         self._restore_label = ""
+        self._scan_reconcile: list[dict[str, Any]] = []
 
         if start_security_thread:
             threading.Thread(target=self._security_loop, name="disbott-security", daemon=True).start()
@@ -221,6 +222,7 @@ class DisbottWebApi:
             "backup": self._backup_state,
             "archives": self._archives_state,
             "restore": self._restore_state,
+            "scanReconcile": lambda: list(self._scan_reconcile),
             "advanced": lambda: self._config.ui_mode == "advanced",
         }
         with self._lock:
@@ -537,6 +539,7 @@ class DisbottWebApi:
                 "backup": self._backup_state(),
                 "archives": self._archives_state(),
                 "restore": self._restore_state(),
+                "scanReconcile": list(self._scan_reconcile),
             }
 
     def heartbeat(self) -> None:
@@ -1263,6 +1266,45 @@ class DisbottWebApi:
             self._toast("success", "Scan complete", f"Updated {len(res.touched)} archive(s).")
             self._push("archives")
 
+            if res.missing_thread_archives:
+                names = sorted(res.missing_thread_archives)
+                bullet_list = "\n".join(f"• {n}" for n in names[:10])
+                extra = f"\n…and {len(names) - 10} more" if len(names) > 10 else ""
+                confirmed = self._ask(
+                    "Deleted Discord post(s) detected",
+                    f"The Discord thread/post for these tracked backups no longer exists:\n{bullet_list}{extra}\n\n"
+                    "Delete these entries from Disbott's local tracker?",
+                    confirm_label="Delete entries",
+                    cancel_label="Keep entries",
+                )
+                if confirmed:
+                    def _delete_missing(store: ArchiveTrackerStore) -> int:
+                        removed_cnt = 0
+                        for n in names:
+                            if store.delete_archive(n) is not None:
+                                removed_cnt += 1
+                        return removed_cnt
+
+                    via_bot, cnt = self._bot.call_with_store(_delete_missing)
+                    if not via_bot:
+                        st = self._tracker_store()
+                        cnt = _delete_missing(st) if st is not None else 0
+                    self._log(f"Removed {cnt or 0} deleted-thread archive entry(s) from tracker.", source="bot")
+                    self._toast("info", "Tracker cleaned", f"Removed {cnt or 0} missing-thread entry(s).")
+                    self._push("archives", "backup")
+
+            if res.partially_deleted:
+                items = []
+                for item in res.partially_deleted:
+                    enriched = dict(item)
+                    enriched["hasLocalStaging"] = self._find_local_staging_manifest(str(item["name"])) is not None
+                    items.append(enriched)
+                self._scan_reconcile = items
+                self._push("scanReconcile")
+            elif self._scan_reconcile:
+                self._scan_reconcile = []
+                self._push("scanReconcile")
+
         self._thread(work, "disbott-scan")
         return _ok()
 
@@ -1281,6 +1323,124 @@ class DisbottWebApi:
         self._log(f"Exported {out.name}.", level="success", source="bot", detail=f"Exported index manifest to {out}")
         self._toast("success", "Index exported", out.name)
         return _ok(path=str(out))
+
+    @_requires_unlock
+    def delete_archive(self, name: str) -> Result:
+        if self._busy and self._manifest and self._manifest.archive_name.lower() == name.lower():
+            return _fail("Cannot delete an archive while an upload or staging job is active for it.")
+
+        def _delete(store: ArchiveTrackerStore) -> Any:
+            return store.delete_archive(name)
+
+        via_bot, removed = self._bot.call_with_store(_delete)
+        if not via_bot:
+            store = self._tracker_store()
+            removed = store.delete_archive(name) if store is not None else None
+        if removed is None:
+            return _fail(f"No tracked archive named '{name}'.")
+
+        self._push("archives", "backup")
+        self._log(
+            f"Removed '{removed.archive_name}' from tracker.",
+            level="info",
+            source="bot",
+            detail="Deleted local tracker entry (Discord messages and Bitwarden items are untouched).",
+        )
+        self._toast("info", "Archive removed from tracker", removed.archive_name)
+        return _ok()
+
+    def _find_local_staging_manifest(self, name: str) -> Path | None:
+        staging_root = self._config.resolved_staging_dir()
+        if not staging_root.is_dir():
+            return None
+        direct = staging_root / name / f"{name}.staging.json"
+        if direct.is_file():
+            return direct
+        target_norm = re.sub(r"[^a-z0-9._-]+", "", name.lower())
+        for child in staging_root.iterdir():
+            if not child.is_dir():
+                continue
+            for cand in child.glob("*.staging.json"):
+                stem = cand.name[: -len(".staging.json")]
+                if re.sub(r"[^a-z0-9._-]+", "", stem.lower()) == target_norm:
+                    return cand
+        return None
+
+    def _drop_scan_reconcile(self, name: str) -> None:
+        self._scan_reconcile = [item for item in self._scan_reconcile if item.get("name") != name]
+        self._push("scanReconcile")
+
+    @_requires_unlock
+    def dismiss_scan_reconcile(self, name: str) -> Result:
+        self._drop_scan_reconcile(name)
+        return _ok()
+
+    @_requires_unlock
+    def reupload_missing_archive(self, name: str) -> Result:
+        self._drop_scan_reconcile(name)
+        manifest_path = self._find_local_staging_manifest(name)
+        if manifest_path is None:
+            return _fail(
+                f"Local staging files for '{name}' were already cleaned up; re-stage the source to re-upload."
+            )
+        res = self.resume_staged(str(manifest_path))
+        if not res.get("ok"):
+            return res
+        return self.start_upload(skip_uploaded=True)
+
+    @_requires_unlock
+    def purge_archive_everywhere(self, name: str) -> Result:
+        self._drop_scan_reconcile(name)
+        token = self._config.discord_bot_token
+        if not token:
+            return _fail("Bot token is not configured.", needs="settings")
+
+        store = self._tracker_store()
+        entry = store.get_archive(name) if store is not None else None
+        if entry is None:
+            return _fail(f"No tracked archive named '{name}'.")
+
+        msg_targets = [
+            (str(rec.get("channel_id") or ""), str(rec.get("message_id") or ""))
+            for rec in entry.recorded_chunks.values()
+            if rec.get("channel_id") and rec.get("message_id")
+        ]
+        thread_id = str(entry.channel_id or "")
+        forum_id = str(self._config.discord_channel_id or "")
+
+        def work() -> None:
+            dc = DiscordRestClient(token)
+            deleted_msgs = 0
+            for cid, mid in msg_targets:
+                try:
+                    if dc.delete_message(cid, mid):
+                        deleted_msgs += 1
+                except Exception as exc:
+                    self._log(f"Could not delete message {mid} in {cid}: {exc}", level="warning", source="bot")
+
+            deleted_thread = False
+            if thread_id and thread_id != forum_id:
+                try:
+                    deleted_thread = dc.delete_channel_or_thread(thread_id)
+                except Exception as exc:
+                    self._log(f"Could not delete thread {thread_id}: {exc}", level="warning", source="bot")
+
+            via_bot, _ = self._bot.call_with_store(lambda st: st.delete_archive(name))
+            if not via_bot:
+                st = self._tracker_store()
+                if st is not None:
+                    st.delete_archive(name)
+
+            self._push("archives", "backup")
+            self._log(
+                f"Deleted '{name}' ({deleted_msgs} file(s), thread={'yes' if deleted_thread else 'skipped'}, tracker entry).",
+                level="success",
+                source="bot",
+            )
+            self._toast("info", "Backup deleted", f"Removed '{name}' from Discord and tracker.")
+
+        self._thread(work, "disbott-purge-archive")
+        return _ok()
 
     @_requires_unlock
     def open_thread(self, name: str) -> Result:

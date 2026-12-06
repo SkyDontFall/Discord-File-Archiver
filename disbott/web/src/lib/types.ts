@@ -140,6 +140,16 @@ export interface AuthState {
   lockoutSeconds: number
 }
 
+export interface ScanReconcileItem {
+  name: string
+  originalName: string
+  threadId: string
+  remainingCount: number
+  totalChunks: number | null
+  missingCount: number
+  hasLocalStaging: boolean
+}
+
 export interface AppState {
   locked: boolean
   auth: AuthState
@@ -149,6 +159,7 @@ export interface AppState {
   backup: BackupState
   archives: TrackedArchive[]
   restore: RestoreState
+  scanReconcile?: ScanReconcileItem[]
 }
 
 export interface ConfirmRequest {

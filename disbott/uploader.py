@@ -976,13 +976,7 @@ class LocalUploadServer:
             return False, set(), {}, "", ""
         try:
             store = ArchiveTrackerStore(state_file)
-            entry = store.archives.get(self.manifest.archive_name.lower())
-            if entry is None:
-                target_norm = self._discord_norm(self.manifest.archive_name)
-                for key, cand in store.archives.items():
-                    if self._discord_norm(key) == target_norm:
-                        entry = cand
-                        break
+            entry = store.get_archive(self.manifest.archive_name)
             if entry is None:
                 return False, set(), {}, "", ""
             staging_registered = bool(entry.expected_chunks and entry.total_chunks)
@@ -1043,7 +1037,7 @@ class LocalUploadServer:
         if not state_file.is_file():
             return
         try:
-            entry = ArchiveTrackerStore(state_file).archives.get(self.manifest.archive_name.lower())
+            entry = ArchiveTrackerStore(state_file).get_archive(self.manifest.archive_name)
         except Exception:
             return
         if entry is None:

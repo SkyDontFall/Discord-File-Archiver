@@ -210,6 +210,23 @@ export function createMockBackend(): Backend {
       return ok()
     },
     export_index: (name: string) => (log(`Exported ${name}.index.json.`, "success", "bot"), ok()),
+    delete_archive: (name: string) => {
+      const idx = archives.findIndex((x) => x.name === name)
+      if (idx !== -1) archives.splice(idx, 1)
+      s.archives = [...archives]
+      push("archives")
+      log(`Removed '${name}' from tracker.`, "info", "bot")
+      return ok()
+    },
+    dismiss_scan_reconcile: () => ok(),
+    reupload_missing_archive: () => ok(),
+    purge_archive_everywhere: (name: string) => {
+      const idx = archives.findIndex((x) => x.name === name)
+      if (idx !== -1) archives.splice(idx, 1)
+      s.archives = [...archives]
+      push("archives")
+      return ok()
+    },
     select_restore: (name: string) => {
       const a = archives.find((x) => x.name === name) ?? archives[0]
       s.restore = {

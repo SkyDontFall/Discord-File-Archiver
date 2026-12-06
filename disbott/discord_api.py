@@ -167,6 +167,8 @@ class DiscordRestClient:
                     status_code=resp.status_code,
                 )
 
+            if resp.status_code == 204 or not resp.content:
+                return None
             return resp.json()
 
         return execute_with_retry(
@@ -373,3 +375,22 @@ class DiscordRestClient:
             status_code=404,
             remediation="Verify the file was not removed from the Discord message.",
         )
+
+    def delete_message(self, channel_id: str, message_id: str) -> bool:
+        """Delete a single Discord message. Returns True if deleted, False if already missing (404)."""
+        cid = _validate_snowflake(channel_id, "channel_id")
+        mid = _validate_snowflake(message_id, "message_id")
+        try:
+            self._request_json("DELETE", f"/channels/{cid}/messages/{mid}")
+            return True
+        except DiscordNotFoundError:
+            return False
+
+    def delete_channel_or_thread(self, channel_id: str) -> bool:
+        """Delete a Discord channel or Forum thread/post. Returns True if deleted, False if already missing (404)."""
+        cid = _validate_snowflake(channel_id, "channel_id")
+        try:
+            self._request_json("DELETE", f"/channels/{cid}")
+            return True
+        except DiscordNotFoundError:
+            return False
