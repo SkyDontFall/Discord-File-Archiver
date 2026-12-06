@@ -18,7 +18,7 @@ from disbott.discord_api import DiscordRestClient
 from disbott.downloader import download_chunk_with_resume
 from disbott.exceptions import DisbottError, ManifestError, SevenZipError
 from disbott.gui import DisbottApp
-from disbott.models import IndexManifest
+from disbott.models import IndexChunk, IndexManifest, StagingChunk, StagingManifest
 from disbott.retrieval import retrieve_and_restore
 from disbott.retry import RetryPolicy
 from disbott.sevenzip import SevenZipClient
@@ -365,3 +365,90 @@ def test_private_title_mode_obfuscates_discord_filenames_and_manifest(tmp_path: 
     assert "HighlySensitiveTaxReturn2026" not in manifest_path.read_text(encoding="utf-8")
     # Real source name is preserved inside Bitwarden notes
     assert "HighlySensitiveTaxReturn2026.txt" in bw.items["bw-1"]["notes"]
+
+
+def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: Path) -> None:
+    staging_root = tmp_path / "staging"
+    archive_name = "Pentum_-_Smaller_FIles_(Excluding_EnvAssets_and_faction_folders)"
+    archive_filename = f"{archive_name}.7z"
+    job_dir = staging_root / archive_name
+    job_dir.mkdir(parents=True)
+
+    c1 = job_dir / f"{archive_filename}.001"
+    c2 = job_dir / f"{archive_filename}.002"
+    c1.write_bytes(b"chunk-1-data")
+    c2.write_bytes(b"chunk-2")
+    (job_dir / f"{archive_name}.staging.json").write_text("{}", encoding="utf-8")
+
+    store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
+    manifest = StagingManifest(
+        archive_name=archive_name,
+        archive_filename=archive_filename,
+        original_name="Pentum - Smaller FIles (Excluding EnvAssets and faction folders)",
+        original_size=19,
+        original_sha256="a" * 64,
+        is_directory=True,
+        chunk_size_mb=950,
+        total_chunks=2,
+        bitwarden_item_name=archive_filename,
+        bitwarden_item_id="bw-pentum",
+        staging_dir=str(job_dir),
+        chunks=[
+            StagingChunk(1, c1.name, len(b"chunk-1-data"), "1" * 64),
+            StagingChunk(2, c2.name, len(b"chunk-2"), "2" * 64),
+        ],
+    )
+    store.register_staging_manifest(manifest, guild_id="111", channel_id="555")
+    # Discord CDN strips '(' and ')' from uploaded attachment filenames
+    discord_base = "Pentum_-_Smaller_FIles_Excluding_EnvAssets_and_faction_folders.7z"
+    store.record_uploaded_attachment(
+        filename=f"{discord_base}.001",
+        size=len(b"chunk-1-data"),
+        message_id="9001",
+        channel_id="555",
+        guild_id="111",
+        attachment_url="https://cdn.example/001",
+    )
+    store.record_uploaded_attachment(
+        filename=f"{discord_base}.002",
+        size=len(b"chunk-2"),
+        message_id="9002",
+        channel_id="555",
+        guild_id="111",
+        attachment_url="https://cdn.example/002",
+    )
+
+    index = store.build_index_manifest(archive_name)
+    assert index is not None and index.verified_complete is True
+
+    ok, problems = verify_staging_against_index(index, staging_root)
+    assert ok and not problems
+
+    # Extra unrecognized chunk on disk or size mismatch must still fail verification
+    extra = job_dir / f"{archive_filename}.003"
+    extra.write_bytes(b"stray")
+    ok_extra, probs_extra = verify_staging_against_index(index, staging_root)
+    assert not ok_extra
+    assert any("003" in p for p in probs_extra)
+    extra.unlink()
+
+    # Normalized index.archive_name without parentheses should also match and clean job_dir
+    norm_only_idx = IndexManifest(
+        archive_name="Pentum_-_Smaller_FIles_Excluding_EnvAssets_and_faction_folders",
+        archive_filename=discord_base,
+        bitwarden_item_name=archive_filename,
+        total_chunks=2,
+        verified_complete=True,
+        guild_id="111",
+        channel_id="555",
+        chunks=[
+            IndexChunk(1, f"{discord_base}.001", len(b"chunk-1-data"), "9001", "555", "111", "u1", "a1"),
+            IndexChunk(2, f"{discord_base}.002", len(b"chunk-2"), "9002", "555", "111", "u2", "a2"),
+        ],
+    )
+    ok_norm, probs_norm = verify_staging_against_index(norm_only_idx, staging_root)
+    assert ok_norm and not probs_norm
+
+    removed = cleanup_verified_staging(index, staging_root)
+    assert removed == job_dir.resolve()
+    assert not job_dir.exists()

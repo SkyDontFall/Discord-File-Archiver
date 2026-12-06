@@ -63,7 +63,7 @@ def _archive_name_taken(name: str, config: AppConfig, bw: BitwardenClient) -> st
         from .bot.tracker import ArchiveTrackerStore
 
         try:
-            if name.lower() in ArchiveTrackerStore(state_path).archives:
+            if ArchiveTrackerStore(state_path).get_archive(name) is not None:
                 return "the tracker bot already has an upload with this name"
         except Exception as exc:  # unreadable state must not block staging, Bitwarden check still runs
             _LOG.warning("Could not read tracker state while checking archive name: %s", exc)
@@ -332,8 +332,35 @@ def _cleanup_staging_dir(job_dir: Path) -> None:
         shutil.rmtree(job_dir, ignore_errors=True)
 
 
+def _alnum_norm(name: str) -> str:
+    """Normalize a filename ignoring punctuation/underscores so Discord CDN edits still match."""
+    return re.sub(r"[^a-z0-9.]+", "", name.lower())
+
+
+def _resolve_staging_job_dir(index: "IndexManifest", staging_root: Path) -> Path:
+    """Locate the staging folder for ``index``, falling back to Discord-normalized folder names."""
+    from .bot.tracker import _normalize_archive_key
+
+    root_resolved = staging_root.resolve()
+    exact = (root_resolved / index.archive_name).resolve()
+    if exact == root_resolved or not exact.is_relative_to(root_resolved):
+        return exact
+    if exact.exists() or not root_resolved.is_dir():
+        return exact
+    norm_target = _normalize_archive_key(index.archive_name)
+    alnum_target = _alnum_norm(index.archive_name)
+    for candidate in sorted(root_resolved.iterdir()):
+        if candidate.is_dir() and (
+            _normalize_archive_key(candidate.name) == norm_target
+            or _alnum_norm(candidate.name) == alnum_target
+        ):
+            return candidate.resolve()
+    return exact
+
+
 def verify_staging_against_index(index: "IndexManifest", staging_root: Path) -> tuple[bool, list[str]]:
     """Verify every staged chunk exists in an IndexManifest without gaps or size mismatches."""
+    from .bot.tracker import _normalize_archive_key
     from .models import IndexManifest
 
     if not isinstance(index, IndexManifest):
@@ -346,12 +373,28 @@ def verify_staging_against_index(index: "IndexManifest", staging_root: Path) -> 
         missing_names = ", ".join(f"{index.archive_filename}.{i:03d}" for i in index.missing_indices)
         problems.append(f"Missing segments on Discord: {missing_names}")
 
-    job_dir = staging_root / index.archive_name
+    root_resolved = staging_root.resolve()
+    job_dir = _resolve_staging_job_dir(index, staging_root)
     indexed_by_name = {c.filename: c for c in index.chunks}
-    if job_dir.exists():
+    indexed_by_norm = {_normalize_archive_key(c.filename): c for c in index.chunks}
+    indexed_by_alnum = {_alnum_norm(c.filename): c for c in index.chunks}
+    norm_prefix = _normalize_archive_key(index.archive_filename) + "."
+    alnum_prefix = _alnum_norm(index.archive_filename) + "."
+    if job_dir != root_resolved and job_dir.is_relative_to(root_resolved) and job_dir.exists():
         for entry in sorted(job_dir.iterdir()):
-            if entry.is_file() and entry.name.startswith(index.archive_filename + "."):
-                rec = indexed_by_name.get(entry.name)
+            entry_norm = _normalize_archive_key(entry.name)
+            entry_alnum = _alnum_norm(entry.name)
+            is_chunk_file = entry.is_file() and (
+                entry.name.startswith(index.archive_filename + ".")
+                or entry_norm.startswith(norm_prefix)
+                or entry_alnum.startswith(alnum_prefix)
+            )
+            if is_chunk_file:
+                rec = (
+                    indexed_by_name.get(entry.name)
+                    or indexed_by_norm.get(entry_norm)
+                    or indexed_by_alnum.get(entry_alnum)
+                )
                 if rec is None:
                     problems.append(f"Staged file '{entry.name}' is missing from the Discord index.")
                 elif rec.size != entry.stat().st_size:
@@ -375,7 +418,7 @@ def cleanup_verified_staging(index: "IndexManifest", staging_root: Path) -> Path
             remediation="Upload any missing or corrupted segments and re-export the index before cleaning staging.",
         )
     root_resolved = staging_root.resolve()
-    job_dir = (root_resolved / index.archive_name).resolve()
+    job_dir = _resolve_staging_job_dir(index, staging_root)
     if job_dir == root_resolved or not job_dir.is_relative_to(root_resolved):
         raise DisbottError(
             f"Refusing to delete staging directory outside staging root: {job_dir}",
