@@ -163,7 +163,11 @@ class _MockDiscordHandler(BaseHTTPRequestHandler):
 
 
 @pytest.mark.skipif(_SEVENZIP is None, reason="7z.exe is not installed")
-def test_full_staging_bot_tracking_and_retrieval_roundtrip(tmp_path: Path) -> None:
+def test_full_staging_bot_tracking_and_retrieval_roundtrip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("disbott.downloader._ALLOW_INSECURE_LOCALHOST_FOR_TESTS", True)
     cfg = AppConfig(base_dir=tmp_path, chunk_size_mb=990)
     bw = FakeBitwarden()
     sz = SevenZipClient(_SEVENZIP)
@@ -289,7 +293,11 @@ def test_staging_rollback_on_7z_failure(tmp_path: Path) -> None:
     assert not (cfg.resolved_staging_dir() / "BrokenJob").exists()
 
 
-def test_corrupted_chunk_download_triggers_hash_mismatch_error(tmp_path: Path) -> None:
+def test_corrupted_chunk_download_triggers_hash_mismatch_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("disbott.downloader._ALLOW_INSECURE_LOCALHOST_FOR_TESTS", True)
     handler_cls = type(
         "_CorruptHandler",
         (_MockDiscordHandler,),
@@ -454,7 +462,11 @@ def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: 
     assert not job_dir.exists()
 
 
-def test_staging_and_restore_progress_callbacks_cover_all_phases(tmp_path: Path) -> None:
+def test_staging_and_restore_progress_callbacks_cover_all_phases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("disbott.downloader._ALLOW_INSECURE_LOCALHOST_FOR_TESTS", True)
     from disbott.hashing import compute_sources_sha256
     from disbott.sevenzip import _PROGRESS_RE
 

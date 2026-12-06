@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import threading
 
+from .dpapi import apply_restrictive_permissions
+
 
 class SecretRedactor(logging.Filter):
     """Logging filter that scrubs registered secrets and common token patterns."""
@@ -17,7 +19,7 @@ class SecretRedactor(logging.Filter):
         re.compile(r"(BW_SESSION[\"':=\s]+)[A-Za-z0-9+/=]{16,}", re.IGNORECASE),
         re.compile(r"(BW_MASTER_PASS[\"':=\s]+)(\S+)", re.IGNORECASE),
         re.compile(r"((?:app_password|password)[\"':=\s]+)(\S+)", re.IGNORECASE),
-        re.compile(r"([?&](?:token|ex|is|hm)=)([^&\s\"']+)", re.IGNORECASE),
+        re.compile(r"([?&](?:token|ex|is|hm)=|\btoken=)([^&\s\"']+)", re.IGNORECASE),
         re.compile(r"(-p\s*)(\S+)"),
     )
 
@@ -71,11 +73,19 @@ def scrub_text(text: str) -> str:
     return _REDACTOR.scrub(text)
 
 
+class _ScrubbingFormatter(logging.Formatter):
+    """Formatter that scrubs the entire formatted output including exception tracebacks."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return _REDACTOR.scrub(super().format(record))
+
+
 def configure_logging(logs_dir: Path, level: int = logging.INFO) -> logging.Logger:
     """Configure rotating info/debug logs and dedicated error.log."""
     global _CONFIGURED_DIR
     resolved_dir = logs_dir.resolve()
     resolved_dir.mkdir(parents=True, exist_ok=True)
+    apply_restrictive_permissions(resolved_dir, is_dir=True)
     logger = logging.getLogger("disbott")
     logger.setLevel(level)
     logger.propagate = False
@@ -91,7 +101,7 @@ def configure_logging(logs_dir: Path, level: int = logging.INFO) -> logging.Logg
             pass
     _CONFIGURED_DIR = resolved_dir
 
-    fmt = logging.Formatter(
+    fmt = _ScrubbingFormatter(
         "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 from tkinter import messagebox
+from typing import Any
 import webbrowser
 
 import pytest
@@ -12,7 +13,7 @@ import requests
 
 from disbott.bitwarden import BitwardenClient
 from disbott.bot.tracker import ArchiveTrackerStore, parse_chunk_filename
-from disbott.config import find_executable, find_sevenzip
+from disbott.config import AppConfig, find_executable, find_sevenzip
 from disbott.discord_api import DiscordRestClient, validate_discord_channel_url
 from disbott.downloader import download_chunk_with_resume
 from disbott.exceptions import BitwardenError, DiscordAPIError, DisbottError, ManifestError, SevenZipError
@@ -295,3 +296,258 @@ def test_staging_manifest_strips_local_paths_and_scrubs_cdn_urls(tmp_path: Path)
         assert "dpapi:" in state_raw
         reloaded_store = ArchiveTrackerStore(state_file)
         assert "secretarc" in reloaded_store.archives
+
+
+def test_downloader_and_cdn_reject_ssrf_http_and_cross_host_redirects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for bad_url in (
+        "http://cdn.discordapp.com/attachments/1/2/a.7z.001",
+        "https://evil.example/a.7z.001",
+        "http://127.0.0.1:8080/secret",
+        "https://169.254.169.254/latest/meta-data/",
+    ):
+        with pytest.raises(ManifestError) as exc_info:
+            download_chunk_with_resume(lambda u=bad_url: u, tmp_path / "out.bin")
+        assert exc_info.value.code == "ERR_UNSAFE_URL"
+
+    class _FakeResp:
+        def __init__(self, status_code: int, headers: dict[str, str]) -> None:
+            self.status_code = status_code
+            self.headers = headers
+
+        def close(self) -> None:
+            return None
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    monkeypatch.setattr(
+        requests,
+        "get",
+        lambda *_a, **_kw: _FakeResp(302, {"Location": "http://127.0.0.1:9999/steal"}),
+    )
+    with pytest.raises(ManifestError) as redir_exc:
+        download_chunk_with_resume(
+            lambda: "https://cdn.discordapp.com/attachments/1/2/a.7z.001",
+            tmp_path / "out2.bin",
+        )
+    assert redir_exc.value.code == "ERR_UNSAFE_URL"
+
+    dc = DiscordRestClient("BotToken_ABCDEFGHIJKLMNOP")
+    with pytest.raises(DiscordAPIError) as cdn_exc:
+        dc.fetch_attachment_bytes("https://cdn.discordapp.com/attachments/1/2/a.staging.json")
+    assert cdn_exc.value.code == "ERR_UNSAFE_URL"
+
+
+def test_bitwarden_blocks_flag_and_cmd_metachar_injection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    fake_cmd = tmp_path / "bw.cmd"
+    fake_cmd.write_text("@echo off\r\n", encoding="utf-8")
+    bw = BitwardenClient(fake_cmd, session_key="SESSION_VALID_TOKEN_123")
+    bw.ensure_unlocked = lambda: None  # type: ignore[method-assign]
+
+    with pytest.raises(BitwardenError):
+        bw.get_archive_credentials("ok.7z", item_name="--delete")
+    with pytest.raises(BitwardenError):
+        bw._run_bw(["list", "items", "--search", "foo & calc.exe"])
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        if "sync" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            '[{"id":"bw-1","name":"Safe & Sound","login":{"username":"ok.7z","password":"Pw!1234567890"}}]',
+            "",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    item, pw = bw.get_archive_credentials("ok.7z", item_name="Safe & Sound")
+    assert item["id"] == "bw-1"
+    assert pw == "Pw!1234567890"
+    assert all("--search" not in c for c in seen_cmds)
+
+
+def test_sevenzip_blocks_pre_extraction_symlinks_and_strips_bw_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_7z = tmp_path / "7z.exe"
+    fake_7z.write_bytes(b"")
+    vol = tmp_path / "demo.7z.001"
+    vol.write_bytes(b"dummy")
+    sz = SevenZipClient(fake_7z)
+
+    monkeypatch.setenv("BW_SESSION", "SENSITIVE_VAULT_SESSION_999")
+    seen_envs: list[dict[str, str]] = []
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            import io
+
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(
+                b"----------\nPath = sub\nAttributes = L\nSymbolic Link = C:\\Windows\\System32\n\n"
+            )
+            self.stderr = io.BytesIO(b"")
+            self.returncode = 0
+
+        def wait(self) -> int:
+            return 0
+
+    import subprocess
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        seen_envs.append(dict(kwargs.get("env") or {}))
+        assert cmd[1] == "l"  # extraction 'x' must never run when pre-check fails
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    with pytest.raises(SevenZipError) as exc_info:
+        sz.extract_archive(vol, tmp_path / "out", "StrongPass!1")
+    assert exc_info.value.code == "ERR_UNSAFE_SYMLINK"
+    assert len(seen_envs) == 1
+    assert "BW_SESSION" not in seen_envs[0]
+
+
+def test_private_title_mode_never_leaks_original_name_through_sync(tmp_path: Path) -> None:
+    from disbott.models import IndexManifest
+    from disbott.scan import sync_archive_with_discord
+    from disbott.staging import prepare_and_stage
+
+    class _MockBw:
+        def ensure_unlocked(self) -> None:
+            return None
+
+        def generate_password(self, length: int = 32) -> str:
+            return "StrongGeneratedPassword!2026_"[:length]
+
+        def create_archive_item(
+            self,
+            archive_filename: str,
+            password: str,
+            notes: str,
+            *,
+            item_name: str | None = None,
+        ) -> dict[str, Any]:
+            return {"id": "bw-priv-1", "name": item_name or archive_filename}
+
+        def update_item_notes(self, item_id: str, _notes: str) -> dict[str, Any]:
+            return {"id": item_id}
+
+    class _MockSz:
+        def create_split_archive(
+            self,
+            source_path: Any,
+            archive_base_path: Path,
+            password: str,
+            **_kw: Any,
+        ) -> list[Path]:
+            archive_base_path.parent.mkdir(parents=True, exist_ok=True)
+            p = archive_base_path.with_name(archive_base_path.name + ".001")
+            p.write_bytes(b"encrypted-data")
+            return [p]
+
+        def test_archive(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    cfg = AppConfig(base_dir=tmp_path, private_title_mode=True)
+    src = tmp_path / "TopSecretPayroll.xlsx"
+    src.write_bytes(b"payroll-secret")
+    manifest, _mp = prepare_and_stage(
+        src,
+        cfg,
+        private_title_mode=True,
+        bw_client=_MockBw(),  # type: ignore[arg-type]
+        sz_client=_MockSz(),  # type: ignore[arg-type]
+    )
+    assert "TopSecretPayroll" not in manifest.bitwarden_item_name
+    assert "TopSecretPayroll" not in manifest.original_name
+
+    # Syncing to tracker and exporting index must preserve privacy
+    store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
+    store.register_staging_manifest(manifest, guild_id="1", channel_id="2")
+    idx_path = store.export_index_file(manifest.archive_name, cfg.resolved_bot_data_dir() / "indexes")
+    assert idx_path is not None
+    exported = idx_path.read_text(encoding="utf-8")
+    assert "TopSecretPayroll" not in exported
+    assert IndexManifest.load(idx_path).bitwarden_item_name == manifest.archive_filename
+
+
+def test_exception_tracebacks_and_dpapi_downgrade_are_protected(tmp_path: Path) -> None:
+    from disbott.auth import AppAuthManager
+    from disbott.dpapi import unprotect_secret
+    from disbott.exceptions import AuthError
+
+    logs_dir = tmp_path / "logs"
+    logger = configure_logging(logs_dir)
+    try:
+        raise RuntimeError("Crash with ?ex=1&hm=TRACEBACK_SECRET_HMAC and token=BRIDGE_SECRET_999")
+    except RuntimeError:
+        logger.exception("Unhandled worker failure")
+    for h in logger.handlers:
+        h.flush()
+    err_txt = (logs_dir / "error.log").read_text(encoding="utf-8")
+    assert "TRACEBACK_SECRET_HMAC" not in err_txt
+    assert "BRIDGE_SECRET_999" not in err_txt
+
+    if sys.platform == "win32":
+        with pytest.raises(DisbottError):
+            unprotect_secret("plaintext-not-dpapi", require_dpapi_on_windows=True)
+        auth_file = tmp_path / "auth.json"
+        auth_file.write_text('{"kdf":"scrypt","salt_b64":"AAAA","password_hash":"AAAA"}', encoding="utf-8")
+        with pytest.raises(AuthError):
+            AppAuthManager(tmp_path).load_record()
+
+
+def test_uploader_script_uses_header_token_and_rejects_bad_status_index(tmp_path: Path) -> None:
+    from disbott.uploader import generate_discord_paste_script
+
+    script = generate_discord_paste_script(port=45678, token="tok_header_only", delay_ms=1000)
+    assert "'X-Disbott-Token': TOKEN" in script
+    assert "?token=" not in script
+
+    job_dir = tmp_path / "staging" / "sec2"
+    job_dir.mkdir(parents=True)
+    c1 = job_dir / "sec2.7z.001"
+    c1.write_bytes(b"abc")
+    manifest = StagingManifest(
+        archive_name="sec2",
+        archive_filename="sec2.7z",
+        original_name="src.bin",
+        original_size=3,
+        original_sha256=None,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=1,
+        bitwarden_item_name="sec2.7z",
+        bitwarden_item_id=None,
+        staging_dir=str(job_dir),
+        chunks=[StagingChunk(index=1, filename="sec2.7z.001", size=3, sha256="a" * 64)],
+    )
+    mp = job_dir / "sec2.staging.json"
+    manifest.save(mp)
+    srv = LocalUploadServer(manifest, mp)
+    port = srv.start()
+    try:
+        res = requests.post(
+            f"http://127.0.0.1:{port}/status",
+            headers={"Origin": "https://discord.com", "X-Disbott-Token": srv.token},
+            json={"event": "file_progress", "index": "not-an-int"},
+            timeout=5,
+        )
+        assert res.status_code == 400
+    finally:
+        srv.stop()

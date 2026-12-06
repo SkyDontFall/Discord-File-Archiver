@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 import sys
 
-from .dpapi import protect_secret, unprotect_secret
+from .dpapi import apply_restrictive_permissions, protect_secret, unprotect_secret
 from .logging_utils import register_secret
 from .models import save_json_atomic
 
@@ -163,6 +163,7 @@ class AppConfig:
 
         cfg_path = self.config_file_path()
         save_json_atomic(cfg_path, data)
+        apply_restrictive_permissions(cfg_path)
         return cfg_path
 
     @classmethod
@@ -202,7 +203,7 @@ class AppConfig:
 
         enc_token = str(raw.get("discord_bot_token_enc", ""))
         if enc_token:
-            cfg.discord_bot_token = unprotect_secret(enc_token)
+            cfg.discord_bot_token = unprotect_secret(enc_token, require_dpapi_on_windows=True)
         else:
             cfg.discord_bot_token = str(raw.get("discord_bot_token", ""))
 

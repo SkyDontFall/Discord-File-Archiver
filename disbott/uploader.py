@@ -149,9 +149,9 @@ def generate_discord_paste_script(
 
   async function report(payload) {{
     try {{
-      await fetch(`${{BASE}}/status?token=${{encodeURIComponent(TOKEN)}}`, {{
+      await fetch(`${{BASE}}/status`, {{
         method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
+        headers: {{ 'Content-Type': 'application/json', 'X-Disbott-Token': TOKEN }},
         body: JSON.stringify(payload),
       }});
     }} catch (_e) {{}}
@@ -701,7 +701,9 @@ def generate_discord_paste_script(
 
   let manifest;
   try {{
-    const res = await fetch(`${{BASE}}/manifest?token=${{encodeURIComponent(TOKEN)}}`);
+    const res = await fetch(`${{BASE}}/manifest`, {{
+      headers: {{ 'X-Disbott-Token': TOKEN }},
+    }});
     if (!res.ok) throw new Error(`HTTP ${{res.status}}`);
     manifest = await res.json();
   }} catch (err) {{
@@ -837,7 +839,7 @@ def generate_discord_paste_script(
         const diskFile = await localDiskHandles.get(meta.name).getFile();
         file = diskFile;
       }} else {{
-        const fileUrl = `${{BASE}}/files/${{encodeURIComponent(meta.name)}}?token=${{encodeURIComponent(TOKEN)}}`;
+        const fileUrl = `${{BASE}}/files/${{encodeURIComponent(meta.name)}}`;
         const SLICE_BYTES = 64 * 1024 * 1024;
         const maxAttempts = 3;
         let lastErr = null;
@@ -846,7 +848,10 @@ def generate_discord_paste_script(
             activeAbort = new AbortController();
             const useSlices = attempt > 1 && (meta.size || 0) > SLICE_BYTES;
             if (!useSlices) {{
-              const fileRes = await fetch(fileUrl, {{ signal: activeAbort.signal }});
+              const fileRes = await fetch(fileUrl, {{
+                signal: activeAbort.signal,
+                headers: {{ 'X-Disbott-Token': TOKEN }},
+              }});
               if (!fileRes.ok) {{
                 const err = new Error(`HTTP ${{fileRes.status}}`);
                 err.httpStatus = fileRes.status;
@@ -895,7 +900,7 @@ def generate_discord_paste_script(
                 setHud(null, meta.name, `Fetching slice ${{sIdx + 1}} / ${{totalSlices}} (retry ${{attempt}}/${{maxAttempts}})...`);
                 const sliceRes = await fetch(fileUrl, {{
                   signal: activeAbort.signal,
-                  headers: {{ Range: `bytes=${{start}}-${{end}}` }},
+                  headers: {{ Range: `bytes=${{start}}-${{end}}`, 'X-Disbott-Token': TOKEN }},
                 }});
                 if (!sliceRes.ok) {{
                   const err = new Error(`HTTP ${{sliceRes.status}}`);
@@ -1055,7 +1060,8 @@ def generate_discord_paste_script(
       // Poll passive Discord Bot confirmation
       try {{
         const botRes = await fetch(
-          `${{BASE}}/bot-confirm?archive=${{encodeURIComponent(manifest.archive_name)}}&filename=${{encodeURIComponent(meta.name)}}&token=${{encodeURIComponent(TOKEN)}}`
+          `${{BASE}}/bot-confirm?archive=${{encodeURIComponent(manifest.archive_name)}}&filename=${{encodeURIComponent(meta.name)}}`,
+          {{ headers: {{ 'X-Disbott-Token': TOKEN }} }}
         );
         if (botRes.ok) {{
           const botJson = await botRes.json();
@@ -1559,8 +1565,12 @@ class LocalUploadServer:
 
                 event = str(data.get("event", ""))
                 filename = str(data.get("filename", ""))
-                idx = int(data.get("index", 0) or 0)
-                total = int(data.get("total", len(parent.files)) or len(parent.files))
+                try:
+                    idx = int(data.get("index", 0) or 0)
+                    total = int(data.get("total", len(parent.files)) or len(parent.files))
+                except (TypeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid index or total"})
+                    return
                 msg = str(data.get("message", ""))
 
                 if event == "start":

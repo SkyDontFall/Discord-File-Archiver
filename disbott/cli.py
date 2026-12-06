@@ -89,6 +89,10 @@ def _cmd_preflight(config: AppConfig, args: argparse.Namespace) -> int:
 
 def _cmd_config(config: AppConfig, args: argparse.Namespace) -> int:
     if args.bot_token is not None:
+        _CONSOLE.print(
+            "[yellow]Warning: Passing --bot-token on the command line exposes secrets in shell history; "
+            "prefer 'disbott config --interactive'.[/yellow]"
+        )
         config.discord_bot_token = args.bot_token
     if getattr(args, "channel_url", None):
         details = parse_discord_url_details(args.channel_url)
@@ -352,6 +356,10 @@ def _cmd_bot(config: AppConfig, _args: argparse.Namespace) -> int:
 
 
 def _cmd_discover(config: AppConfig, args: argparse.Namespace) -> int:
+    if args.bot_token:
+        _CONSOLE.print(
+            "[yellow]Warning: Passing --bot-token on the command line exposes secrets in shell history.[/yellow]"
+        )
     token = args.bot_token or config.discord_bot_token
     dc = DiscordRestClient(token)
     info = dc.discover_servers_and_channels(forum_only=True)
@@ -467,7 +475,7 @@ def main(argv: list[str] | None = None) -> int:
         "discover": _cmd_discover,
         "guide": _cmd_guide,
     }
-    _PROTECTED_COMMANDS = {"stage", "upload", "bot", "restore", "inspect", "config"}
+    _PROTECTED_COMMANDS = {"stage", "upload", "bot", "restore", "inspect", "config", "discover"}
     try:
         if args.command in _PROTECTED_COMMANDS:
             verify_cli_auth_if_configured(Path.cwd())

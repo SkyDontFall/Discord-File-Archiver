@@ -12,7 +12,7 @@ from .config import AppConfig
 from .discord_api import DiscordRestClient
 from .downloader import download_chunk_with_resume
 from .exceptions import DisbottError, ManifestError
-from .hashing import compute_sha256, format_bytes
+from .hashing import compute_directory_sha256, compute_sha256, compute_sources_sha256, format_bytes
 from .models import IndexChunk, IndexManifest, RetrievalState
 from .preflight import check_disk_space
 from .sevenzip import SevenZipClient
@@ -218,22 +218,32 @@ def retrieve_and_restore(
     state.extracted = True
 
     if index.original_sha256 and index.original_name:
-        restored_file = extracted_dir / index.original_name
-        if restored_file.is_file():
-            verify_lbl = f"Verifying {index.original_name}"
+        restored_target = extracted_dir / index.original_name
+        verify_lbl = f"Verifying {index.original_name}"
+        pct_cb = (
+            (lambda done, tot: emit_overall("extract", 96.0 + (done / max(1, tot)) * 3.5, verify_lbl))
+            if overall_progress_cb is not None
+            else None
+        )
+        actual_sha: str | None = None
+        if restored_target.is_file():
             emit(f"Verifying restored file SHA-256 for {index.original_name}...")
             emit_overall("extract", 96.0, verify_lbl)
-            actual_sha = compute_sha256(
-                restored_file,
-                progress_cb=(
-                    (lambda done, tot: emit_overall("extract", 96.0 + (done / max(1, tot)) * 3.5, verify_lbl))
-                    if overall_progress_cb is not None
-                    else None
-                ),
-            )
+            actual_sha = compute_sha256(restored_target, progress_cb=pct_cb)
+        elif restored_target.is_dir():
+            emit(f"Verifying restored folder SHA-256 for {index.original_name}...")
+            emit_overall("extract", 96.0, verify_lbl)
+            actual_sha = compute_directory_sha256(restored_target, progress_cb=pct_cb)
+        else:
+            top_entries = sorted(extracted_dir.iterdir(), key=lambda p: p.name)
+            if top_entries:
+                emit(f"Verifying restored tree SHA-256 for {index.original_name}...")
+                emit_overall("extract", 96.0, verify_lbl)
+                actual_sha = compute_sources_sha256(top_entries, progress_cb=pct_cb)
+        if actual_sha is not None:
             if actual_sha.lower() != index.original_sha256.lower():
                 raise DisbottError(
-                    f"Restored file SHA-256 mismatch for '{index.original_name}'!",
+                    f"Restored output SHA-256 mismatch for '{index.original_name}'!",
                     code="ERR_RESTORED_HASH_MISMATCH",
                     remediation="Re-run retrieval to re-verify downloaded chunks.",
                     details={"expected": index.original_sha256, "actual": actual_sha},

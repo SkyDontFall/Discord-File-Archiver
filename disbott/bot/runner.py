@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 from ..config import AppConfig
 from ..exceptions import DiscordAuthError, DisbottError
+from ..logging_utils import scrub_text
 
 if TYPE_CHECKING:
     from .discord_bot import DisbottTrackerBot
@@ -105,7 +106,7 @@ class _CallbackLogHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            self.callback(self.format(record))
+            self.callback(scrub_text(self.format(record)))
         except Exception:
             pass
 

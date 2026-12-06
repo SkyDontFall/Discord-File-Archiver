@@ -14,7 +14,7 @@ from typing import Callable, Sequence
 
 from .bitwarden import BitwardenClient, format_bitwarden_item_name
 from .config import AppConfig
-from .dpapi import protect_secret, unprotect_secret
+from .dpapi import apply_restrictive_permissions, protect_secret, unprotect_secret
 from .exceptions import ArchiveIntegrityError, DisbottError, SevenZipError
 from .hashing import compute_directory_size, compute_sources_sha256, compute_sha256, format_bytes
 from .models import StagingChunk, StagingManifest, save_json_atomic, utc_now_iso
@@ -106,8 +106,8 @@ def _record_private_title_mapping(bot_data_dir: Path, archive_name: str, real_na
         try:
             raw = json.loads(map_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and "dpapi_titles" in raw:
-                mapping = json.loads(unprotect_secret(str(raw["dpapi_titles"])))
-            elif isinstance(raw, dict):
+                mapping = json.loads(unprotect_secret(str(raw["dpapi_titles"]), require_dpapi_on_windows=True))
+            elif isinstance(raw, dict) and sys.platform != "win32":
                 mapping = {str(k): str(v) for k, v in raw.items()}
         except Exception:
             mapping = {}
@@ -117,6 +117,7 @@ def _record_private_title_mapping(bot_data_dir: Path, archive_name: str, real_na
     else:
         payload = mapping
     save_json_atomic(map_path, payload)
+    apply_restrictive_permissions(map_path)
 
 
 def prepare_and_stage(
@@ -318,6 +319,7 @@ def prepare_and_stage(
         )
     emit_pct(99)
 
+    public_bw_item_name = archive_filename if use_private_title else bw_item_name
     manifest = StagingManifest(
         archive_name=base_name,
         archive_filename=archive_filename,
@@ -327,7 +329,7 @@ def prepare_and_stage(
         is_directory=is_dir,
         chunk_size_mb=config.chunk_size_mb,
         total_chunks=len(staging_chunks),
-        bitwarden_item_name=bw_item_name,
+        bitwarden_item_name=public_bw_item_name,
         bitwarden_item_id=bw_item_id or None,
         staging_dir=str(job_staging_dir),
         private_title=use_private_title,

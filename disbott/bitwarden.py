@@ -21,6 +21,9 @@ from .retry import RetryPolicy, execute_with_retry
 
 _LOG = logging.getLogger("disbott.bitwarden")
 _ITEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,127}$")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CMD_META_RE = re.compile(r'[\x00\r\n&|<>^%!"]')
+_SAFE_SEARCH_RE = re.compile(r"^[A-Za-z0-9._ \-]{1,256}$")
 
 BITWARDEN_FORMAT_PLACEHOLDERS: tuple[tuple[str, str], ...] = (
     ("{datetime}", "Local date and time (YYYY-MM-DD HH:MM:SS)"),
@@ -74,6 +77,21 @@ def _validate_bw_item_id(item_id: str) -> str:
     return item_id
 
 
+def _validate_search_term(term: str, field_name: str = "search term") -> str:
+    cleaned = str(term or "").strip()
+    if not cleaned or _CONTROL_CHARS_RE.search(cleaned):
+        raise BitwardenError(
+            f"Invalid {field_name}.",
+            code="ERR_BW_INVALID_QUERY",
+        )
+    if cleaned.startswith("-"):
+        raise BitwardenError(
+            f"{field_name} must not start with '-'.",
+            code="ERR_BW_INVALID_QUERY",
+        )
+    return cleaned
+
+
 @dataclass(frozen=True)
 class BitwardenStatus:
     status: str  # "unauthenticated" | "locked" | "unlocked"
@@ -113,6 +131,12 @@ class BitwardenClient:
             env.update(extra_env)
 
         if self.exe_path.suffix.lower() in (".cmd", ".bat"):
+            for arg in args:
+                if _CMD_META_RE.search(arg):
+                    raise BitwardenError(
+                        "Refusing unsafe characters for Windows batch wrapper argument.",
+                        code="ERR_BW_INVALID_QUERY",
+                    )
             cmd = ["cmd.exe", "/c", str(self.exe_path), *args]
         else:
             cmd = [str(self.exe_path), *args]
@@ -149,7 +173,7 @@ class BitwardenClient:
             data = json.loads(res.stdout)
         except json.JSONDecodeError as exc:
             raise BitwardenError(
-                f"Unexpected non-JSON output from 'bw status': {res.stdout}",
+                f"Unexpected non-JSON output from 'bw status': {scrub_text(res.stdout)}",
             ) from exc
         return BitwardenStatus(
             status=str(data.get("status", "unauthenticated")),
@@ -308,22 +332,30 @@ class BitwardenClient:
             )
         self.sync()
 
+    def _list_items_matching(self, term: str) -> list[dict[str, Any]]:
+        """List Bitwarden items safely, avoiding --search CLI args on .cmd shims or special chars."""
+        safe_term = _validate_search_term(term, "Bitwarden search term")
+        is_batch = self.exe_path.suffix.lower() in (".cmd", ".bat")
+        if is_batch or not _SAFE_SEARCH_RE.match(safe_term):
+            res = self._run_bw(["list", "items"], timeout=45)
+        else:
+            res = self._run_bw(["list", "items", "--search", safe_term], timeout=45)
+        if res.returncode != 0:
+            raise BitwardenError(
+                f"Bitwarden search failed for '{safe_term}': {scrub_text(res.stderr.strip())}",
+            )
+        return list(json.loads(res.stdout or "[]"))
+
     def archive_item_exists(self, archive_filename: str) -> bool:
         """Return True if any vault Login item already uses archive_filename as its username or name."""
         self.ensure_unlocked()
-        if archive_filename.startswith("-"):
-            raise BitwardenError("Archive filename must not start with '-'.", code="ERR_BW_INVALID_QUERY")
+        safe_filename = _validate_search_term(archive_filename, "Archive filename")
         try:
             self.sync()
         except BitwardenSyncError as exc:
             _LOG.warning("Bitwarden sync before name check failed, checking local cache: %s", exc)
-        res = self._run_bw(["list", "items", "--search", archive_filename], timeout=45)
-        if res.returncode != 0:
-            raise BitwardenError(
-                f"Bitwarden search failed for '{archive_filename}': {scrub_text(res.stderr.strip())}",
-            )
-        target = archive_filename.lower()
-        for item in json.loads(res.stdout or "[]"):
+        target = safe_filename.lower()
+        for item in self._list_items_matching(safe_filename):
             username = str((item.get("login") or {}).get("username") or "").lower()
             if username == target or str(item.get("name") or "").lower() == target:
                 return True
@@ -338,8 +370,8 @@ class BitwardenClient:
     ) -> tuple[dict[str, Any], str]:
         """Look up the Bitwarden login item by exact ID or archive_filename and return (item, password)."""
         self.ensure_unlocked()
-        if archive_filename.startswith("-"):
-            raise BitwardenError("Archive filename must not start with '-'.", code="ERR_BW_INVALID_QUERY")
+        safe_archive = _validate_search_term(archive_filename, "Archive filename")
+        safe_item_name = _validate_search_term(item_name, "Bitwarden item name") if item_name else None
         # Best effort sync so items created on other devices are found
         try:
             self.sync()
@@ -360,29 +392,21 @@ class BitwardenClient:
                     pass
             _LOG.warning("Exact Bitwarden item_id lookup (%s) failed; falling back to username search.", item_id)
 
-        search_term = archive_filename
-        res = self._run_bw(["list", "items", "--search", search_term], timeout=45)
-        if res.returncode != 0:
-            raise BitwardenError(
-                f"Bitwarden search failed for '{search_term}': {scrub_text(res.stderr.strip())}",
-            )
-        items = json.loads(res.stdout)
+        items = self._list_items_matching(safe_archive)
 
         matches: list[dict[str, Any]] = []
         for item in items:
             login = item.get("login") or {}
             username = login.get("username")
             name = item.get("name")
-            if username == archive_filename or (item_name and name == item_name):
+            if username == safe_archive or (safe_item_name and name == safe_item_name):
                 matches.append(item)
 
-        if not matches and item_name and item_name != archive_filename:
-            res2 = self._run_bw(["list", "items", "--search", item_name], timeout=45)
-            if res2.returncode == 0:
-                for item in json.loads(res2.stdout):
-                    login = item.get("login") or {}
-                    if item.get("name") == item_name or login.get("username") == archive_filename:
-                        matches.append(item)
+        if not matches and safe_item_name and safe_item_name != safe_archive:
+            for item in self._list_items_matching(safe_item_name):
+                login = item.get("login") or {}
+                if item.get("name") == safe_item_name or login.get("username") == safe_archive:
+                    matches.append(item)
 
         if not matches:
             raise BitwardenError(
