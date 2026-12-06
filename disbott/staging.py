@@ -148,6 +148,17 @@ def prepare_and_stage(
         if status_cb is not None:
             status_cb(msg)
 
+    last_pct = -1
+
+    def emit_pct(pct: float) -> None:
+        nonlocal last_pct
+        if progress_cb is None:
+            return
+        val = max(0, min(100, int(round(pct))))
+        if val > last_pct:
+            last_pct = val
+            progress_cb(val)
+
     sources = [source_path] if isinstance(source_path, Path) else list(source_path)
     if not sources:
         raise SevenZipError(
@@ -193,7 +204,17 @@ def prepare_and_stage(
     check_disk_space(config.resolved_staging_dir(), source_size, safety_factor=1.25)
 
     emit("Hashing: Computing Source SHA-256 checksum...")
-    original_sha256 = compute_sources_sha256(sources)
+    emit_pct(0)
+    original_sha256 = compute_sources_sha256(
+        sources,
+        total_bytes=source_size,
+        progress_cb=(
+            (lambda done, tot: emit_pct((done / tot) * 15.0) if tot > 0 else None)
+            if progress_cb is not None
+            else None
+        ),
+    )
+    emit_pct(15)
     sha_note_label = f"{original_sha256} (directory tree)" if is_dir else original_sha256
 
     emit("Bitwarden: Generating encryption secret and creating vault entry...")
@@ -222,6 +243,7 @@ def prepare_and_stage(
         item_name=bw_item_name,
     )
     bw_item_id = str(bw_item.get("id", ""))
+    emit_pct(17)
 
     volumes: list[Path] = []
     try:
@@ -235,10 +257,16 @@ def prepare_and_stage(
                 volume_size_mb=config.chunk_size_mb,
                 compression_level=config.compression_level,
                 volume_spec=volume_spec,
-                progress_cb=progress_cb,
+                progress_cb=(lambda p: emit_pct(17.0 + p * 0.51)) if progress_cb is not None else None,
             )
+            emit_pct(68)
             emit(f"7-Zip: Running integrity test (7z t) across {len(created)} volume(s)...")
-            sz.test_archive(created[0], password)
+            sz.test_archive(
+                created[0],
+                password,
+                progress_cb=(lambda p: emit_pct(68.0 + p * 0.16)) if progress_cb is not None else None,
+            )
+            emit_pct(84)
             return created
 
         volumes = execute_with_retry(
@@ -268,17 +296,27 @@ def prepare_and_stage(
 
     emit("Hashing: Computing SHA-256 checksums for staging chunks...")
 
+    vol_sizes = [vol.stat().st_size for vol in volumes]
+    total_vol_bytes = sum(vol_sizes)
+    hashed_bytes = 0
     staging_chunks: list[StagingChunk] = []
-    for idx, vol in enumerate(volumes, start=1):
-        chunk_hash = compute_sha256(vol)
+    for idx, (vol, vol_size) in enumerate(zip(volumes, vol_sizes), start=1):
+        vol_cb = (
+            (lambda done, _tot, base=hashed_bytes: emit_pct(84.0 + ((base + done) / total_vol_bytes) * 15.0))
+            if progress_cb is not None and total_vol_bytes > 0
+            else None
+        )
+        chunk_hash = compute_sha256(vol, progress_cb=vol_cb)
+        hashed_bytes += vol_size
         staging_chunks.append(
             StagingChunk(
                 index=idx,
                 filename=vol.name,
-                size=vol.stat().st_size,
+                size=vol_size,
                 sha256=chunk_hash,
             )
         )
+    emit_pct(99)
 
     manifest = StagingManifest(
         archive_name=base_name,
@@ -322,6 +360,7 @@ def prepare_and_stage(
             _LOG.warning("Failed to update Bitwarden item notes after staging: %s", exc)
             emit(f"Warning: Bitwarden notes update failed ({exc}); initial notes with Source SHA-256 are preserved.")
 
+    emit_pct(100)
     emit(f"Staging complete! {len(staging_chunks)} chunk(s) ready in {job_staging_dir}")
     return manifest, manifest_path
 

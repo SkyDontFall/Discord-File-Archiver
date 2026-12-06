@@ -272,13 +272,20 @@ def test_upload_events_update_chunk_states(tmp_path: Path) -> None:
     from disbott.web_api import _ChunkView
 
     api, events, _ = _unlocked(tmp_path)
-    api._chunks = {"A.7z.001": _ChunkView("A.7z.001", 10, "h"), "A.7z.002": _ChunkView("A.7z.002", 10, "h")}
+    api._chunks = {"A.7z.001": _ChunkView("A.7z.001", 1000, "h"), "A.7z.002": _ChunkView("A.7z.002", 3000, "h")}
     api._on_upload_event("file_start", "A.7z.001", 1, 3)
+    api._on_upload_chunk_progress("A.7z.001", 48.5)
     api._on_upload_event("file_sent", "A.7z.002", 2, 3)
     api._on_upload_event("file_sent", "A.staging.json", 3, 3)  # not a chunk: ignored
     chunks = {c["name"]: c for c in api.get_state()["backup"]["chunks"]}
     assert chunks["A.7z.001"]["state"] == "uploading"
+    assert chunks["A.7z.001"]["progress"] == 48.5
     assert chunks["A.7z.002"]["state"] == "confirmed"
+    assert chunks["A.7z.002"]["progress"] == 100.0
+
+    # Overall confirmed progress is byte-weighted (3000 / 4000 = 75%), not chunk count (50%)
+    api._sync_chunk_views_from_confirmed({"A.7z.002"}, reset_missing=False)
+    assert api.get_state()["backup"]["uploadProgress"] == 75.0
 
 
 def test_open_external_only_allows_discord(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

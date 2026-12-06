@@ -192,7 +192,16 @@ function createFakeDom(testMode) {
           // Discord clears composer immediately while chat message shows an active upload progressbar!
           composerAttachmentEl = null;
           const msgId = `chat-messages-new${msgSeq++}`;
-          const progressEl = { role: 'progressbar' };
+          const progressEl = {
+            role: 'progressbar',
+            _pct: '25',
+            getAttribute(attr) {
+              if (attr === 'aria-valuenow') return this._pct;
+              if (attr === 'aria-valuemin') return '0';
+              if (attr === 'aria-valuemax') return '100';
+              return null;
+            },
+          };
           const msgNode = {
             id: msgId,
             innerText: `${fname} Uploading...`,
@@ -214,6 +223,9 @@ function createFakeDom(testMode) {
               }
             }, 80);
           } else {
+            setTimeout(() => {
+              progressEl._pct = '75';
+            }, 90);
             // Keep message in Uploading state for 220ms before completing!
             setTimeout(() => {
               msgNode._uploading = false;

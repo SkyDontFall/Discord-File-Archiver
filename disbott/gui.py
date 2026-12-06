@@ -2396,11 +2396,8 @@ class DisbottApp(tk.Tk):
                     output_dir=out_dir,
                     bw_client=bw,
                     status_cb=lambda m: self._append_log(self.telemetry_log, m),
-                    chunk_progress_cb=lambda i, total, _fn: self._safe_after(
-                        lambda idx=i, tot=total: self.restore_progress.configure(value=int((idx - 1) / max(1, tot) * 70))
-                    ),
-                    extract_progress_cb=lambda pct: self._safe_after(
-                        lambda p=pct: self.restore_progress.configure(value=70 + int(p * 0.3))
+                    overall_progress_cb=lambda _ph, pct, _lbl: self._safe_after(
+                        lambda val=pct: self.restore_progress.configure(value=int(val))
                     ),
                 )
                 self._safe_after(lambda: self.restore_progress.configure(value=100))

@@ -13,7 +13,7 @@ from .exceptions import ArchiveIntegrityError, MissingDependencyError, SevenZipE
 from .logging_utils import scrub_text
 
 _LOG = logging.getLogger("disbott.sevenzip")
-_PROGRESS_RE = re.compile(r"(\d{1,3})%")
+_PROGRESS_RE = re.compile(r"(?:^|[\r\n])\s*(\d{1,3})%")
 _VOLUME_SPEC_RE = re.compile(r"^[1-9]\d*[bkmgBKMG]?$")
 
 
@@ -314,8 +314,9 @@ class SevenZipClient:
         stdout_chunks: list[str] = []
         last_pct = -1
         buf = ""
+        read_stdout = getattr(proc.stdout, "read1", proc.stdout.read)
         while True:
-            raw = proc.stdout.read(256)
+            raw = read_stdout(256)
             if not raw:
                 break
             text = raw.decode("utf-8", errors="replace")

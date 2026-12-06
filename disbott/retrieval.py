@@ -53,6 +53,7 @@ def retrieve_and_restore(
     status_cb: Callable[[str], None] | None = None,
     chunk_progress_cb: Callable[[int, int, str], None] | None = None,
     extract_progress_cb: Callable[[int], None] | None = None,
+    overall_progress_cb: Callable[[str, float, str], None] | None = None,
 ) -> Path:
     """
     Download all chunks referenced by index_path, fetch secret from Bitwarden, and decrypt.
@@ -65,6 +66,20 @@ def retrieve_and_restore(
         if status_cb is not None:
             status_cb(msg)
 
+    best_pct = -1.0
+
+    def emit_overall(phase: str, pct: float, label: str) -> None:
+        nonlocal best_pct
+        if overall_progress_cb is None:
+            return
+        clamped = max(0.0, min(100.0, float(pct)))
+        if clamped < best_pct:
+            clamped = best_pct
+        if clamped - best_pct >= 0.2 or clamped >= 100.0 or best_pct < 0:
+            best_pct = clamped
+            overall_progress_cb(phase, round(clamped, 1), label)
+
+    emit_overall("links", 0.0, "Loading index manifest")
     emit(f"Loading index manifest: {index_path.name}")
     index = IndexManifest.load(index_path)
     validate_index_completeness(index)
@@ -118,15 +133,19 @@ def retrieve_and_restore(
 
     state = RetrievalState.load_or_create(state_path, index.archive_name)
 
+    emit_overall("links", 2.0, "Checking Bitwarden secret")
     emit(f"Bitwarden: Looking up secret for '{index.archive_filename}'...")
     _item, password = bw.get_archive_credentials(
         index.archive_filename,
         item_name=index.bitwarden_item_name,
         item_id=index.bitwarden_item_id,
     )
+    emit_overall("links", 5.0, "Refreshing Discord links")
 
     sorted_chunks = sorted(index.chunks, key=lambda c: c.index)
     downloaded_files: list[Path] = []
+    total_chunk_bytes = sum(max(1, c.size) for c in sorted_chunks)
+    completed_bytes = 0
 
     for idx_pos, chunk in enumerate(sorted_chunks, start=1):
         dest_file = (chunks_dir / chunk.filename).resolve()
@@ -134,15 +153,38 @@ def retrieve_and_restore(
             raise ManifestError(f"Chunk path escapes chunks directory: {chunk.filename}", code="ERR_UNSAFE_PATH")
         if chunk_progress_cb is not None:
             chunk_progress_cb(idx_pos, len(sorted_chunks), chunk.filename)
+        dl_label = f"Downloading {chunk.filename} ({idx_pos}/{len(sorted_chunks)})"
+        emit_overall(
+            "download",
+            5.0 + (completed_bytes / total_chunk_bytes) * 65.0,
+            dl_label,
+        )
 
         emit(f"Downloading [{idx_pos}/{len(sorted_chunks)}]: {chunk.filename} ({format_bytes(chunk.size)})...")
         url_provider = _build_url_provider(chunk, dc)
+        chunk_weight = max(1, chunk.size)
+
+        def _on_dl_bytes(
+            done: int,
+            tot: int,
+            base: int = completed_bytes,
+            weight: int = chunk_weight,
+            lbl: str = dl_label,
+        ) -> None:
+            if tot <= 0:
+                return
+            frac = max(0.0, min(1.0, done / tot))
+            emit_overall("download", 5.0 + ((base + weight * frac) / total_chunk_bytes) * 65.0, lbl)
+
         saved_path, verified_hash = download_chunk_with_resume(
             url_provider,
             dest_file,
             expected_size=chunk.size if chunk.size > 0 else None,
             expected_sha256=chunk.sha256,
+            progress_cb=_on_dl_bytes if overall_progress_cb is not None else None,
         )
+        completed_bytes += chunk_weight
+        emit_overall("download", 5.0 + (completed_bytes / total_chunk_bytes) * 65.0, dl_label)
         downloaded_files.append(saved_path)
         state.completed_chunks[str(chunk.index)] = {
             "filename": chunk.filename,
@@ -153,17 +195,42 @@ def retrieve_and_restore(
 
     first_volume = chunks_dir / sorted_chunks[0].filename
     emit(f"7-Zip: Testing encrypted archive integrity on {first_volume.name}...")
-    sz.test_archive(first_volume, password)
+    emit_overall("extract", 70.0, "Verifying encrypted archive")
+    sz.test_archive(
+        first_volume,
+        password,
+        progress_cb=(
+            (lambda pct: emit_overall("extract", 70.0 + pct * 0.06, "Verifying encrypted archive"))
+            if overall_progress_cb is not None
+            else None
+        ),
+    )
 
     emit(f"7-Zip: Extracting decrypted archive into {extracted_dir}...")
-    sz.extract_archive(first_volume, extracted_dir, password, progress_cb=extract_progress_cb)
+    emit_overall("extract", 76.0, "Decrypting and extracting")
+
+    def _on_extract(pct: int) -> None:
+        if extract_progress_cb is not None:
+            extract_progress_cb(pct)
+        emit_overall("extract", 76.0 + pct * 0.20, "Decrypting and extracting")
+
+    sz.extract_archive(first_volume, extracted_dir, password, progress_cb=_on_extract)
     state.extracted = True
 
     if index.original_sha256 and index.original_name:
         restored_file = extracted_dir / index.original_name
         if restored_file.is_file():
+            verify_lbl = f"Verifying {index.original_name}"
             emit(f"Verifying restored file SHA-256 for {index.original_name}...")
-            actual_sha = compute_sha256(restored_file)
+            emit_overall("extract", 96.0, verify_lbl)
+            actual_sha = compute_sha256(
+                restored_file,
+                progress_cb=(
+                    (lambda done, tot: emit_overall("extract", 96.0 + (done / max(1, tot)) * 3.5, verify_lbl))
+                    if overall_progress_cb is not None
+                    else None
+                ),
+            )
             if actual_sha.lower() != index.original_sha256.lower():
                 raise DisbottError(
                     f"Restored file SHA-256 mismatch for '{index.original_name}'!",
@@ -174,6 +241,7 @@ def retrieve_and_restore(
             state.verified_output = True
 
     state.save(state_path)
+    emit_overall("done", 100.0, "Done")
     emit(f"Restoration complete! Files extracted to {extracted_dir}")
     return extracted_dir
 

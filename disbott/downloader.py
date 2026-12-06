@@ -49,11 +49,14 @@ def download_chunk_with_resume(
 
     # If the final file already exists on disk, verify it before skipping download.
     if dest_path.is_file():
-        actual_hash = compute_sha256(dest_path)
-        size_ok = expected_size is None or dest_path.stat().st_size == expected_size
+        actual_hash = compute_sha256(dest_path, progress_cb=progress_cb)
+        sz = dest_path.stat().st_size
+        size_ok = expected_size is None or sz == expected_size
         hash_ok = expected_sha256 is None or actual_hash.lower() == expected_sha256.lower()
         if size_ok and hash_ok:
             _LOG.info("Reusing verified local chunk %s", dest_path.name)
+            if progress_cb is not None:
+                progress_cb(sz, sz)
             return dest_path, actual_hash
         _LOG.warning("Existing chunk %s failed verification; re-downloading.", dest_path.name)
         dest_path.unlink(missing_ok=True)
