@@ -8,6 +8,7 @@ import {
   FileIcon,
   FolderIcon,
   FolderOpenIcon,
+  FolderPlusIcon,
   HistoryIcon,
   Loader2Icon,
   LockIcon,
@@ -130,20 +131,67 @@ function SourceCard() {
       </CardHeader>
       <CardContent className="flex flex-col gap-5">
         {backup.sourcePath ? (
-          <div className="flex items-center gap-3 rounded-xl border border-border bg-muted/40 p-3.5">
-            <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/15 text-primary">
-              {backup.sourceKind === "folder" ? <FolderIcon className="size-5" /> : <FileIcon className="size-5" />}
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-sm font-medium">{baseName(backup.sourcePath)}</div>
-              <div className="truncate text-xs text-muted-foreground">
-                {formatBytes(backup.sourceSizeBytes)} · {backup.sourcePath}
+          <div className="flex flex-col gap-3">
+            <div className="flex items-center gap-3 rounded-xl border border-border bg-muted/40 p-3.5">
+              <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/15 text-primary">
+                {backup.sourceKind === "folder" ? <FolderIcon className="size-5" /> : <FileIcon className="size-5" />}
               </div>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-medium">{baseName(backup.sourcePath)}</div>
+                <div className="truncate text-xs text-muted-foreground">
+                  {formatBytes(backup.sourceSizeBytes)} · {(backup.sourcePaths?.length ?? 0) > 1 ? `${backup.sourcePaths!.length} folders selected` : backup.sourcePath}
+                </div>
+              </div>
+              {!locked && backup.sourceKind === "folder" && (
+                <Button variant="outline" size="sm" onClick={() => void run("pick_source", "add_folder")} title="Add another folder to this archive">
+                  <FolderPlusIcon /> Add folder
+                </Button>
+              )}
+              {!backup.busy && (
+                <Button variant="ghost" size="icon-sm" onClick={() => void run("reset_backup")} title={backup.step === "source" ? "Clear source" : "Start over"}>
+                  <XIcon />
+                </Button>
+              )}
             </div>
-            {!backup.busy && (
-              <Button variant="ghost" size="icon-sm" onClick={() => void run("reset_backup")} title={backup.step === "source" ? "Clear source" : "Start over"}>
-                <XIcon />
-              </Button>
+            {!locked && (backup.subfolders?.length ?? 0) > 0 && (
+              <div className="rounded-xl border border-border bg-muted/20 p-3">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    Select folders inside {backup.parentFolder ? baseName(backup.parentFolder) : "folder"} (optional)
+                  </span>
+                  {backup.subfolders!.some((sf) => sf.selected) && (
+                    <button
+                      type="button"
+                      className="text-xs text-primary hover:underline"
+                      onClick={() => void run("set_subfolders", [])}
+                    >
+                      Use whole folder
+                    </button>
+                  )}
+                </div>
+                <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto">
+                  {backup.subfolders!.map((sf) => {
+                    const nextPaths = sf.selected
+                      ? backup.subfolders!.filter((x) => x.selected && x.path !== sf.path).map((x) => x.path)
+                      : [...backup.subfolders!.filter((x) => x.selected).map((x) => x.path), sf.path]
+                    return (
+                      <button
+                        key={sf.path}
+                        type="button"
+                        onClick={() => void run("set_subfolders", nextPaths)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-colors ${
+                          sf.selected
+                            ? "border-primary bg-primary/15 font-medium text-primary"
+                            : "border-border bg-background/60 text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        <FolderIcon className="size-3.5" />
+                        {sf.name}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
             )}
           </div>
         ) : (
@@ -159,8 +207,8 @@ function SourceCard() {
               <Button variant="outline" onClick={() => void run("pick_source", "file")}>
                 <FileIcon /> File
               </Button>
-              <Button variant="outline" onClick={() => void run("pick_source", "folder")}>
-                <FolderIcon /> Folder
+              <Button variant="outline" onClick={() => void run("pick_source", "folder")} title="Choose one or more folders (Ctrl+Click to multi-select)">
+                <FolderIcon /> Folder(s)
               </Button>
             </div>
           </div>
@@ -202,6 +250,22 @@ function SourceCard() {
           </div>
         </label>
 
+        <label className="flex items-start gap-3 rounded-xl border border-border p-3.5">
+          <Switch
+            checked={backup.autoUpload}
+            disabled={locked}
+            onCheckedChange={(v) => {
+              applyState({ backup: { ...backup, autoUpload: v } })
+              void run("set_backup", { autoUpload: v })
+            }}
+            className="mt-0.5"
+          />
+          <div>
+            <div className="text-sm font-medium">Auto-upload after staging</div>
+            <div className="text-xs text-muted-foreground">Automatically start uploading chunks to Discord once encryption and verification finish.</div>
+          </div>
+        </label>
+
         {advanced && (
           <div className="rounded-lg bg-muted/50 px-3 py-2 font-mono text-[11px] leading-relaxed break-all text-muted-foreground">
             7z a -t7z -mhe=on -v{backup.chunkSizeMb}m -p (stdin)
@@ -213,12 +277,12 @@ function SourceCard() {
         <div className="flex flex-wrap items-center gap-2 border-t border-border pt-5">
           {backup.step === "source" && (
             <Button size="lg" disabled={!backup.sourcePath || backup.busy} onClick={() => void run("start_staging")}>
-              <LockIcon /> Encrypt & stage
+              <LockIcon /> {backup.autoUpload ? "Encrypt & upload" : "Encrypt & stage"}
             </Button>
           )}
           {backup.step === "stage" && (
             <Button size="lg" disabled>
-              <Loader2Icon className="animate-spin" /> Encrypting…
+              <Loader2Icon className="animate-spin" /> {backup.stageLabel ? `${backup.stageLabel}…` : "Staging…"}
             </Button>
           )}
           {backup.step === "upload" &&
@@ -279,7 +343,7 @@ function ChunksCard() {
         <CardDescription>Each chunk is posted as one message in a new forum thread.</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-1 flex-col gap-4">
-        {staging && <OverallBar label="Encrypting" value={backup.stageProgress} />}
+        {staging && <OverallBar label={backup.stageLabel || "Staging"} value={backup.stageProgress} />}
         {!staging && total > 0 && backup.step !== "source" && (backup.busy || backup.uploadProgress > 0) && <OverallBar label={backup.busy ? "Uploading" : "Uploaded"} value={backup.uploadProgress} />}
         {total === 0 ? (
           !staging && (

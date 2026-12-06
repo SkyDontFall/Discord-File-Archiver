@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import threading
-from typing import Callable
+from typing import Callable, Sequence
 
 from .exceptions import ArchiveIntegrityError, MissingDependencyError, SevenZipError
 from .logging_utils import scrub_text
@@ -110,7 +110,7 @@ class SevenZipClient:
 
     def create_split_archive(
         self,
-        source_path: Path,
+        source_path: Path | Sequence[Path],
         archive_base_path: Path,
         password: str,
         *,
@@ -119,13 +119,21 @@ class SevenZipClient:
         volume_spec: str | None = None,
         progress_cb: Callable[[int], None] | None = None,
     ) -> list[Path]:
-        """Encrypt and split source_path into encrypted .7z.NNN volumes in staging."""
-        if not source_path.exists():
+        """Encrypt and split source_path (or multiple paths) into encrypted .7z.NNN volumes in staging."""
+        sources = [source_path] if isinstance(source_path, Path) else list(source_path)
+        if not sources:
             raise SevenZipError(
-                f"Source path does not exist: {source_path}",
+                "No source paths provided.",
                 code="ERR_SOURCE_MISSING",
                 remediation="Select an existing file or folder before starting encryption.",
             )
+        for src in sources:
+            if not src.exists():
+                raise SevenZipError(
+                    f"Source path does not exist: {src}",
+                    code="ERR_SOURCE_MISSING",
+                    remediation="Select an existing file or folder before starting encryption.",
+                )
         _validate_stdin_password(password)
         if not (0 <= int(compression_level) <= 9):
             raise SevenZipError(
@@ -153,7 +161,7 @@ class SevenZipClient:
             f"-v{vol_arg}",
             "-p",  # Bare -p prompts once on stdin for archive creation
             _safe_cli_path(archive_base_path),
-            _safe_cli_path(source_path),
+            *(_safe_cli_path(src) for src in sources),
         ]
 
         _LOG.info(

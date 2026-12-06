@@ -435,3 +435,124 @@ def test_start_upload_requires_and_autostarts_bot(tmp_path: Path, monkeypatch: p
     res = api.start_upload()
     assert res["ok"] is True
     assert started["called"] is True
+
+
+def test_verified_staging_is_cleaned_and_excluded_from_pending(tmp_path: Path) -> None:
+    from disbott.bot.tracker import ArchiveTrackerStore
+    from disbott.models import StagingChunk, StagingManifest
+
+    api, _events, _ = _unlocked(tmp_path)
+    cfg = AppConfig.load(tmp_path)
+    api._config = cfg
+
+    stage_dir = cfg.resolved_staging_dir() / "DoneArc"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    chunk_path = stage_dir / "DoneArc.7z.001"
+    chunk_path.write_bytes(b"data")
+    m = StagingManifest(
+        archive_name="DoneArc",
+        archive_filename="DoneArc.7z",
+        original_name="done.txt",
+        original_size=4,
+        original_sha256="a" * 64,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=1,
+        bitwarden_item_name="DoneArc.7z",
+        bitwarden_item_id="bw-done",
+        staging_dir=str(stage_dir),
+        chunks=[StagingChunk(1, "DoneArc.7z.001", 4, "b" * 64)],
+    )
+    mp = stage_dir / "DoneArc.staging.json"
+    m.save(mp)
+
+    store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
+    store.register_staging_manifest(m, guild_id="111", channel_id="222")
+    store.record_uploaded_attachment(
+        filename="DoneArc.7z.001",
+        size=4,
+        message_id="9001",
+        channel_id="222",
+        guild_id="111",
+        attachment_url="https://cdn.discordapp.com/attachments/222/9001/DoneArc.7z.001",
+    )
+
+    state = api.get_state()
+    assert state["backup"]["pending"] == []
+    assert not stage_dir.exists()
+
+
+def test_try_auto_verify_and_clean_removes_staging_when_verified(tmp_path: Path) -> None:
+    from disbott.bot.tracker import ArchiveTrackerStore
+    from disbott.models import StagingChunk, StagingManifest
+
+    api, _events, _ = _unlocked(tmp_path)
+    cfg = AppConfig.load(tmp_path)
+    api._config = cfg
+
+    stage_dir = cfg.resolved_staging_dir() / "AutoArc"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    chunk_path = stage_dir / "AutoArc.7z.001"
+    chunk_path.write_bytes(b"data")
+    m = StagingManifest(
+        archive_name="AutoArc",
+        archive_filename="AutoArc.7z",
+        original_name="auto.txt",
+        original_size=4,
+        original_sha256="a" * 64,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=1,
+        bitwarden_item_name="AutoArc.7z",
+        bitwarden_item_id="bw-auto",
+        staging_dir=str(stage_dir),
+        chunks=[StagingChunk(1, "AutoArc.7z.001", 4, "b" * 64)],
+    )
+    mp = stage_dir / "AutoArc.staging.json"
+    m.save(mp)
+    api._load_manifest(m, mp)
+
+    assert api._try_auto_verify_and_clean() is False
+    assert stage_dir.exists()
+
+    store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
+    store.register_staging_manifest(m, guild_id="111", channel_id="222")
+    store.record_uploaded_attachment(
+        filename="AutoArc.7z.001",
+        size=4,
+        message_id="9002",
+        channel_id="222",
+        guild_id="111",
+        attachment_url="https://cdn.discordapp.com/attachments/222/9002/AutoArc.7z.001",
+    )
+
+    assert api._try_auto_verify_and_clean() is True
+    assert not stage_dir.exists()
+    assert api._step == "source"
+    assert api._manifest is None
+
+
+def test_multi_folder_selection_names_archive_from_parent_and_children(tmp_path: Path) -> None:
+    from disbott.staging import derive_multi_folder_display_name
+
+    dock = tmp_path / "Dock"
+    boat = dock / "Boat"
+    yot = dock / "Yot"
+    jetski = dock / "JetSki"
+    for d, data in ((boat, b"12345"), (yot, b"1234567"), (jetski, b"1234567890")):
+        d.mkdir(parents=True)
+        (d / "item.bin").write_bytes(data)
+
+    assert derive_multi_folder_display_name([boat, yot]) == "Dock - Boat & Yot"
+
+    api, _events, _ = _unlocked(tmp_path)
+    assert api.set_source(str(dock))["ok"] is True
+    b_state = api.get_state()["backup"]
+    assert [sf["name"] for sf in b_state["subfolders"]] == ["Boat", "JetSki", "Yot"]
+
+    assert api.set_subfolders([str(boat), str(yot)])["ok"] is True
+    b_state = api.get_state()["backup"]
+    assert b_state["sourcePath"] == "Dock - Boat & Yot"
+    assert b_state["archiveName"] == "Dock_-_Boat_&_Yot"
+    assert b_state["sourceSizeBytes"] == 12
+    assert b_state["sourcePaths"] == [str(boat), str(yot)]

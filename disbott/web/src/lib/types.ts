@@ -34,15 +34,26 @@ export interface PendingStage {
   createdAt: string
 }
 
+export interface SubfolderEntry {
+  name: string
+  path: string
+  selected: boolean
+}
+
 export interface BackupState {
   sourcePath: string | null
+  sourcePaths?: string[]
+  parentFolder?: string | null
+  subfolders?: SubfolderEntry[]
   sourceKind: "file" | "folder" | null
   sourceSizeBytes: number
   archiveName: string
   privateTitle: boolean
+  autoUpload: boolean
   step: PipelineStep
   busy: boolean
   stageProgress: number
+  stageLabel?: string
   uploadProgress: number
   chunkSizeMb: number
   chunks: Chunk[]

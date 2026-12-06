@@ -48,7 +48,12 @@ from .models import IndexManifest, StagingManifest
 from .preflight import run_preflight_checks
 from .retrieval import retrieve_and_restore
 from .scan import scan_discord_channel
-from .staging import cleanup_verified_staging, prepare_and_stage
+from .staging import (
+    cleanup_verified_staging,
+    derive_multi_folder_display_name,
+    prepare_and_stage,
+    sanitize_archive_name,
+)
 from .uploader import LocalUploadServer, discover_staging_manifests, resolve_staging_manifest
 
 Event = dict[str, Any]
@@ -64,6 +69,8 @@ class Dialogs(Protocol):
     def pick_file(self, title: str, file_types: tuple[str, ...] = ()) -> str | None: ...
 
     def pick_folder(self, title: str) -> str | None: ...
+
+    def pick_folders(self, title: str) -> list[str]: ...
 
 
 def is_windows_workstation_locked() -> bool:
@@ -163,14 +170,17 @@ class DisbottWebApi:
         self._clipboard_timer: threading.Timer | None = None
 
         # Backup pipeline
-        self._source: Path | None = None
+        self._sources: list[Path] = []
+        self._parent_folder: Path | None = None
         self._source_size = 0
         self._archive_name = ""
         self._auto_archive_name = ""
         self._private_title = bool(self._config.private_title_mode)
+        self._auto_upload = False
         self._step = "source"  # source | stage | upload | verify
         self._busy = False
         self._stage_progress = 0.0
+        self._stage_label = ""
         self._upload_progress = 0.0
         self._manifest: StagingManifest | None = None
         self._manifest_path: Path | None = None
@@ -350,7 +360,25 @@ class DisbottWebApi:
         pending: list[dict[str, Any]] = []
         if self._step == "source" and not self._busy:
             try:
-                for m, p in discover_staging_manifests(self._config.resolved_staging_dir())[:5]:
+                store = self._tracker_store()
+                staging_root = self._config.resolved_staging_dir()
+                for m, p in discover_staging_manifests(staging_root):
+                    if store is not None:
+                        index = store.build_index_manifest(m.archive_name)
+                        if (
+                            index is not None
+                            and index.verified_complete
+                            and (
+                                not m.bitwarden_item_id
+                                or not index.bitwarden_item_id
+                                or index.bitwarden_item_id == m.bitwarden_item_id
+                            )
+                        ):
+                            try:
+                                cleanup_verified_staging(index, staging_root)
+                            except Exception:
+                                pass
+                            continue
                     pending.append(
                         {
                             "path": str(p),
@@ -361,18 +389,49 @@ class DisbottWebApi:
                             "createdAt": m.created_at,
                         }
                     )
+                    if len(pending) >= 5:
+                        break
             except Exception:
                 pending = []
         m = self._manifest
+        subfolders: list[dict[str, Any]] = []
+        if self._parent_folder is not None and self._parent_folder.is_dir() and self._step == "source":
+            selected_set = {p.resolve() for p in self._sources}
+            try:
+                children = sorted(
+                    (c for c in self._parent_folder.iterdir() if c.is_dir()),
+                    key=lambda p: p.name.lower(),
+                )[:200]
+                subfolders = [
+                    {"name": c.name, "path": str(c), "selected": c.resolve() in selected_set}
+                    for c in children
+                ]
+            except Exception:
+                subfolders = []
+        if len(self._sources) > 1:
+            source_path_str: str | None = derive_multi_folder_display_name(self._sources)
+            source_kind: str | None = "folder"
+        elif len(self._sources) == 1:
+            s0 = self._sources[0]
+            source_path_str = str(s0)
+            source_kind = "folder" if s0.is_dir() else "file"
+        else:
+            source_path_str = m.original_name if m else None
+            source_kind = ("folder" if m.is_directory else "file") if m else None
         return {
-            "sourcePath": str(self._source) if self._source else (m.original_name if m else None),
-            "sourceKind": ("folder" if self._source.is_dir() else "file") if self._source else (("folder" if m.is_directory else "file") if m else None),
+            "sourcePath": source_path_str,
+            "sourcePaths": [str(p) for p in self._sources],
+            "parentFolder": str(self._parent_folder) if self._parent_folder else None,
+            "subfolders": subfolders,
+            "sourceKind": source_kind,
             "sourceSizeBytes": self._source_size or (m.original_size if m else 0),
             "archiveName": self._archive_name,
             "privateTitle": self._private_title,
+            "autoUpload": self._auto_upload,
             "step": self._step,
             "busy": self._busy,
             "stageProgress": self._stage_progress,
+            "stageLabel": self._stage_label,
             "uploadProgress": self._upload_progress,
             "chunkSizeMb": self._config.chunk_size_mb,
             "chunks": [
@@ -519,6 +578,7 @@ class DisbottWebApi:
             self._config.lock_on_session_lock = rec.lock_on_session_lock
         configure_logging(self._config.resolved_logs_dir())
         self._private_title = bool(self._config.private_title_mode)
+        self._auto_upload = False
         self._notice = ""
         self._unlocked = True
         self._last_activity = time.monotonic()
@@ -638,15 +698,40 @@ class DisbottWebApi:
         return _ok()
 
     # ================================================================== backup
+    def _pick_folders_dialog(self, title: str) -> list[str]:
+        fn = getattr(self._dialogs, "pick_folders", None)
+        if callable(fn):
+            return [str(p) for p in fn(title)]
+        single = self._dialogs.pick_folder(title)
+        return [single] if single else []
+
     @_requires_unlock
     def pick_source(self, kind: str) -> Result:
         if self._busy or self._step != "source":
             return _fail("Finish or reset the current backup first.")
-        chosen = (
-            self._dialogs.pick_folder("Choose a folder to back up")
-            if kind == "folder"
-            else self._dialogs.pick_file("Choose a file to back up")
-        )
+        if kind == "add_folder":
+            chosen_list = self._pick_folders_dialog("Add folder(s) to back up")
+            if not chosen_list:
+                return _ok(cancelled=True)
+            existing = [p for p in self._sources if p.is_dir()]
+            for raw in chosen_list:
+                new_path = Path(raw)
+                if not new_path.exists() or not new_path.is_dir():
+                    return _fail(f"That folder does not exist: {raw}")
+                if self._parent_folder is not None and len(existing) == 1 and existing[0].resolve() == self._parent_folder.resolve():
+                    if new_path.resolve() != self._parent_folder.resolve():
+                        existing = []
+                if all(p.resolve() != new_path.resolve() for p in existing):
+                    existing.append(new_path)
+            return self.set_sources([str(p) for p in existing])
+        if kind in ("folder", "folders"):
+            chosen_list = self._pick_folders_dialog("Choose folder(s) to back up")
+            if not chosen_list:
+                return _ok(cancelled=True)
+            if len(chosen_list) == 1:
+                return self.set_source(chosen_list[0])
+            return self.set_sources(chosen_list)
+        chosen = self._dialogs.pick_file("Choose a file to back up")
         if not chosen:
             return _ok(cancelled=True)
         return self.set_source(chosen)
@@ -654,16 +739,51 @@ class DisbottWebApi:
     @_requires_unlock
     def set_source(self, path: str) -> Result:
         src = Path(path)
-        if not str(path).strip() or not src.exists():
-            return _fail("That file or folder does not exist.")
-        self._source = src
-        self._source_size = compute_directory_size(src)
+        parent = str(src) if src.exists() and src.is_dir() else None
+        return self.set_sources([path], parent_folder=parent)
+
+    @_requires_unlock
+    def set_sources(self, paths: list[str], *, parent_folder: str | None = None) -> Result:
+        if self._busy or self._step != "source":
+            return _fail("Finish or reset the current backup first.")
+        if not paths:
+            return _fail("Choose at least one file or folder.")
+        srcs: list[Path] = []
+        for raw in paths:
+            p = Path(raw)
+            if not str(raw).strip() or not p.exists():
+                return _fail(f"That file or folder does not exist: {raw}")
+            srcs.append(p)
+        if len(srcs) > 1 and any(not p.is_dir() for p in srcs):
+            return _fail("Multi-selection only supports folders.")
+        self._sources = srcs
+        if parent_folder is not None:
+            pf = Path(parent_folder)
+            self._parent_folder = pf if pf.is_dir() else None
+        elif len(srcs) == 1 and srcs[0].is_dir():
+            self._parent_folder = srcs[0]
+        else:
+            parents = {p.parent.resolve() for p in srcs}
+            self._parent_folder = srcs[0].parent if len(parents) == 1 and srcs[0].parent.is_dir() else None
+        self._source_size = sum(compute_directory_size(p) for p in srcs)
+        display_name = derive_multi_folder_display_name(srcs)
+        default_stem = srcs[0].stem if (len(srcs) == 1 and srcs[0].is_file()) else display_name
         if not self._archive_name or self._archive_name == self._auto_archive_name:
-            self._archive_name = (src.stem if src.is_file() else src.name).replace(" ", "_")
+            self._archive_name = sanitize_archive_name(default_stem)
             self._auto_archive_name = self._archive_name
-        self._log(f"Source selected: {src.name}", source="stage", detail=f"Source selected: {src}")
+        self._log(f"Source selected: {display_name}", source="stage", detail=f"Source(s): {', '.join(str(p) for p in srcs)}")
         self._push("backup")
         return _ok()
+
+    @_requires_unlock
+    def set_subfolders(self, paths: list[str]) -> Result:
+        if self._busy or self._step != "source":
+            return _fail("Finish or reset the current backup first.")
+        if self._parent_folder is None or not self._parent_folder.is_dir():
+            return _fail("Select a parent folder first.")
+        if not paths:
+            return self.set_sources([str(self._parent_folder)], parent_folder=str(self._parent_folder))
+        return self.set_sources(paths, parent_folder=str(self._parent_folder))
 
     @_requires_unlock
     def set_backup(self, patch: dict[str, Any]) -> Result:
@@ -673,6 +793,8 @@ class DisbottWebApi:
             self._archive_name = str(patch["archiveName"]).strip().replace(" ", "_")
         if "privateTitle" in patch:
             self._private_title = bool(patch["privateTitle"])
+        if "autoUpload" in patch:
+            self._auto_upload = bool(patch["autoUpload"])
         self._push("backup")
         return _ok()
 
@@ -685,12 +807,14 @@ class DisbottWebApi:
         return _ok()
 
     def _reset_backup(self) -> None:
-        self._source = None
+        self._sources = []
+        self._parent_folder = None
         self._source_size = 0
         self._archive_name = ""
         self._auto_archive_name = ""
         self._step = "source"
         self._stage_progress = 0.0
+        self._stage_label = ""
         self._upload_progress = 0.0
         self._manifest = None
         self._manifest_path = None
@@ -721,9 +845,10 @@ class DisbottWebApi:
     def start_staging(self) -> Result:
         if self._busy or self._step != "source":
             return _fail("A backup is already in progress.")
-        src = self._source
-        if src is None or not src.exists():
+        srcs = list(self._sources)
+        if not srcs or any(not p.exists() for p in srcs):
             return _fail("Choose an existing file or folder first.")
+        display_name = derive_multi_folder_display_name(srcs)
         not_ready = self._bw_ready()
         if not_ready:
             return not_ready
@@ -733,13 +858,30 @@ class DisbottWebApi:
         self._busy = True
         self._step = "stage"
         self._stage_progress = 0.0
+        self._stage_label = "Preparing"
         chunk_mb = self._config.chunk_size_mb
         self._log(
-            f"Encrypting {src.name}…",
+            f"Staging {display_name}…",
             source="stage",
             detail=f"Exec: 7z a -t7z -mhe=on -v{chunk_mb}m (password via stdin)",
         )
         self._push("backup")
+
+        def on_status(msg: str) -> None:
+            if msg.startswith("Pre-flight:"):
+                self._stage_label = "Checking disk space"
+            elif msg.startswith("Hashing: Computing Source SHA-256"):
+                self._stage_label = "Calculating source hash"
+            elif msg.startswith("Bitwarden:"):
+                self._stage_label = "Creating Bitwarden entry"
+            elif msg.startswith("7-Zip: Encrypting"):
+                self._stage_label = "Encrypting"
+            elif msg.startswith("7-Zip: Running integrity test"):
+                self._stage_label = "Verifying archive"
+            elif msg.startswith("Hashing: Computing SHA-256 checksums for staging chunks"):
+                self._stage_label = "Calculating chunk hashes"
+            self._log(msg, source="stage")
+            self._push("backup")
 
         def on_progress(pct: int) -> None:
             self._stage_progress = float(max(0, min(100, pct)))
@@ -748,12 +890,12 @@ class DisbottWebApi:
         def work() -> None:
             try:
                 manifest, manifest_path = prepare_and_stage(
-                    src,
+                    srcs if len(srcs) > 1 else srcs[0],
                     self._config,
                     archive_name=self._archive_name or None,
                     private_title_mode=self._private_title,
                     bw_client=bw,
-                    status_cb=lambda m: self._log(m, source="stage"),
+                    status_cb=on_status,
                     progress_cb=on_progress,
                 )
             except BaseException:
@@ -761,6 +903,7 @@ class DisbottWebApi:
                     self._busy = False
                     self._step = "source"
                     self._stage_progress = 0.0
+                    self._stage_label = ""
                 self._push("backup")
                 raise
             with self._lock:
@@ -768,6 +911,7 @@ class DisbottWebApi:
                 self._busy = False
                 self._step = "upload"
                 self._stage_progress = 100.0
+                self._stage_label = ""
             self._log(
                 f"Staged {manifest.archive_filename}: {manifest.total_chunks} encrypted chunk(s), verified.",
                 level="success",
@@ -776,6 +920,8 @@ class DisbottWebApi:
             )
             self._toast("success", "Archive staged", f"{manifest.total_chunks} encrypted chunk(s) ready to upload.")
             self._push("backup")
+            if self._auto_upload:
+                self.start_upload()
 
         self._thread(work, "disbott-stage")
         return _ok()
@@ -882,7 +1028,9 @@ class DisbottWebApi:
             if err:
                 self._toast("error", "Upload did not finish", err)
             elif all_sent:
-                self._toast("success", "Upload complete", "Every chunk was posted. Verify to clean up local files.")
+                cleaned = self._try_auto_verify_and_clean()
+                if not cleaned:
+                    self._toast("success", "Upload complete", "Every chunk was posted. Verify to clean up local files.")
             self._push("backup", "health", "archives")
 
         self._thread(work, "disbott-upload")
@@ -900,6 +1048,29 @@ class DisbottWebApi:
         self._log("Stopped the Discord upload.", source="upload")
         self._push("backup", "health")
         return _ok()
+
+    def _try_auto_verify_and_clean(self) -> bool:
+        """Verify against tracker and delete local staging if all chunks are already confirmed."""
+        m = self._manifest
+        if m is None:
+            return False
+        store = self._tracker_store()
+        index = store.build_index_manifest(m.archive_name) if store else None
+        if index is None:
+            return False
+        try:
+            removed = cleanup_verified_staging(index, self._config.resolved_staging_dir())
+        except DisbottError:
+            return False
+        self._log(
+            f"Verified all chunks on Discord and removed {removed.name}.",
+            level="success",
+            source="stage",
+            detail=f"Removed {removed}",
+        )
+        self._toast("success", "Backup finished", f"{m.original_name} is safely on Discord.")
+        self._reset_backup()
+        return True
 
     @_requires_unlock
     def verify_and_clean(self) -> Result:

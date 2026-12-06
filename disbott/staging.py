@@ -10,13 +10,13 @@ import re
 import secrets
 import shutil
 import sys
-from typing import Callable
+from typing import Callable, Sequence
 
 from .bitwarden import BitwardenClient, format_bitwarden_item_name
 from .config import AppConfig
 from .dpapi import protect_secret, unprotect_secret
 from .exceptions import ArchiveIntegrityError, DisbottError, SevenZipError
-from .hashing import compute_directory_sha256, compute_directory_size, compute_sha256, format_bytes
+from .hashing import compute_directory_size, compute_sources_sha256, compute_sha256, format_bytes
 from .models import StagingChunk, StagingManifest, save_json_atomic, utc_now_iso
 from .preflight import check_disk_space
 from .retry import RetryPolicy, execute_with_retry
@@ -31,6 +31,23 @@ def sanitize_archive_name(name: str) -> str:
     cleaned = re.sub(r"_+", "_", cleaned)
     cleaned = re.sub(r"\.7z$", "", cleaned, flags=re.IGNORECASE).strip(" ._")
     return cleaned or "DisbottArchive"
+
+
+def derive_multi_folder_display_name(sources: Sequence[Path]) -> str:
+    """Build a readable archive/forum name for one or more selected paths.
+
+    When multiple child folders from the same parent are selected (e.g. Boat & Yot inside Dock),
+    returns ``"Dock - Boat & Yot"``.
+    """
+    if not sources:
+        return "DisbottArchive"
+    if len(sources) == 1:
+        return sources[0].name
+    parents = {p.parent.resolve() for p in sources}
+    children = " & ".join(p.name for p in sources)
+    if len(parents) == 1 and sources[0].parent.name:
+        return f"{sources[0].parent.name} - {children}"
+    return children
 
 
 def _archive_name_taken(name: str, config: AppConfig, bw: BitwardenClient) -> str | None:
@@ -103,7 +120,7 @@ def _record_private_title_mapping(bot_data_dir: Path, archive_name: str, real_na
 
 
 def prepare_and_stage(
-    source_path: Path,
+    source_path: Path | Sequence[Path],
     config: AppConfig,
     *,
     archive_name: str | None = None,
@@ -115,7 +132,7 @@ def prepare_and_stage(
     progress_cb: Callable[[int], None] | None = None,
 ) -> tuple[StagingManifest, Path]:
     """
-    Encrypt and split source_path into staging chunks with Bitwarden credential backup.
+    Encrypt and split source_path (or multiple folders) into staging chunks with Bitwarden credential backup.
 
     Sequence:
     1. Validate source existence and pre-flight disk space (>= 1.25x source size).
@@ -131,12 +148,23 @@ def prepare_and_stage(
         if status_cb is not None:
             status_cb(msg)
 
-    if not source_path.exists():
+    sources = [source_path] if isinstance(source_path, Path) else list(source_path)
+    if not sources:
         raise SevenZipError(
-            f"Source path does not exist: {source_path}",
+            "No source paths provided.",
             code="ERR_SOURCE_MISSING",
             remediation="Select an existing file or folder to encrypt.",
         )
+    for src in sources:
+        if not src.exists():
+            raise SevenZipError(
+                f"Source path does not exist: {src}",
+                code="ERR_SOURCE_MISSING",
+                remediation="Select an existing file or folder to encrypt.",
+            )
+
+    display_name = derive_multi_folder_display_name(sources)
+    default_stem = sources[0].stem if (len(sources) == 1 and sources[0].is_file()) else display_name
 
     sz = sz_client or SevenZipClient(config.resolve_sevenzip())
     bw = bw_client or BitwardenClient(config.resolve_bitwarden())
@@ -147,32 +175,32 @@ def prepare_and_stage(
         base_name = f"vault_{secrets.token_hex(6)}"
         public_original_name = base_name
     else:
-        requested_name = sanitize_archive_name(archive_name or source_path.stem)
+        requested_name = sanitize_archive_name(archive_name or default_stem)
         base_name, taken_reason = choose_unique_archive_name(requested_name, config, bw)
         if taken_reason:
             emit(f"Archive name '{requested_name}' is already used ({taken_reason}); using '{base_name}' instead.")
-        public_original_name = source_path.name
+        public_original_name = display_name
     archive_filename = f"{base_name}.7z"
     job_staging_dir = config.resolved_staging_dir() / base_name
     archive_base_path = job_staging_dir / archive_filename
     manifest_path = job_staging_dir / f"{base_name}.staging.json"
 
-    is_dir = source_path.is_dir()
-    source_size = compute_directory_size(source_path)
+    is_dir = len(sources) > 1 or sources[0].is_dir()
+    source_size = sum(compute_directory_size(s) for s in sources)
 
-    log_label = base_name if use_private_title else source_path.name
+    log_label = base_name if use_private_title else display_name
     emit(f"Pre-flight: Checking disk space for {log_label} ({format_bytes(source_size)})...")
     check_disk_space(config.resolved_staging_dir(), source_size, safety_factor=1.25)
 
     emit("Hashing: Computing Source SHA-256 checksum...")
-    original_sha256 = compute_directory_sha256(source_path) if is_dir else compute_sha256(source_path)
+    original_sha256 = compute_sources_sha256(sources)
     sha_note_label = f"{original_sha256} (directory tree)" if is_dir else original_sha256
 
     emit("Bitwarden: Generating encryption secret and creating vault entry...")
     password = bw.generate_password(length=config.password_length)
     bw_item_name = format_bitwarden_item_name(
         config.bitwarden_item_format,
-        original_name=source_path.name,
+        original_name=display_name,
         encrypted_name=archive_filename,
         archive_name=base_name,
         size_bytes=source_size,
@@ -180,7 +208,7 @@ def prepare_and_stage(
     initial_notes = (
         f"Disbott Encrypted Archive\n"
         f"Archive File: {archive_filename}\n"
-        f"Source Name: {source_path.name}\n"
+        f"Source Name: {display_name}\n"
         f"Source Type: {'Folder' if is_dir else 'Single File'}\n"
         f"Source Size: {source_size} bytes ({format_bytes(source_size)})\n"
         f"Source SHA-256: {sha_note_label}\n"
@@ -201,7 +229,7 @@ def prepare_and_stage(
 
         def _compress_and_verify() -> list[Path]:
             created = sz.create_split_archive(
-                source_path=source_path,
+                source_path=sources if len(sources) > 1 else sources[0],
                 archive_base_path=archive_base_path,
                 password=password,
                 volume_size_mb=config.chunk_size_mb,
@@ -269,12 +297,12 @@ def prepare_and_stage(
     )
     manifest.save(manifest_path)
     if use_private_title:
-        _record_private_title_mapping(config.resolved_bot_data_dir(), base_name, source_path.name)
+        _record_private_title_mapping(config.resolved_bot_data_dir(), base_name, display_name)
 
     final_notes = (
         f"Disbott Encrypted Archive (VERIFIED)\n"
         f"Archive File: {archive_filename}\n"
-        f"Source Name: {source_path.name}\n"
+        f"Source Name: {display_name}\n"
         f"Source Type: {'Folder' if is_dir else 'Single File'}\n"
         f"Source Size: {source_size} bytes ({format_bytes(source_size)})\n"
         f"Source SHA-256: {sha_note_label}\n"

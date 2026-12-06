@@ -93,6 +93,12 @@ class _WebviewDialogs:
         res = self.window.create_file_dialog(webview.FileDialog.FOLDER)
         return str(res[0]) if res else None
 
+    def pick_folders(self, title: str) -> list[str]:
+        import webview
+
+        res = self.window.create_file_dialog(webview.FileDialog.FOLDER, allow_multiple=True)
+        return [str(p) for p in res] if res else []
+
 
 def _apply_dark_titlebar(window: Any) -> None:
     if sys.platform != "win32":
