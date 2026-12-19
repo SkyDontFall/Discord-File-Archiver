@@ -1,4 +1,4 @@
-import { CheckCircle2Icon, DownloadIcon, FileJsonIcon, FolderOpenIcon, Loader2Icon, SparklesIcon, XIcon } from "lucide-react"
+import { CheckCircle2Icon, DownloadIcon, FileJsonIcon, FolderOpenIcon, Loader2Icon, SparklesIcon, SquareIcon, XIcon } from "lucide-react"
 import { useEffect, useState } from "react"
 
 import { PageHeader } from "@/components/page-header"
@@ -112,6 +112,17 @@ export function RestorePage() {
                 {restore.busy ? <Loader2Icon className="animate-spin" /> : <DownloadIcon />}
                 {restore.busy ? "Restoring…" : "Download & decrypt"}
               </Button>
+              {restore.busy && (
+                <Button
+                  size="lg"
+                  variant="destructive"
+                  disabled={restore.cancelling}
+                  onClick={() => void run("cancel_restore")}
+                  title="Stop the restore; downloaded chunks are kept so starting again resumes"
+                >
+                  <SquareIcon /> {restore.cancelling ? "Cancelling…" : "Cancel"}
+                </Button>
+              )}
               {restore.done && (
                 <Button size="lg" variant="ghost" onClick={() => void run("open_restore_folder")}>
                   <FolderOpenIcon /> Open folder

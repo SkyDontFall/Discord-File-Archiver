@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import threading
 from typing import Callable
 from urllib.parse import urljoin, urlparse
 
 import requests
 
 from .discord_api import DISCORD_CDN_HOSTS
-from .exceptions import ChunkVerificationError, DiscordAPIError, DiscordRateLimitError, ManifestError
+from .exceptions import (
+    ChunkVerificationError,
+    DiscordAPIError,
+    DiscordRateLimitError,
+    ManifestError,
+    raise_if_cancelled,
+)
 from .hashing import compute_sha256
-from .retry import RetryPolicy, execute_with_retry
+from .retry import RetryPolicy, cancellable_sleep, execute_with_retry
 
 _LOG = logging.getLogger("disbott.downloader")
 _DOWNLOAD_BUFFER = 4 * 1024 * 1024  # 4 MB stream buffer
@@ -60,19 +67,23 @@ def download_chunk_with_resume(
     progress_cb: Callable[[int, int], None] | None = None,
     timeout: float = 120.0,
     retry_policy: RetryPolicy | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[Path, str]:
     """
     Download a large chunk to dest_path with HTTP Range resume and SHA-256 verification.
 
     Uses a `.part` temporary file while downloading and renames to dest_path once verified.
     Automatically clears corrupt files and retries if SHA-256 validation fails.
+    Setting ``cancel_event`` stops between 4 MB blocks and keeps the ``.part`` file so the next run
+    resumes with an HTTP Range request.
     """
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest_path.with_suffix(dest_path.suffix + ".part")
 
     # If the final file already exists on disk, verify it before skipping download.
+    raise_if_cancelled(cancel_event, "Download")
     if dest_path.is_file():
-        actual_hash = compute_sha256(dest_path, progress_cb=progress_cb)
+        actual_hash = compute_sha256(dest_path, progress_cb=progress_cb, cancel_event=cancel_event)
         sz = dest_path.stat().st_size
         size_ok = expected_size is None or sz == expected_size
         hash_ok = expected_sha256 is None or actual_hash.lower() == expected_sha256.lower()
@@ -85,6 +96,7 @@ def download_chunk_with_resume(
         dest_path.unlink(missing_ok=True)
 
     def _download_and_verify() -> tuple[Path, str]:
+        raise_if_cancelled(cancel_event, "Download")
         url = _validate_download_url(url_provider())
         existing_bytes = part_path.stat().st_size if part_path.is_file() else 0
         if expected_size is not None and existing_bytes > expected_size:
@@ -142,6 +154,7 @@ def download_chunk_with_resume(
 
                 with part_path.open(mode) as out_file:
                     for block in resp.iter_content(chunk_size=_DOWNLOAD_BUFFER):
+                        raise_if_cancelled(cancel_event, "Download")
                         if not block:
                             continue
                         out_file.write(block)
@@ -164,7 +177,7 @@ def download_chunk_with_resume(
                 remediation="Chunk was incomplete in transit; retrying download.",
             )
 
-        actual_hash = compute_sha256(part_path)
+        actual_hash = compute_sha256(part_path, cancel_event=cancel_event)
         if expected_sha256 and actual_hash.lower() != expected_sha256.lower():
             part_path.unlink(missing_ok=True)
             raise ChunkVerificationError(
@@ -181,4 +194,5 @@ def download_chunk_with_resume(
         _download_and_verify,
         policy=retry_policy or RetryPolicy(max_attempts=5, base_delay=3.0),
         operation_name=f"Download {dest_path.name}",
+        sleep_fn=lambda d: cancellable_sleep(d, cancel_event, "Download"),
     )

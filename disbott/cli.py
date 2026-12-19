@@ -7,6 +7,8 @@ from getpass import getpass
 from pathlib import Path
 import subprocess
 import sys
+import threading
+from typing import Callable, TypeVar
 import webbrowser
 
 from rich.console import Console
@@ -24,7 +26,7 @@ from .discord_api import (
     parse_discord_url_details,
     validate_discord_channel_url,
 )
-from .exceptions import DisbottError
+from .exceptions import DisbottError, OperationCancelledError
 from .guides import BOT_SETUP_GUIDE, CONSOLE_PASTE_GUIDE
 from .hashing import format_bytes
 from .logging_utils import configure_logging
@@ -144,15 +146,51 @@ def _cmd_config(config: AppConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+_T = TypeVar("_T")
+
+
+def _run_cancellable(job: Callable[[threading.Event], _T]) -> _T:
+    """Run ``job(cancel_event)`` on a worker thread so Ctrl+C cancels it cleanly.
+
+    7-Zip runs without a console (CREATE_NO_WINDOW), so it never sees Ctrl+C itself; setting the
+    event kills it and lets staging roll back instead of orphaning 7z.exe and the Bitwarden item.
+    """
+    cancel_event = threading.Event()
+    box: dict[str, object] = {}
+
+    def _target() -> None:
+        try:
+            box["result"] = job(cancel_event)
+        except BaseException as exc:  # re-raised on the main thread below
+            box["error"] = exc
+
+    worker = threading.Thread(target=_target, name="disbott-cli-job", daemon=True)
+    worker.start()
+    try:
+        while worker.is_alive():
+            worker.join(0.2)
+    except KeyboardInterrupt:
+        cancel_event.set()
+        _CONSOLE.print("\n[yellow]Cancelling… cleaning up (press Ctrl+C again to force quit).[/yellow]")
+        while worker.is_alive():
+            worker.join(0.2)
+    if "error" in box:
+        raise box["error"]  # type: ignore[misc]
+    return box["result"]  # type: ignore[return-value]
+
+
 def _cmd_stage(config: AppConfig, args: argparse.Namespace) -> int:
     bw = _unlock_bw_interactively(config)
-    manifest, manifest_path = prepare_and_stage(
-        Path(args.source),
-        config,
-        archive_name=args.name,
-        private_title_mode=True if getattr(args, "private_title", False) else None,
-        bw_client=bw,
-        status_cb=lambda msg: _CONSOLE.print(f"[cyan]•[/cyan] {msg}"),
+    manifest, manifest_path = _run_cancellable(
+        lambda cancel_event: prepare_and_stage(
+            Path(args.source),
+            config,
+            archive_name=args.name,
+            private_title_mode=True if getattr(args, "private_title", False) else None,
+            bw_client=bw,
+            status_cb=lambda msg: _CONSOLE.print(f"[cyan]•[/cyan] {msg}"),
+            cancel_event=cancel_event,
+        )
     )
 
     table = Table(title=f"Staged Archive: {manifest.archive_filename}")
@@ -338,12 +376,15 @@ def _cmd_inspect(config: AppConfig, args: argparse.Namespace) -> int:
 def _cmd_restore(config: AppConfig, args: argparse.Namespace) -> int:
     bw = _unlock_bw_interactively(config)
     out_dir = Path(args.output) if args.output else None
-    restored = retrieve_and_restore(
-        Path(args.index_file),
-        config,
-        output_dir=out_dir,
-        bw_client=bw,
-        status_cb=lambda msg: _CONSOLE.print(f"[cyan]•[/cyan] {msg}"),
+    restored = _run_cancellable(
+        lambda cancel_event: retrieve_and_restore(
+            Path(args.index_file),
+            config,
+            output_dir=out_dir,
+            bw_client=bw,
+            status_cb=lambda msg: _CONSOLE.print(f"[cyan]•[/cyan] {msg}"),
+            cancel_event=cancel_event,
+        )
     )
     _CONSOLE.print(f"[bold green]🎉 Archive restored successfully to:[/bold green] {restored}")
     return 0
@@ -480,6 +521,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in _PROTECTED_COMMANDS:
             verify_cli_auth_if_configured(Path.cwd())
         return handlers[args.command](config, args)
+    except OperationCancelledError as exc:
+        _CONSOLE.print(f"[yellow]{exc.message}[/yellow]")
+        return 130
     except DisbottError as exc:
         _CONSOLE.print(Panel(exc.format_report(), title="Error", border_style="red"))
         return 1

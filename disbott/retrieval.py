@@ -5,13 +5,14 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+import threading
 from typing import Callable
 
 from .bitwarden import BitwardenClient
 from .config import AppConfig
 from .discord_api import DiscordRestClient
 from .downloader import download_chunk_with_resume
-from .exceptions import DisbottError, ManifestError
+from .exceptions import DisbottError, ManifestError, OperationCancelledError, raise_if_cancelled
 from .hashing import compute_directory_sha256, compute_sha256, compute_sources_sha256, format_bytes
 from .models import IndexChunk, IndexManifest, RetrievalState
 from .preflight import check_disk_space
@@ -54,12 +55,17 @@ def retrieve_and_restore(
     chunk_progress_cb: Callable[[int, int, str], None] | None = None,
     extract_progress_cb: Callable[[int], None] | None = None,
     overall_progress_cb: Callable[[str, float, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> Path:
     """
     Download all chunks referenced by index_path, fetch secret from Bitwarden, and decrypt.
 
     Persists RetrievalState so partial multi-GB downloads resume cleanly after interruptions.
     Returns the final extracted directory path.
+
+    Setting ``cancel_event`` stops at the next checkpoint (7-Zip is killed immediately) and raises
+    OperationCancelledError. Verified chunks and the current ``.part`` download are kept so the
+    next run resumes; a cancelled extraction may leave partial files in the output folder.
     """
     def emit(msg: str) -> None:
         _LOG.info(msg)
@@ -125,6 +131,7 @@ def retrieve_and_restore(
 
     sz = sz_client or SevenZipClient(config.resolve_sevenzip())
     bw = bw_client or BitwardenClient(config.resolve_bitwarden())
+    raise_if_cancelled(cancel_event, "Restore")
     bw.ensure_unlocked()
 
     dc = discord_client
@@ -182,6 +189,7 @@ def retrieve_and_restore(
             expected_size=chunk.size if chunk.size > 0 else None,
             expected_sha256=chunk.sha256,
             progress_cb=_on_dl_bytes if overall_progress_cb is not None else None,
+            cancel_event=cancel_event,
         )
         completed_bytes += chunk_weight
         emit_overall("download", 5.0 + (completed_bytes / total_chunk_bytes) * 65.0, dl_label)
@@ -204,6 +212,7 @@ def retrieve_and_restore(
             if overall_progress_cb is not None
             else None
         ),
+        cancel_event=cancel_event,
     )
 
     emit(f"7-Zip: Extracting decrypted archive into {extracted_dir}...")
@@ -214,7 +223,13 @@ def retrieve_and_restore(
             extract_progress_cb(pct)
         emit_overall("extract", 76.0 + pct * 0.20, "Decrypting and extracting")
 
-    sz.extract_archive(first_volume, extracted_dir, password, progress_cb=_on_extract)
+    try:
+        sz.extract_archive(
+            first_volume, extracted_dir, password, progress_cb=_on_extract, cancel_event=cancel_event
+        )
+    except OperationCancelledError:
+        emit(f"Restore cancelled during extraction; partial files may remain in {extracted_dir}.")
+        raise
     state.extracted = True
 
     if index.original_sha256 and index.original_name:
@@ -229,17 +244,17 @@ def retrieve_and_restore(
         if restored_target.is_file():
             emit(f"Verifying restored file SHA-256 for {index.original_name}...")
             emit_overall("extract", 96.0, verify_lbl)
-            actual_sha = compute_sha256(restored_target, progress_cb=pct_cb)
+            actual_sha = compute_sha256(restored_target, progress_cb=pct_cb, cancel_event=cancel_event)
         elif restored_target.is_dir():
             emit(f"Verifying restored folder SHA-256 for {index.original_name}...")
             emit_overall("extract", 96.0, verify_lbl)
-            actual_sha = compute_directory_sha256(restored_target, progress_cb=pct_cb)
+            actual_sha = compute_directory_sha256(restored_target, progress_cb=pct_cb, cancel_event=cancel_event)
         else:
             top_entries = sorted(extracted_dir.iterdir(), key=lambda p: p.name)
             if top_entries:
                 emit(f"Verifying restored tree SHA-256 for {index.original_name}...")
                 emit_overall("extract", 96.0, verify_lbl)
-                actual_sha = compute_sources_sha256(top_entries, progress_cb=pct_cb)
+                actual_sha = compute_sources_sha256(top_entries, progress_cb=pct_cb, cancel_event=cancel_event)
         if actual_sha is not None:
             if actual_sha.lower() != index.original_sha256.lower():
                 raise DisbottError(

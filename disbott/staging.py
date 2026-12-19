@@ -10,16 +10,23 @@ import re
 import secrets
 import shutil
 import sys
+import threading
 from typing import Callable, Sequence
 
 from .bitwarden import BitwardenClient, format_bitwarden_item_name
 from .config import AppConfig
 from .dpapi import apply_restrictive_permissions, protect_secret, unprotect_secret
-from .exceptions import ArchiveIntegrityError, DisbottError, SevenZipError
+from .exceptions import (
+    ArchiveIntegrityError,
+    DisbottError,
+    OperationCancelledError,
+    SevenZipError,
+    raise_if_cancelled,
+)
 from .hashing import compute_directory_size, compute_sources_sha256, compute_sha256, format_bytes
 from .models import StagingChunk, StagingManifest, save_json_atomic, utc_now_iso
 from .preflight import check_disk_space
-from .retry import RetryPolicy, execute_with_retry
+from .retry import RetryPolicy, cancellable_sleep, execute_with_retry
 from .sevenzip import SevenZipClient
 
 _LOG = logging.getLogger("disbott.staging")
@@ -131,6 +138,7 @@ def prepare_and_stage(
     volume_spec: str | None = None,
     status_cb: Callable[[str], None] | None = None,
     progress_cb: Callable[[int], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[StagingManifest, Path]:
     """
     Encrypt and split source_path (or multiple folders) into staging chunks with Bitwarden credential backup.
@@ -143,6 +151,9 @@ def prepare_and_stage(
     4. Verify archive integrity via '7z t' (with retry on transient errors, rollback on fatal).
     5. Compute SHA-256 of source (if single file) and every generated chunk.
     6. Write '<archive_name>.staging.json' and update Bitwarden item notes with metadata.
+
+    Setting ``cancel_event`` stops the job at the next checkpoint (7-Zip is killed immediately) and
+    raises OperationCancelledError after removing partial staging files and the Bitwarden item.
     """
     def emit(msg: str) -> None:
         _LOG.info(msg)
@@ -180,6 +191,7 @@ def prepare_and_stage(
 
     sz = sz_client or SevenZipClient(config.resolve_sevenzip())
     bw = bw_client or BitwardenClient(config.resolve_bitwarden())
+    raise_if_cancelled(cancel_event, "Staging")
     bw.ensure_unlocked()
 
     use_private_title = config.private_title_mode if private_title_mode is None else bool(private_title_mode)
@@ -214,8 +226,10 @@ def prepare_and_stage(
             if progress_cb is not None
             else None
         ),
+        cancel_event=cancel_event,
     )
     emit_pct(15)
+    raise_if_cancelled(cancel_event, "Staging")
     sha_note_label = f"{original_sha256} (directory tree)" if is_dir else original_sha256
 
     emit("Bitwarden: Generating encryption secret and creating vault entry...")
@@ -259,6 +273,7 @@ def prepare_and_stage(
                 compression_level=config.compression_level,
                 volume_spec=volume_spec,
                 progress_cb=(lambda p: emit_pct(17.0 + p * 0.51)) if progress_cb is not None else None,
+                cancel_event=cancel_event,
             )
             emit_pct(68)
             emit(f"7-Zip: Running integrity test (7z t) across {len(created)} volume(s)...")
@@ -266,6 +281,7 @@ def prepare_and_stage(
                 created[0],
                 password,
                 progress_cb=(lambda p: emit_pct(68.0 + p * 0.16)) if progress_cb is not None else None,
+                cancel_event=cancel_event,
             )
             emit_pct(84)
             return created
@@ -274,12 +290,40 @@ def prepare_and_stage(
             _compress_and_verify,
             policy=RetryPolicy(max_attempts=2, base_delay=2.0),
             operation_name="7z create & test",
-            should_retry=lambda e: isinstance(e, ArchiveIntegrityError) or (
-                isinstance(e, DisbottError) and e.retryable
+            should_retry=lambda e: not isinstance(e, OperationCancelledError) and (
+                isinstance(e, ArchiveIntegrityError) or (isinstance(e, DisbottError) and e.retryable)
             ),
+            sleep_fn=lambda d: cancellable_sleep(d, cancel_event, "Staging"),
         )
+
+        emit("Hashing: Computing SHA-256 checksums for staging chunks...")
+
+        vol_sizes = [vol.stat().st_size for vol in volumes]
+        total_vol_bytes = sum(vol_sizes)
+        hashed_bytes = 0
+        staging_chunks: list[StagingChunk] = []
+        for idx, (vol, vol_size) in enumerate(zip(volumes, vol_sizes), start=1):
+            vol_cb = (
+                (lambda done, _tot, base=hashed_bytes: emit_pct(84.0 + ((base + done) / total_vol_bytes) * 15.0))
+                if progress_cb is not None and total_vol_bytes > 0
+                else None
+            )
+            chunk_hash = compute_sha256(vol, progress_cb=vol_cb, cancel_event=cancel_event)
+            hashed_bytes += vol_size
+            staging_chunks.append(
+                StagingChunk(
+                    index=idx,
+                    filename=vol.name,
+                    size=vol_size,
+                    sha256=chunk_hash,
+                )
+            )
+        raise_if_cancelled(cancel_event, "Staging")
     except Exception as exc:
-        emit(f"Encryption failed; cleaning up partial staging files and rolling back Bitwarden item...")
+        if isinstance(exc, OperationCancelledError):
+            emit("Staging cancelled; removing partial staging files and the Bitwarden entry...")
+        else:
+            emit("Encryption failed; cleaning up partial staging files and rolling back Bitwarden item...")
         _cleanup_staging_dir(job_staging_dir)
         if bw_item_id:
             try:
@@ -295,28 +339,6 @@ def prepare_and_stage(
                     pass
         raise
 
-    emit("Hashing: Computing SHA-256 checksums for staging chunks...")
-
-    vol_sizes = [vol.stat().st_size for vol in volumes]
-    total_vol_bytes = sum(vol_sizes)
-    hashed_bytes = 0
-    staging_chunks: list[StagingChunk] = []
-    for idx, (vol, vol_size) in enumerate(zip(volumes, vol_sizes), start=1):
-        vol_cb = (
-            (lambda done, _tot, base=hashed_bytes: emit_pct(84.0 + ((base + done) / total_vol_bytes) * 15.0))
-            if progress_cb is not None and total_vol_bytes > 0
-            else None
-        )
-        chunk_hash = compute_sha256(vol, progress_cb=vol_cb)
-        hashed_bytes += vol_size
-        staging_chunks.append(
-            StagingChunk(
-                index=idx,
-                filename=vol.name,
-                size=vol_size,
-                sha256=chunk_hash,
-            )
-        )
     emit_pct(99)
 
     public_bw_item_name = archive_filename if use_private_title else bw_item_name

@@ -495,12 +495,12 @@ def test_staging_and_restore_progress_callbacks_cover_all_phases(
             v1.write_bytes(b"stub-encrypted-volume-data")
             return [v1]
 
-        def test_archive(self, _vol, _pw, progress_cb=None):
+        def test_archive(self, _vol, _pw, progress_cb=None, **_kw):
             if progress_cb:
                 progress_cb(50)
                 progress_cb(100)
 
-        def extract_archive(self, _vol, output_dir: Path, _pw, progress_cb=None):
+        def extract_archive(self, _vol, output_dir: Path, _pw, progress_cb=None, **_kw):
             output_dir.mkdir(parents=True, exist_ok=True)
             (output_dir / "src_folder").mkdir(exist_ok=True)
             if progress_cb:

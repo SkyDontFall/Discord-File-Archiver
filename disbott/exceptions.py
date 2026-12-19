@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 
@@ -152,3 +153,15 @@ class AuthLockedError(AuthError):
 
 class BrowserUploadError(DisbottError):
     code = "ERR_BROWSER_UPLOAD"
+
+
+class OperationCancelledError(DisbottError):
+    """Raised when the user cancels a long-running job (staging, restore) via its cancel event."""
+
+    code = "ERR_CANCELLED"
+
+
+def raise_if_cancelled(cancel_event: threading.Event | None, what: str = "Operation") -> None:
+    """Raise OperationCancelledError when ``cancel_event`` is set; no-op when it is None."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise OperationCancelledError(f"{what} was cancelled.", remediation="Start it again when ready.")

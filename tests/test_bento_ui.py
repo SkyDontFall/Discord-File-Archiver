@@ -320,3 +320,94 @@ def test_settings_auto_save_chunk_size_password_length_and_upload_guard(tmp_path
     assert reloaded.chunk_size_mb == 450
     assert reloaded.password_length == 48
     assert reloaded.bitwarden_item_format == "Backup - {date} - {original_name}"
+
+
+def test_ui_queue_pump_survives_callback_errors_and_bounds_each_tick(tmp_path: Path) -> None:
+    """A non-Tcl exception in a worker callback must not stop the pump, and floods drain in slices."""
+    import disbott.gui as gui_mod
+
+    app = DisbottApp(base_dir=tmp_path)
+    app.withdraw()
+    try:
+        if app._pump_after_id is not None:
+            app.after_cancel(app._pump_after_id)
+            app._pump_after_id = None
+
+        ran: list[int] = []
+
+        def boom() -> None:
+            raise ValueError("simulated UI callback bug")
+
+        app._ui_queue.put(boom)
+        app._ui_queue.put(lambda: ran.append(1))
+        app._pump_ui_queue()
+        assert ran == [1], "callbacks after a failing one must still run"
+        assert app._pump_after_id is not None, "pump must reschedule itself after an error"
+
+        app.after_cancel(app._pump_after_id)
+        app._pump_after_id = None
+        flood = gui_mod._PUMP_MAX_ITEMS * 3
+        for i in range(flood):
+            app._ui_queue.put(lambda i=i: ran.append(i))
+        ran.clear()
+        app._pump_ui_queue()
+        assert 0 < len(ran) <= gui_mod._PUMP_MAX_ITEMS
+        assert not app._ui_queue.empty()
+        assert app._pump_after_id is not None
+        app.after_cancel(app._pump_after_id)
+        app._pump_after_id = None
+        while not app._ui_queue.empty():
+            app._pump_ui_queue()
+            app.after_cancel(app._pump_after_id)
+        assert len(ran) == flood
+    finally:
+        app._on_close()
+
+
+def test_stage_button_becomes_cancel_and_cancels_the_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """While staging runs the Stage button is a Cancel button; clicking it sets the job's cancel event."""
+    import time as _time
+
+    import disbott.gui as gui_mod
+    from disbott.exceptions import raise_if_cancelled
+
+    seen: dict[str, threading.Event] = {}
+    started = threading.Event()
+
+    def _fake_stage(*_a: Any, cancel_event: threading.Event | None = None, **_k: Any) -> Any:
+        assert cancel_event is not None
+        seen["ev"] = cancel_event
+        started.set()
+        cancel_event.wait(5)
+        raise_if_cancelled(cancel_event, "Staging")
+        raise AssertionError("cancel never requested")
+
+    monkeypatch.setattr(gui_mod, "prepare_and_stage", _fake_stage)
+    app = DisbottApp(base_dir=tmp_path)
+    app.withdraw()
+    try:
+        app.setup_and_unlock("BentoPass!2026")
+        monkeypatch.setattr(app, "_ensure_bw_unlocked_ui", lambda: object())
+        monkeypatch.setattr(app, "_save_settings", lambda silent=False: True)
+        src = tmp_path / "doc.txt"
+        src.write_text("hello")
+        app.var_src_path.set(str(src))
+
+        app._start_staging()
+        assert started.wait(5)
+        assert app.btn_run_stage.cget("text") == "Cancel Staging"
+        assert str(app.btn_run_stage.cget("state")) == "normal"
+
+        app._start_staging()  # second click == Cancel
+        assert seen["ev"].is_set()
+        assert app.btn_run_stage.cget("text") == "Cancelling..."
+        deadline = _time.monotonic() + 5
+        while app._stage_cancel is not None and _time.monotonic() < deadline:
+            app._pump_ui_queue()
+            _pump(app)
+            _time.sleep(0.02)
+        assert app._stage_cancel is None
+        assert app.btn_run_stage.cget("text") == "Encrypt & Stage (with Bitwarden)"
+        assert app.var_backup_progress_title.get() == "Staging cancelled"
+    finally:
+        app._on_close()

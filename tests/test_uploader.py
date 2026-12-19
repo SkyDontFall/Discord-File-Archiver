@@ -613,3 +613,23 @@ def test_js_paste_script_waits_for_resumed_thread_composer_in_split_view(tmp_pat
         assert server.error_message is None
     finally:
         server.stop()
+
+
+def test_paste_script_lives_in_plain_js_file_with_single_pass_placeholders() -> None:
+    """The script is plain JS (no f-string brace doubling); injected values are JSON and never re-scanned."""
+    from disbott.uploader import _PASTE_SCRIPT_PATH, _PASTE_SCRIPT_PLACEHOLDERS, _load_paste_script_template
+
+    template = _load_paste_script_template()
+    assert _PASTE_SCRIPT_PATH.name == "uploader.js"
+    assert "{{" not in template.split("\n", 6)[5]  # f-string escaping is gone from the JS source
+    for placeholder in _PASTE_SCRIPT_PLACEHOLDERS:
+        assert template.count(placeholder) == 1
+
+    tricky = '__DISBOTT_DELAY_MS__"</script>\\'
+    script = generate_discord_paste_script(port=8080, token=tricky, delay_ms=750, skip_uploaded=False)
+    assert "__DISBOTT_" not in script.replace(json.dumps(tricky), "")
+    assert f"const TOKEN = {json.dumps(tricky)};" in script
+    assert 'const BASE = "http://127.0.0.1:8080";' in script
+    assert "const DELAY_MS = 750;" in script
+    assert "const SKIP_UPLOADED = false;" in script
+    assert script.startswith("(async () => {") and script.endswith("})();")
