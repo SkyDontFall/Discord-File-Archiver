@@ -1,4 +1,4 @@
-"""Rebuild tracker state from Discord history (shared by the Tk and web UIs)."""
+"""Rebuild tracker state from Discord history (used by the web UI and the CLI)."""
 
 from __future__ import annotations
 

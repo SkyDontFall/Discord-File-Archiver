@@ -956,7 +956,7 @@ def test_open_external_rejects_embedded_discord_url_and_lock_clears_transient_st
 
 
 def test_settings_mode_and_export_persist_across_relaunch(tmp_path: Path) -> None:
-    """Ported from the removed Tk Bento UI tests: settings parity, upload guard and Export Index."""
+    """Settings parity, upload guard and Export Index."""
     api, _events, _ = _unlocked(tmp_path)
 
     # Nothing staged -> upload refuses instead of starting a browser
