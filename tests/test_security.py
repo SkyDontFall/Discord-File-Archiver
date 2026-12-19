@@ -550,3 +550,19 @@ def test_uploader_script_uses_header_token_and_rejects_bad_status_index(tmp_path
         assert res.status_code == 400
     finally:
         srv.stop()
+
+
+def test_state_lives_outside_checkout_and_legacy_is_migrated(tmp_path, monkeypatch) -> None:
+    from disbott.config import AppConfig, default_data_dir, resolve_app_home
+
+    home = tmp_path / "home"
+    legacy = tmp_path / "repo"
+    legacy.mkdir()
+    (legacy / "config.json").write_text("{}", encoding="utf-8")
+    (legacy / "auth.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DISBOTT_HOME", str(home))
+    assert default_data_dir() == home
+    assert resolve_app_home(legacy) == home
+    assert (home / "config.json").exists() and (home / "auth.json").exists()
+    assert not (legacy / "config.json").exists() and not (legacy / "auth.json").exists()
+    assert AppConfig().base_dir == home

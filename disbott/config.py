@@ -85,6 +85,54 @@ def find_bitwarden(explicit_path: str | None = None, base_dir: Path | None = Non
     return find_executable("bw", explicit_path, tuple(candidates))
 
 
+LEGACY_STATE_ENTRIES = ("config.json", "auth.json", "bot_data", "browser_profile", "logs")
+
+
+def default_data_dir() -> Path:
+    """Per-user folder for config, auth, tokens and runtime state — never inside the git checkout.
+
+    Override with the DISBOTT_HOME environment variable. Defaults to
+    %LOCALAPPDATA%\\Disbott on Windows, else $XDG_DATA_HOME/disbott (~/.local/share/disbott).
+    """
+    override = os.environ.get("DISBOTT_HOME", "").strip()
+    if override:
+        root = Path(override).expanduser()
+    elif sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        root = Path(os.environ["LOCALAPPDATA"]) / "Disbott"
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        root = (Path(xdg) if xdg else Path.home() / ".local" / "share") / "disbott"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def migrate_legacy_state(legacy_dir: Path, data_dir: Path) -> list[str]:
+    """Move secret/state files left in an old working directory (e.g. the repo) into data_dir.
+
+    Only moves an entry when the destination does not already exist. Returns moved names.
+    """
+    moved: list[str] = []
+    try:
+        if legacy_dir.resolve() == data_dir.resolve():
+            return moved
+    except OSError:
+        return moved
+    for name in LEGACY_STATE_ENTRIES:
+        src, dst = legacy_dir / name, data_dir / name
+        if src.exists() and not dst.exists():
+            data_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            moved.append(name)
+    return moved
+
+
+def resolve_app_home(legacy_dir: Path | None = None) -> Path:
+    """Return the data dir, first migrating any legacy state from legacy_dir (default: cwd)."""
+    home = default_data_dir()
+    migrate_legacy_state(legacy_dir or Path.cwd(), home)
+    return home
+
+
 DEFAULT_BITWARDEN_ITEM_FORMAT = "DissBot - {datetime} - {original_name} - {encrypted_name}"
 
 
@@ -92,7 +140,7 @@ DEFAULT_BITWARDEN_ITEM_FORMAT = "DissBot - {datetime} - {original_name} - {encry
 class AppConfig:
     """Persistent configuration for local staging, Bitwarden, Discord bot, and retrieval."""
 
-    base_dir: Path = field(default_factory=lambda: Path.cwd())
+    base_dir: Path = field(default_factory=default_data_dir)
     sevenzip_path: str = ""
     bw_path: str = ""
     staging_dir: str = "staging"
@@ -168,8 +216,8 @@ class AppConfig:
 
     @classmethod
     def load(cls, base_dir: Path | None = None) -> "AppConfig":
-        """Load configuration from base_dir/config.json or return defaults."""
-        root = base_dir or Path.cwd()
+        """Load configuration from base_dir/config.json (default: per-user data dir) or return defaults."""
+        root = base_dir or default_data_dir()
         cfg = cls(base_dir=root)
         cfg_path = root / "config.json"
         if not cfg_path.exists():

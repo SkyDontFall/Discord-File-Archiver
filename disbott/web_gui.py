@@ -17,6 +17,7 @@ import sys
 import threading
 from typing import Any
 
+from .config import resolve_app_home
 from .web_api import DisbottWebApi, Event
 
 WEB_DIST = Path(__file__).resolve().parent / "web" / "dist"
@@ -124,7 +125,7 @@ def launch_web_gui(base_dir: Path | None = None) -> None:
 
     pump = _EventPump()
     dialogs = _WebviewDialogs()
-    api = DisbottWebApi(base_dir or Path.cwd(), emit=pump.emit, dialogs=dialogs)
+    api = DisbottWebApi(base_dir or resolve_app_home(), emit=pump.emit, dialogs=dialogs)
 
     window = webview.create_window(
         "Disbott",

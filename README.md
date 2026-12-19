@@ -127,10 +127,10 @@ npm run build   # rebuild disbott/web/dist for the desktop app
 .\.venv\Scripts\python.exe run_bot.py
 
 # 6. Inspect exported index & clean local staging once 100% verified
-.\.venv\Scripts\python.exe -m disbott inspect ".\bot_data\indexes\MyBackup.index.json" --clean-staging
+.\.venv\Scripts\python.exe -m disbott inspect "$env:LOCALAPPDATA\Disbott\bot_data\indexes\MyBackup.index.json" --clean-staging
 
 # 7. Retrieve, verify SHA-256, and decrypt back to disk
-.\.venv\Scripts\python.exe -m disbott restore ".\bot_data\indexes\MyBackup.index.json"
+.\.venv\Scripts\python.exe -m disbott restore "$env:LOCALAPPDATA\Disbott\bot_data\indexes\MyBackup.index.json"
 ```
 
 ---
@@ -201,3 +201,7 @@ Disbott/
 ```
 
 The test suite includes unit, security, Playwright runner, and Node.js DevTools JS DOM tests (`tests/test_uploader_js_dom.mjs`).
+
+## Where your secrets live
+
+Config (DPAPI-encrypted bot token), `auth.json`, `bot_data/`, `browser_profile/`, `logs/` and default `staging/`/`restore/` folders are stored in a per-user data folder **outside the git checkout**: `%LOCALAPPDATA%\Disbott` on Windows (`~/.local/share/disbott` elsewhere). Set `DISBOTT_HOME` to choose another location. Files left in the repo folder by older versions are moved there automatically on first launch.

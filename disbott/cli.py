@@ -19,7 +19,7 @@ from .auth import verify_cli_auth_if_configured
 from .bitwarden import BitwardenClient
 from .bot.discord_bot import run_bot
 from .browser_runner import BrowserUploadRunner
-from .config import AppConfig
+from .config import AppConfig, resolve_app_home
 from .discord_api import (
     DiscordRestClient,
     parse_discord_channel_url,
@@ -276,7 +276,7 @@ def _run_paste_upload(
         target_url = config.resolved_discord_url() if config else ""
         if not manual_console and target_url:
             safe_url = validate_discord_channel_url(target_url)
-            runner = BrowserUploadRunner((config.base_dir if config else Path.cwd()) / "browser_profile")
+            runner = BrowserUploadRunner((config.base_dir if config else resolve_app_home()) / "browser_profile")
             _CONSOLE.print(
                 Panel(
                     f"[bold green]Automated Discord Forum Uploader[/bold green]\n"
@@ -502,7 +502,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    config = AppConfig.load(Path.cwd())
+    app_home = resolve_app_home()
+    config = AppConfig.load(app_home)
     configure_logging(config.resolved_logs_dir())
 
     handlers = {
@@ -519,7 +520,7 @@ def main(argv: list[str] | None = None) -> int:
     _PROTECTED_COMMANDS = {"stage", "upload", "bot", "restore", "inspect", "config", "discover"}
     try:
         if args.command in _PROTECTED_COMMANDS:
-            verify_cli_auth_if_configured(Path.cwd())
+            verify_cli_auth_if_configured(app_home)
         return handlers[args.command](config, args)
     except OperationCancelledError as exc:
         _CONSOLE.print(f"[yellow]{exc.message}[/yellow]")
