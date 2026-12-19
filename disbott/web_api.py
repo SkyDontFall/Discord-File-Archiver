@@ -135,7 +135,7 @@ class _ChunkView:
 
 
 class DisbottWebApi:
-    """Backend for the React UI. Mirrors what the Tk ``DisbottApp`` does, without any Tk."""
+    """Backend for the React UI: owns all app state and exposes guarded methods to the page."""
 
     def __init__(
         self,

@@ -1,4 +1,4 @@
-"""Launcher for the Disbott desktop app (auto-activates .venv). Pass --tk for the classic Tk window."""
+"""Launcher for the Disbott desktop app (auto-activates .venv)."""
 
 from __future__ import annotations
 
@@ -43,26 +43,36 @@ def _show_fatal_error(exc_text: str) -> None:
         )
 
 
-def _web_ui_available() -> bool:
-    """Use the web UI when pywebview is installed and the built UI is present; otherwise fall back to Tk."""
+def _web_ui_problem() -> str | None:
+    """Return why the web UI cannot start (missing pywebview or built UI), or None when it can."""
     try:
         import webview  # noqa: F401
     except ImportError:
-        return False
-    return (_ROOT / "disbott" / "web" / "dist" / "index.html").is_file()
+        return (
+            "pywebview is not installed in this Python environment.\n\n"
+            "Run setup_tools.ps1 again, or install it with:\n"
+            "  .\\.venv\\Scripts\\python.exe -m pip install -r requirements.lock"
+        )
+    if not (_ROOT / "disbott" / "web" / "dist" / "index.html").is_file():
+        return (
+            "The built web UI (disbott/web/dist/index.html) is missing.\n\n"
+            "Restore it from git (git checkout -- disbott/web/dist) or rebuild it with "
+            "'npm ci && npm run build' in disbott/web."
+        )
+    return None
 
 
 if __name__ == "__main__":
     _ensure_venv()
+    problem = _web_ui_problem()
+    if problem is not None:
+        print(problem, file=sys.stderr)
+        _show_fatal_error(problem)
+        sys.exit(1)
     try:
-        if "--tk" in sys.argv[1:] or not _web_ui_available():
-            from disbott.gui import launch_gui
+        from disbott.web_gui import launch_web_gui
 
-            launch_gui()
-        else:
-            from disbott.web_gui import launch_web_gui
-
-            launch_web_gui(_ROOT)
+        launch_web_gui(_ROOT)
     except Exception:
         tb = traceback.format_exc()
         print(tb, file=sys.stderr)

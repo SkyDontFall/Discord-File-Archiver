@@ -1,4 +1,4 @@
-"""Minimal Windows clipboard access without Tk (used by the web UI for secret-bearing text)."""
+"""Minimal Windows clipboard access via ctypes (used by the web UI for secret-bearing text)."""
 
 from __future__ import annotations
 
