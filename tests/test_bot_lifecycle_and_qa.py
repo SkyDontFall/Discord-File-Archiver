@@ -17,10 +17,22 @@ from disbott.bot.runner import BotRunner
 from disbott.bot.tracker import ArchiveTrackerStore
 from disbott.config import AppConfig
 from disbott.exceptions import DisbottError
-from disbott.gui import DisbottApp
 from disbott.models import StagingChunk, StagingManifest
 from disbott.preflight import run_preflight_checks
 from disbott.staging import sanitize_archive_name
+from disbott.web_api import DisbottWebApi
+
+
+def _unlocked_web_api(tmp_path: Path) -> DisbottWebApi:
+    api = DisbottWebApi(
+        tmp_path,
+        emit=lambda _e: None,
+        dialogs=None,  # type: ignore[arg-type]
+        open_path=lambda _p: None,
+        start_security_thread=False,
+    )
+    assert api.auth_submit("TestPass!2026", "TestPass!2026", 15)["ok"] is True
+    return api
 
 
 class _FakeAsyncDiscordClient:
@@ -118,14 +130,12 @@ def test_bot_runner_startup_failure_resets_to_stopped_and_records_error(tmp_path
     assert not (cfg.resolved_bot_data_dir() / "bot.pid").exists()
 
 
-def test_gui_bot_toggle_start_and_stop_transitions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_web_bot_toggle_start_and_stop_transitions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = AppConfig(base_dir=tmp_path, discord_bot_token="FakeBotToken_ABCDEF12345")
     cfg.save()
 
-    app = DisbottApp(base_dir=tmp_path)
-    app.withdraw()
-    app.setup_and_unlock("TestPass!2026")
-
+    api = _unlocked_web_api(tmp_path)
+    runner = api._bot
     created: list[_FakeAsyncDiscordClient] = []
 
     def fake_start(
@@ -135,38 +145,42 @@ def test_gui_bot_toggle_start_and_stop_transitions(tmp_path: Path, monkeypatch: 
         state_cb: Any = None,
         client_factory: Any = None,  # noqa: ARG001
     ) -> None:
-        cli = _FakeAsyncDiscordClient()
-        created.append(cli)
-        app.bot_runner._state = "RUNNING"
+        created.append(_FakeAsyncDiscordClient())
+        runner._state = "RUNNING"
         if state_cb:
             state_cb("RUNNING")
         if status_cb:
             status_cb("[Bot] Online (simulated)")
 
     def fake_stop(**kwargs: Any) -> bool:
-        app.bot_runner._state = "STOPPED"
+        runner._state = "STOPPED"
         if kwargs.get("state_cb"):
             kwargs["state_cb"]("STOPPED")
         return True
 
-    monkeypatch.setattr(app.bot_runner, "start", fake_start)
-    monkeypatch.setattr(app.bot_runner, "stop", fake_stop)
+    # Unlocking may auto-start the bot; reset to a known stopped state first.
+    runner._state = "STOPPED"
+    monkeypatch.setattr(runner, "start", fake_start)
+    monkeypatch.setattr(runner, "stop", fake_stop)
 
-    assert app.btn_bot_toggle.cget("text") == "Start Tracker Bot"
-    app.btn_bot_toggle.invoke()
-    app.update()
-    assert app.btn_bot_toggle.cget("text") == "Stop Tracker Bot"
+    assert runner.is_active is False
+    assert api.toggle_bot()["ok"] is True
+    assert runner.is_active is True and len(created) == 1
 
-    app.btn_bot_toggle.invoke()
-    # Wait briefly for stop worker thread
+    assert api.toggle_bot()["ok"] is True  # stop runs on a worker thread
     deadline = time.time() + 2.0
-    while app.btn_bot_toggle.cget("text") != "Start Tracker Bot" and time.time() < deadline:
-        app.update()
+    while runner.is_active and time.time() < deadline:
         time.sleep(0.02)
-    assert app.btn_bot_toggle.cget("text") == "Start Tracker Bot"
+    assert runner.is_active is False
 
-    app._on_close()
+    api._bot.stop = lambda **_kw: True  # type: ignore[method-assign]
+    api.lock("test done")
 
+
+def test_web_bot_toggle_requires_a_bot_token(tmp_path: Path) -> None:
+    api = _unlocked_web_api(tmp_path)
+    res = api.toggle_bot()
+    assert res["ok"] is False and res.get("needs") == "settings"
 
 def test_status_embed_respects_1024_char_limit_with_long_filenames(tmp_path: Path) -> None:
     store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
@@ -313,23 +327,21 @@ def test_bitwarden_exact_item_id_lookup_and_preflight_chunk_warning(
     assert "Forum #test-shoot" in dc_check_thread.summary
 
 
-def test_sanitize_archive_name_normalizes_spaces_and_gui_updates_source_name(tmp_path: Path) -> None:
+def test_sanitize_archive_name_normalizes_spaces_and_source_updates_archive_name(tmp_path: Path) -> None:
     assert sanitize_archive_name("My Backup 2026.7z") == "My_Backup_2026"
     assert sanitize_archive_name("  bad:name/test*  ") == "bad_name_test"
 
-    app = DisbottApp(base_dir=tmp_path)
-    app.withdraw()
-    app.setup_and_unlock("TestPass!2026")
+    api = _unlocked_web_api(tmp_path)
     f1 = tmp_path / "First Movie.mkv"
     f2 = tmp_path / "Second Movie.mkv"
     f1.write_bytes(b"123")
     f2.write_bytes(b"4567")
 
-    app._set_source(f1)
-    assert app.var_arc_name.get() == "First_Movie"
-    app._set_source(f2)
-    assert app.var_arc_name.get() == "Second_Movie"
-    app._on_close()
+    assert api.set_source(str(f1))["ok"] is True
+    assert api.get_state()["backup"]["archiveName"] == "First_Movie"
+    assert api.set_source(str(f2))["ok"] is True
+    assert api.get_state()["backup"]["archiveName"] == "Second_Movie"
+    api.lock("test done")
 
 
 def test_bot_runner_retries_transient_dns_error_and_recovers(tmp_path: Path) -> None:

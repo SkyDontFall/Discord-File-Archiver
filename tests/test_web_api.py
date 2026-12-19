@@ -953,3 +953,49 @@ def test_open_external_rejects_embedded_discord_url_and_lock_clears_transient_st
     assert api._restore_dir == ""
     assert api._scan_reconcile == []
     assert api._forum_name is None
+
+
+def test_settings_mode_and_export_persist_across_relaunch(tmp_path: Path) -> None:
+    """Ported from the removed Tk Bento UI tests: settings parity, upload guard and Export Index."""
+    api, _events, _ = _unlocked(tmp_path)
+
+    # Nothing staged -> upload refuses instead of starting a browser
+    res = api.start_upload()
+    assert res["ok"] is False and "Nothing is staged" in res["error"]
+
+    # Bitwarden entry format: live preview fills every placeholder, then the template persists
+    preview = api.bitwarden_preview("DissBot - {datetime} - {original_name} - {encrypted_name}")
+    assert "{" not in preview and "Vacation Videos" in preview and "Vacation_Videos.7z" in preview
+    assert api.update_settings({"bitwardenItemFormat": "Backup - {date} - {original_name}", "passwordLength": 48})["ok"]
+
+    # Advanced mode persists to config.json
+    assert api.get_state()["advanced"] is False
+    assert api.set_advanced(True)["ok"]
+    assert api.get_state()["advanced"] is True
+
+    # Export Index writes <name>.index.json for a tracked archive and fails cleanly for unknown names
+    store = ArchiveTrackerStore(tmp_path / "bot_data" / "tracker_state.json")
+    store.register_total_chunks("Alpha", 1, guild_id="111", channel_id="222")
+    store.record_uploaded_attachment(
+        filename="Alpha.7z.001",
+        size=10,
+        message_id="9001",
+        channel_id="222",
+        guild_id="111",
+        attachment_url="https://cdn.discordapp.com/attachments/222/9001/Alpha.7z.001",
+    )
+    res = api.export_index("Alpha")
+    assert res["ok"], res
+    assert Path(res["path"]) == tmp_path / "bot_data" / "indexes" / "Alpha.index.json"
+    assert Path(res["path"]).is_file()
+    assert api.export_index("Nope")["ok"] is False
+    api.lock()
+
+    # Re-launch: everything above is restored
+    api2, _events2, _ = _make(tmp_path)
+    assert api2.auth_submit(PASSWORD)["ok"]
+    state = api2.get_state()
+    assert state["advanced"] is True
+    assert state["settings"]["passwordLength"] == 48
+    assert state["settings"]["bitwardenItemFormat"] == "Backup - {date} - {original_name}"
+    api2.lock()

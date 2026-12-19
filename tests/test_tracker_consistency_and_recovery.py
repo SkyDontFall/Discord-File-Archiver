@@ -16,8 +16,8 @@ from disbott.bot.runner import BotRunner
 from disbott.bot.tracker import ArchiveTrackerStore
 from disbott.config import AppConfig
 from disbott.discord_api import DiscordRestClient
-from disbott.gui import DisbottApp
 from disbott.models import StagingChunk, StagingManifest, load_json_dict, save_json_atomic
+from disbott.web_api import DisbottWebApi
 
 
 def _manifest(bw_id: str = "bw-1", total: int = 2) -> StagingManifest:
@@ -130,7 +130,7 @@ def test_fetch_attachment_refuses_non_discord_hosts() -> None:
         DiscordRestClient("FakeBotToken_ABCDEF123456").fetch_attachment_bytes("https://evil.example/Docs.staging.json")
 
 
-def test_gui_scan_recovers_a_restorable_index_from_discord_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_scan_recovers_a_restorable_index_from_discord_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """New PC: empty tracker, only what is on Discord. Scan must rebuild a complete index."""
     cfg = AppConfig(
         base_dir=tmp_path,
@@ -151,21 +151,30 @@ def test_gui_scan_recovers_a_restorable_index_from_discord_alone(tmp_path: Path,
         {"id": "9002", "timestamp": "2026-12-03T12:02:00Z", "attachments": [_att("Docs.7z.001", 100)]},
         {"id": "9001", "timestamp": "2026-12-03T12:01:00Z", "attachments": [_att("Docs.staging.json", len(staging_bytes))]},
     ]
-    monkeypatch.setattr("disbott.gui.DiscordRestClient.verify_channel_access", lambda _s, cid: {"id": cid, "type": 15, "guild_id": "111"})
-    monkeypatch.setattr("disbott.gui.DiscordRestClient.list_forum_threads", lambda _s, _g, _f: [{"id": "333"}])
-    monkeypatch.setattr("disbott.gui.DiscordRestClient.list_channel_messages", lambda _s, _c, limit=100, before=None: [] if before else thread_msgs)
-    monkeypatch.setattr("disbott.gui.DiscordRestClient.fetch_attachment_bytes", lambda _s, _u, max_bytes=0: staging_bytes)
-    monkeypatch.setattr("tkinter.messagebox.showinfo", lambda *_a, **_k: None)
+    monkeypatch.setattr("disbott.discord_api.DiscordRestClient.verify_channel_access", lambda _s, cid: {"id": cid, "type": 15, "guild_id": "111"})
+    monkeypatch.setattr("disbott.discord_api.DiscordRestClient.list_forum_threads", lambda _s, _g, _f: [{"id": "333"}])
+    monkeypatch.setattr("disbott.discord_api.DiscordRestClient.list_channel_messages", lambda _s, _c, limit=100, before=None: [] if before else thread_msgs)
+    monkeypatch.setattr("disbott.discord_api.DiscordRestClient.fetch_attachment_bytes", lambda _s, _u, max_bytes=0: staging_bytes)
 
-    app = DisbottApp(base_dir=tmp_path)
-    app.withdraw()
-    app.setup_and_unlock("BentoPass!2026")
-    app._scan_discord_channel_ui()
+    events: list[dict[str, Any]] = []
+    api = DisbottWebApi(
+        tmp_path,
+        emit=events.append,
+        dialogs=None,  # type: ignore[arg-type]
+        open_path=lambda _p: None,
+        start_security_thread=False,
+    )
+    # Unlock without auto-starting the real bot: the scan must write the tracker directly.
+    monkeypatch.setattr(api, "_ensure_bot_running", lambda **_kw: None)
+    assert api.auth_submit("BentoPass!2026", "BentoPass!2026", 15)["ok"] is True
+    assert api.scan()["ok"] is True
     deadline = time.time() + 5
-    while len(app.index_tree.get_children()) < 2 and time.time() < deadline:
-        app.update()
+    while not any(e.get("type") == "toast" and e.get("title") == "Scan complete" for e in events):
+        assert time.time() < deadline, "scan did not finish in time"
         time.sleep(0.02)
-    app._on_close()
+    archives = api.get_state()["archives"]
+    assert [a["name"] for a in archives] == ["Docs"] and archives[0]["chunks"] == 2
+    api.lock("test done")
 
     index = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json").build_index_manifest("Docs")
     assert index is not None

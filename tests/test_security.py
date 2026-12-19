@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
-from tkinter import messagebox
 from typing import Any
 import webbrowser
 
@@ -17,11 +16,11 @@ from disbott.config import AppConfig, find_executable, find_sevenzip
 from disbott.discord_api import DiscordRestClient, validate_discord_channel_url
 from disbott.downloader import download_chunk_with_resume
 from disbott.exceptions import BitwardenError, DiscordAPIError, DisbottError, ManifestError, SevenZipError
-from disbott.gui import DisbottApp
 from disbott.logging_utils import configure_logging
 from disbott.models import IndexManifest, StagingChunk, StagingManifest
 from disbott.sevenzip import SevenZipClient
 from disbott.uploader import LocalUploadServer, collect_upload_files
+from disbott.web_api import DisbottWebApi
 
 
 @pytest.mark.parametrize(
@@ -184,7 +183,7 @@ def test_cli_argument_injection_guards(tmp_path: Path) -> None:
         dc.get_message("12345", "msg_not_numeric")
 
 
-def test_unsafe_url_schemes_blocked_in_downloader_and_gui(
+def test_unsafe_url_schemes_blocked_in_downloader_and_web_ui(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -192,29 +191,29 @@ def test_unsafe_url_schemes_blocked_in_downloader_and_gui(
         download_chunk_with_resume(lambda: "file:///C:/Windows/win.ini", tmp_path / "out.bin")
     assert exc_info.value.code == "ERR_UNSAFE_URL"
 
-    app = DisbottApp(base_dir=tmp_path)
-    app.withdraw()
-    app.setup_and_unlock("TestPass!2026")
-    opened_urls: list[str] = []
-    warned: list[str] = []
-    monkeypatch.setattr(webbrowser, "open", lambda u: opened_urls.append(u) or True)
-    monkeypatch.setattr(messagebox, "showwarning", lambda _t, m: warned.append(m))
-
-    iid = app.index_tree.insert("", "end", values=("001", "a.7z.001", "10 B", "VERIFIED", "https://evil.example/phish"))
-    app.index_tree.selection_set(iid)
-    app._open_selected_chunk_url()
-    assert opened_urls == []
-    assert len(warned) == 1
-
-    iid2 = app.index_tree.insert(
-        "",
-        "end",
-        values=("002", "a.7z.002", "10 B", "VERIFIED", "https://discord.com/channels/111/222/333"),
+    api = DisbottWebApi(
+        tmp_path,
+        emit=lambda _e: None,
+        dialogs=None,  # type: ignore[arg-type]
+        open_path=lambda _p: None,
+        start_security_thread=False,
     )
-    app.index_tree.selection_set(iid2)
-    app._open_selected_chunk_url()
+    assert api.auth_submit("TestPass!2026", "TestPass!2026", 15)["ok"] is True
+    opened_urls: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda u, *_a, **_k: opened_urls.append(u) or True)
+
+    for bad in (
+        "https://evil.example/phish",
+        "file:///C:/Windows/win.ini",
+        "javascript:alert(1)",
+        "https://discord.com.evil.example/channels/111/222/333",
+    ):
+        assert api.open_external(bad)["ok"] is False, bad
+    assert opened_urls == []
+
+    assert api.open_external("https://discord.com/channels/111/222/333")["ok"] is True
     assert opened_urls == ["https://discord.com/channels/111/222/333"]
-    app._on_close()
+    api.lock("test done")
 
 
 @pytest.mark.parametrize(
