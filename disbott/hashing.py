@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import threading
 from typing import Callable, Sequence
+
+from .exceptions import raise_if_cancelled
 
 _CHUNK_BUFFER_BYTES = 8 * 1024 * 1024  # 8 MB streaming buffer for multi-GB files
 
@@ -13,14 +16,16 @@ def compute_sha256(
     file_path: Path,
     *,
     progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
-    """Compute SHA-256 hex digest of a file using streaming 8 MB reads."""
+    """Compute SHA-256 hex digest of a file using streaming 8 MB reads (checks cancel_event per block)."""
     total_bytes = file_path.stat().st_size
     processed = 0
     digest = hashlib.sha256()
 
     with file_path.open("rb") as handle:
         while True:
+            raise_if_cancelled(cancel_event, "Hashing")
             block = handle.read(_CHUNK_BUFFER_BYTES)
             if not block:
                 break
@@ -37,6 +42,7 @@ def compute_directory_sha256(
     *,
     progress_cb: Callable[[int, int], None] | None = None,
     total_bytes: int | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 digest across all files in a directory tree."""
     digest = hashlib.sha256()
@@ -54,7 +60,7 @@ def compute_directory_sha256(
             if progress_cb is not None and overall_total > 0
             else None
         )
-        file_hash = compute_sha256(entry, progress_cb=file_cb)
+        file_hash = compute_sha256(entry, progress_cb=file_cb, cancel_event=cancel_event)
         completed += size
         digest.update(f"{rel}\0{size}\0{file_hash}\n".encode("utf-8"))
     if progress_cb is not None:
@@ -67,13 +73,16 @@ def compute_sources_sha256(
     *,
     progress_cb: Callable[[int, int], None] | None = None,
     total_bytes: int | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 digest across one or more files/directories."""
     if len(paths) == 1:
         p = paths[0]
         if p.is_dir():
-            return compute_directory_sha256(p, progress_cb=progress_cb, total_bytes=total_bytes)
-        res = compute_sha256(p, progress_cb=progress_cb)
+            return compute_directory_sha256(
+                p, progress_cb=progress_cb, total_bytes=total_bytes, cancel_event=cancel_event
+            )
+        res = compute_sha256(p, progress_cb=progress_cb, cancel_event=cancel_event)
         if progress_cb is not None:
             sz = total_bytes if total_bytes is not None else p.stat().st_size
             progress_cb(sz, sz)
@@ -101,7 +110,7 @@ def compute_sources_sha256(
             if progress_cb is not None and overall_total > 0
             else None
         )
-        file_hash = compute_sha256(entry, progress_cb=file_cb)
+        file_hash = compute_sha256(entry, progress_cb=file_cb, cancel_event=cancel_event)
         completed += size
         digest.update(f"{label}\0{size}\0{file_hash}\n".encode("utf-8"))
     if progress_cb is not None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from datetime import datetime
+import logging
 import os
 from pathlib import Path
 import queue
@@ -32,7 +33,7 @@ from .discord_api import (
     validate_discord_channel_url,
     validate_discord_permalink_url,
 )
-from .exceptions import DisbottError
+from .exceptions import DisbottError, OperationCancelledError
 from .guides import BOT_SETUP_GUIDE, CONSOLE_PASTE_GUIDE, DISCORD_DEV_PORTAL_URL
 from .hashing import compute_directory_size, format_bytes
 from .logging_utils import configure_logging
@@ -60,6 +61,14 @@ from .uploader import LocalUploadServer, discover_staging_manifests, resolve_sta
 
 
 _MAX_LOG_LINES = 1000
+
+_LOG = logging.getLogger("disbott.gui")
+
+# Worker -> Tk main-thread queue pump: per-tick budget keeps the window responsive under log floods.
+_PUMP_MAX_ITEMS = 200
+_PUMP_TIME_BUDGET_S = 0.025
+_PUMP_ACTIVE_MS = 40
+_PUMP_IDLE_MS = 100
 
 
 def _trim_text_lines(widget: tk.Text, max_lines: int = _MAX_LOG_LINES) -> None:
@@ -134,6 +143,11 @@ class DisbottApp(tk.Tk):
         self._upload_port: int | None = None
         self._last_auto_arc_name: str = ""
         self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        # Cancellation for long jobs: the Stage / Restore buttons turn into Cancel while these are set.
+        self._stage_cancel: threading.Event | None = None
+        self._stage_thread: threading.Thread | None = None
+        self._restore_cancel: threading.Event | None = None
+        self._restore_thread: threading.Thread | None = None
         self._main_thread_id = threading.get_ident()
         self._closing = False
         self._unlocked = False
@@ -1599,22 +1613,44 @@ class DisbottApp(tk.Tk):
 
     # ------------------------------------------------------------------ Helpers & Logging
     def _pump_ui_queue(self) -> None:
-        """Drain callbacks scheduled from background worker threads on the Tkinter main thread."""
+        """Drain callbacks scheduled from background worker threads on the Tkinter main thread.
+
+        The reschedule lives in ``finally`` so one failing callback can never stop UI updates for
+        good, and each tick has an item/time budget so a burst of log lines cannot freeze the window.
+        """
         if self._closing:
             return
-        while True:
-            try:
-                fn = self._ui_queue.get_nowait()
-            except queue.Empty:
-                break
-            try:
-                fn()
-            except tk.TclError:
-                pass
+        processed = 0
+        backlog = False
+        deadline = time.perf_counter() + _PUMP_TIME_BUDGET_S
         try:
-            self._pump_after_id = self.after(40, self._pump_ui_queue)
-        except tk.TclError:
-            self._pump_after_id = None
+            while True:
+                if processed >= _PUMP_MAX_ITEMS or time.perf_counter() >= deadline:
+                    backlog = not self._ui_queue.empty()
+                    break
+                try:
+                    fn = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                processed += 1
+                try:
+                    fn()
+                except tk.TclError:
+                    pass
+                except Exception:
+                    _LOG.exception("UI callback failed; continuing to pump the UI queue.")
+        finally:
+            if not self._closing:
+                if backlog:
+                    delay = 1  # yield to Tk for redraw/input, then keep draining
+                elif processed:
+                    delay = _PUMP_ACTIVE_MS
+                else:
+                    delay = _PUMP_IDLE_MS
+                try:
+                    self._pump_after_id = self.after(delay, self._pump_ui_queue)
+                except tk.TclError:
+                    self._pump_after_id = None
 
     def _safe_after(self, fn: Callable[[], None]) -> None:
         """Execute UI updates safely on the main thread from any background worker."""
@@ -1913,6 +1949,9 @@ class DisbottApp(tk.Tk):
             self.var_backup_progress_pct.set(f"{val}%")
 
     def _start_staging(self) -> None:
+        if self._stage_cancel is not None:
+            self._cancel_staging()
+            return
         raw_src = self.var_src_path.get().strip()
         src = Path(raw_src) if raw_src else None
         if src is None or not src.exists():
@@ -1928,7 +1967,9 @@ class DisbottApp(tk.Tk):
         if bw is None:
             return
 
-        self.btn_run_stage.configure(state="disabled")
+        cancel_event = threading.Event()
+        self._stage_cancel = cancel_event
+        self.btn_run_stage.configure(state="normal", text="Cancel Staging", style="Danger.TButton")
         self._set_stage_progress(0)
         arc_name = self.var_arc_name.get().strip() or None
         use_private_title = bool(self.var_private_title.get())
@@ -1954,6 +1995,7 @@ class DisbottApp(tk.Tk):
                     bw_client=bw,
                     status_cb=lambda m: self._append_log(self.telemetry_log, m),
                     progress_cb=lambda p: self._safe_after(lambda val=p: self._set_stage_progress(val)),
+                    cancel_event=cancel_event,
                 )
 
                 def _populate(m: StagingManifest = manifest, mp: Path = manifest_path) -> None:
@@ -1976,6 +2018,17 @@ class DisbottApp(tk.Tk):
                     )
 
                 self._safe_after(_populate)
+            except OperationCancelledError:
+                self._append_log(
+                    self.telemetry_log, "Staging cancelled. Partial files and the Bitwarden entry were removed."
+                )
+
+                def _show_cancelled() -> None:
+                    self._set_stage_progress(0)
+                    self.var_backup_progress_title.set("Staging cancelled")
+                    self.var_backup_progress_detail.set("Nothing was kept. Start again when ready.")
+
+                self._safe_after(_show_cancelled)
             except DisbottError as exc:
                 code, report = exc.code, exc.format_report()
                 self._append_log(self.telemetry_log, report)
@@ -1985,9 +2038,26 @@ class DisbottApp(tk.Tk):
                 self._append_log(self.telemetry_log, f"Unexpected error: {err_msg}")
                 self._safe_after(lambda m=err_msg: messagebox.showerror("Error", m))
             finally:
-                self._safe_after(lambda: self.btn_run_stage.configure(state="normal"))
 
-        threading.Thread(target=_worker, daemon=True).start()
+                def _reset_stage_button() -> None:
+                    self._stage_cancel = None
+                    self.btn_run_stage.configure(
+                        state="normal", text="Encrypt & Stage (with Bitwarden)", style="Accent.TButton"
+                    )
+
+                self._safe_after(_reset_stage_button)
+
+        self._stage_thread = threading.Thread(target=_worker, name="disbott-tk-stage", daemon=True)
+        self._stage_thread.start()
+
+    def _cancel_staging(self) -> None:
+        ev = self._stage_cancel
+        if ev is None or ev.is_set():
+            return
+        ev.set()
+        self.btn_run_stage.configure(state="disabled", text="Cancelling...")
+        self.var_backup_progress_title.set("Cancelling staging...")
+        self._append_log(self.telemetry_log, "Cancelling staging...")
 
     # ------------------------------------------------------------------ Tracker Bot & Index Actions
     def _scan_discord_channel_ui(self) -> None:
@@ -2373,6 +2443,9 @@ class DisbottApp(tk.Tk):
             os.startfile(str(target))  # type: ignore[attr-defined]
 
     def _start_restore(self) -> None:
+        if self._restore_cancel is not None:
+            self._cancel_restore()
+            return
         idx_path = Path(self.var_restore_index.get().strip())
         if not idx_path.is_file():
             messagebox.showwarning("Missing Index File", "Select a valid .index.json file first.")
@@ -2387,7 +2460,9 @@ class DisbottApp(tk.Tk):
 
         out_text = self.var_restore_out.get().strip()
         out_dir = Path(out_text) if out_text else None
-        self.btn_run_restore.configure(state="disabled")
+        cancel_event = threading.Event()
+        self._restore_cancel = cancel_event
+        self.btn_run_restore.configure(state="normal", text="Cancel Restore", style="Danger.TButton")
         self.restore_progress["value"] = 0
 
         def _worker() -> None:
@@ -2401,12 +2476,17 @@ class DisbottApp(tk.Tk):
                     overall_progress_cb=lambda _ph, pct, _lbl: self._safe_after(
                         lambda val=pct: self.restore_progress.configure(value=int(val))
                     ),
+                    cancel_event=cancel_event,
                 )
                 self._safe_after(lambda: self.restore_progress.configure(value=100))
                 self._safe_after(
                     lambda d=final_dir: messagebox.showinfo(
                         "Restore Complete", f"Archive decrypted and restored to:\n{d}"
                     ),
+                )
+            except OperationCancelledError:
+                self._append_log(
+                    self.telemetry_log, "Restore cancelled. Downloaded chunks are kept, so starting again resumes."
                 )
             except DisbottError as exc:
                 code, report = exc.code, exc.format_report()
@@ -2417,9 +2497,25 @@ class DisbottApp(tk.Tk):
                 self._append_log(self.telemetry_log, f"Unexpected error: {err_msg}")
                 self._safe_after(lambda m=err_msg: messagebox.showerror("Error", m))
             finally:
-                self._safe_after(lambda: self.btn_run_restore.configure(state="normal"))
 
-        threading.Thread(target=_worker, daemon=True).start()
+                def _reset_restore_button() -> None:
+                    self._restore_cancel = None
+                    self.btn_run_restore.configure(
+                        state="normal", text="Download Segments, Fetch Key & Decrypt", style="Accent.TButton"
+                    )
+
+                self._safe_after(_reset_restore_button)
+
+        self._restore_thread = threading.Thread(target=_worker, name="disbott-tk-restore", daemon=True)
+        self._restore_thread.start()
+
+    def _cancel_restore(self) -> None:
+        ev = self._restore_cancel
+        if ev is None or ev.is_set():
+            return
+        ev.set()
+        self.btn_run_restore.configure(state="disabled", text="Cancelling...")
+        self._append_log(self.telemetry_log, "Cancelling restore...")
 
     # ------------------------------------------------------------------ Settings & Bot
     def _on_channel_url_changed(self, *, save: bool = False) -> None:
@@ -3263,9 +3359,31 @@ class DisbottApp(tk.Tk):
         self._sec_after_id = None
         self._clip_after_id = None
         self._stop_upload_server()
+        self._cancel_jobs_for_shutdown()
         if self.bot_runner.is_active:
             self.bot_runner.stop(timeout=5.0)
+        # Cancel every other pending after() (debounces, tooltips, resize) so none fires into the
+        # destroyed interpreter and prints "invalid command name ...<lambda>" background errors.
+        try:
+            for aid in self.tk.splitlist(self.tk.call("after", "info")):
+                try:
+                    self.after_cancel(aid)
+                except tk.TclError:
+                    pass
+        except tk.TclError:
+            pass
         self.destroy()
+
+    def _cancel_jobs_for_shutdown(self, timeout: float = 15.0) -> None:
+        """Cancel staging/restore on close so 7z.exe is killed (not orphaned) and staging rolls back."""
+        jobs = [(self._stage_cancel, self._stage_thread), (self._restore_cancel, self._restore_thread)]
+        for ev, _t in jobs:
+            if ev is not None:
+                ev.set()
+        deadline = time.monotonic() + timeout
+        for ev, t in jobs:
+            if ev is not None and t is not None and t.is_alive():
+                t.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 def launch_gui() -> None:

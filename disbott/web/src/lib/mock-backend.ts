@@ -62,7 +62,7 @@ export function createMockBackend(): Backend {
     send({ type: "state", state: Object.fromEntries(keys.map((k) => [k, structuredClone(s[k])])) as Partial<AppState> })
   const log = (message: string, level: LogEntry["level"] = "info", source: LogEntry["source"] = "app", detail?: string) =>
     send({ type: "log", entry: { id: ++logId, time: new Date().toTimeString().slice(0, 8), level, source, message, detail } })
-  const toast = (level: "success" | "error", title: string, description = "") => send({ type: "toast", level, title, description })
+  const toast = (level: "success" | "error" | "info" | "warning", title: string, description = "") => send({ type: "toast", level, title, description })
   const every = (ms: number, tick: () => boolean) => {
     const id = window.setInterval(() => tick() && clearInterval(id), ms)
   }
@@ -142,13 +142,22 @@ export function createMockBackend(): Backend {
       b.step = "stage"
       b.stageProgress = 0
       b.stageLabel = "Encrypting"
+      b.canCancelStaging = true
+      b.cancellingStaging = false
       log(`Encrypting ${b.sourcePath?.split("\\").pop()}…`, "info", "stage", `Exec: 7z a -t7z -mhe=on -v${s.settings.chunkSizeMb}m (password via stdin)`)
       push("backup")
       every(120, () => {
+        if (b.cancellingStaging) {
+          Object.assign(b, { busy: false, step: "source", stageProgress: 0, stageLabel: "", canCancelStaging: false, cancellingStaging: false })
+          log("Staging cancelled. Partial files and the Bitwarden entry were removed.", "warn", "stage")
+          toast("info", "Staging cancelled", "Nothing was kept; start again when ready.")
+          push("backup")
+          return true
+        }
         b.stageProgress = Math.min(100, b.stageProgress + 3 + Math.random() * 3)
         if (b.stageProgress >= 100) {
           loadChunks(b.archiveName, b.sourceSizeBytes)
-          Object.assign(b, { busy: false, step: "upload" })
+          Object.assign(b, { busy: false, step: "upload", canCancelStaging: false })
           log(`Staged ${b.archiveFilename}: ${b.chunks.length} encrypted chunk(s), verified.`, "success", "stage")
           toast("success", "Archive staged", `${b.chunks.length} encrypted chunk(s) ready to upload.`)
         }
@@ -190,6 +199,18 @@ export function createMockBackend(): Backend {
       return ok()
     },
     stop_upload: () => ok(),
+    cancel_staging: () => {
+      if (b.step !== "stage") return fail("No staging job is running.")
+      Object.assign(b, { cancellingStaging: true, stageLabel: "Cancelling" })
+      push("backup")
+      return ok()
+    },
+    cancel_restore: () => {
+      if (!s.restore.busy) return fail("No restore is running.")
+      Object.assign(s.restore, { cancelling: true, label: "Cancelling" })
+      push("restore")
+      return ok()
+    },
     verify_and_clean: () => {
       const compSize = b.chunks.reduce((sum, c) => sum + c.sizeBytes, 0) || b.sourceSizeBytes
       archives.unshift({ name: b.archiveName, originalName: b.sourcePath?.split("\\").pop() ?? b.archiveName, sourceKind: b.sourceKind ?? "file", chunks: b.chunks.length, expectedChunks: b.chunks.length, missing: 0, sizeBytes: compSize, originalSizeBytes: b.sourceSizeBytes, compressedSizeBytes: compSize, status: "complete", updatedAt: new Date().toISOString(), threadId: "1314000000000000000", threadUrl: "https://discord.com/channels/1/2" })
@@ -248,6 +269,13 @@ export function createMockBackend(): Backend {
       Object.assign(r, { busy: true, phase: "links", progress: 0, label: "Refreshing Discord links" })
       push("restore")
       every(90, () => {
+        if (r.cancelling) {
+          Object.assign(r, { busy: false, cancelling: false, phase: "idle", label: "" })
+          log("Restore cancelled. Downloaded chunks are kept, so starting again resumes.", "warn", "restore")
+          toast("info", "Restore cancelled", "Downloaded chunks are kept for resuming.")
+          push("restore")
+          return true
+        }
         r.progress = Math.min(100, r.progress + 1.5 + Math.random() * 2)
         r.phase = r.progress < 5 ? "links" : r.progress < 70 ? "download" : "extract"
         r.label = r.phase === "download" ? `Downloading chunk ${Math.ceil((r.progress / 70) * (r.index?.chunks ?? 1))}` : r.phase === "extract" ? "Decrypting and extracting" : r.label
