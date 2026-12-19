@@ -133,3 +133,55 @@ Driving the user's own Discord session with Playwright and injected JS is automa
 | 12 | CI: pytest, pip-audit, npm audit, bandit, gitleaks, dist reproducibility; hashed lock file | L5 | S | `.github/workflows/`, `requirements.lock`, `setup_tools.ps1` |
 
 Done means: `.\.venv\Scripts\python.exe -m pytest -v` passes, including the JS DOM test; every fix has a regression test in `tests/test_security.py` or the module's own test file; and `docs/WIKI.md` gets a Session Log entry.
+
+---
+
+## Re-audit addendum (later on 2026-12-19, after the Tk UI was removed)
+
+Scope: the same code, re-checked against current `HEAD` now that `web_api.py` + pywebview is the only UI.
+
+### Status of the original findings
+H1, H2, M1, M2, M3, M4, M5, L1, L3, L4 and L5 are all **still present, unchanged** (spot-checked: `discord_bot.py:126` still fails open; `uploader.py:414` still reads `?token=`; `browser_runner.py:140` still sets the loopback override; `dpapi.py:22-26` still uses `USERNAME` and the PATH `icacls`; `config.py:24` `_is_in_cwd` still checks only the direct parent; `config.py:186` `compression_level` is still unclamped and `config.py:208` still reads a plaintext token). L2 and L6 are unchanged by design. Work-plan rows that named `gui.py` now apply to `web_api.py` / `disbott/web/src` only.
+
+### New findings
+
+| ID | Severity | Title |
+|---|---|---|
+| N1 | Medium | The privileged pywebview page has no Content-Security-Policy |
+| N2 | Medium | `purge_archive_everywhere` deletes messages and threads using IDs taken from tracker state (amplifies H1) |
+| N3 | Low | `--bot-token` is accepted as a CLI argument |
+| N4 | Low | `DISBOTT_WEB_DEBUG=1` turns on WebView DevTools with no other gate |
+| N5 | Low | Unexpected exceptions are returned to the page verbatim (`str(exc)`) |
+
+**N1 — No CSP on the privileged page.** `web/index.html` (and so `web/dist/index.html`) has no CSP, and the page holds `window.pywebview.api`: every method (bot token, Bitwarden session, deleting archives on Discord, changing the 7-Zip/`bw` path) is one call away. React escaping and no `dangerouslySetInnerHTML` keep XSS unlikely today, but a single injected script would get the whole API. Archive names, thread names and log text come from Discord (attacker-controlled under H1) and are shown in the UI.
+*Fix:* add `<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'">` and check that the pywebview bridge still loads. Also keep `webview` navigation pinned to the local server (refuse other `url`s on `loaded`).
+
+**N2 — Purge trusts tracker IDs.** `web_api.purge_archive_everywhere` calls `delete_message(channel_id, message_id)` for every `recorded_chunks` entry and `delete_channel_or_thread(entry.channel_id)` (only the forum ID itself is excluded). The records come from whatever the bot saw (H1), so a poisoned entry can make the user's bot delete other people's messages or threads it has permission over.
+*Fix:* only delete messages whose recorded `author_id` is a trusted uploader and whose channel is a thread whose `parent_id` is the configured forum; re-fetch each message and check author and filename before deleting; show the count in the confirm dialog.
+
+**N3 — Secret on the command line.** `cli.py:462,495` take `--bot-token`, which ends up in shell history and is visible to other processes (`wmic process`). This goes against the project rule that secrets never go in CLI args.
+*Fix:* drop the value form; read the token with `getpass` or from stdin (`--bot-token-stdin`).
+
+**N4 — Debug switch.** `web_gui.py:154` opens WebView DevTools when an environment variable is set. Anyone who can set user environment variables already owns the account, so the risk is low, but it makes the app lock trivial to inspect around. *Fix:* also require a `--debug` CLI flag, and log a warning when DevTools is on.
+
+**N5 — Raw exception text to the page.** `_requires_unlock` returns `str(exc)` for unexpected errors. Paths and internal details reach the UI (the log redactor covers logs but not this return value). *Fix:* return a generic message plus a log reference, and run the text through the redactor.
+
+### Revised work plan (supersedes the table above)
+
+| # | Item | Findings | Effort |
+|---|---|---|---|
+| 1 | Trusted-uploader allowlist + SHA-based cleanup gate; purge only verified own messages in forum threads | H1, N2 | M (1–2 d) |
+| 2 | Fail-closed auth: secrets sentinel, CLI gate, reset wipes secrets | H2 pt 1 | S |
+| 3 | Slash-command check fails closed | M1 | XS |
+| 4 | CSP on the web UI + navigation pinning; generic error text to page | N1, N5 | XS–S |
+| 5 | Remove `?token=`; cap bridge concurrency; document or remove the loopback override | M4 | XS |
+| 6 | ACL rewrite (absolute icacls/SetNamedSecurityInfo, SID, pre-created dirs, logged failures) | M3 | S |
+| 7 | Executable trust (re-auth on change, signature/location check, `is_relative_to` fix) | M2 | S–M |
+| 8 | Config hardening: clamp/try-except load, migrate plaintext token; `--bot-token` via stdin/getpass; gate debug DevTools | L1, L3, N3, N4 | XS–S |
+| 9 | Privacy defaults + README ToS note | L2, L6 | XS |
+| 10 | Safe restore into a fresh `.partial` dir; reparse-point check | L4 | S |
+| 11 | Paste-script fallback behind Advanced with warning | M5 | XS |
+| 12 | Password-derived envelope encryption of stored secrets | H2 pt 2 | L (2–3 d) |
+| 13 | CI (pytest incl. JS DOM, pip-audit, npm audit, bandit, gitleaks, dist rebuild diff); hashed lock file | L5 | S |
+
+Done means the same as above: full `pytest -v` (Windows venv) passes, every fix has a regression test, and `docs/WIKI.md` gets a Session Log entry.
