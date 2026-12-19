@@ -17,12 +17,12 @@ from disbott.config import AppConfig, find_sevenzip
 from disbott.discord_api import DiscordRestClient
 from disbott.downloader import download_chunk_with_resume
 from disbott.exceptions import DisbottError, ManifestError, SevenZipError
-from disbott.gui import DisbottApp
 from disbott.models import IndexChunk, IndexManifest, StagingChunk, StagingManifest
 from disbott.retrieval import retrieve_and_restore
 from disbott.retry import RetryPolicy
 from disbott.sevenzip import SevenZipClient
 from disbott.staging import cleanup_verified_staging, prepare_and_stage, verify_staging_against_index
+from disbott.web_api import DisbottWebApi
 
 _SEVENZIP = find_sevenzip()
 
@@ -339,17 +339,24 @@ def test_incomplete_index_refuses_retrieval(tmp_path: Path) -> None:
         retrieve_and_restore(idx_path, AppConfig(base_dir=tmp_path))
 
 
-def test_cli_parser_and_gui_smoke(tmp_path: Path) -> None:
+def test_cli_parser_and_web_bridge_smoke(tmp_path: Path) -> None:
     parser = build_parser()
     parsed = parser.parse_args(["preflight", "--discord"])
     assert parsed.command == "preflight"
     assert parsed.discord is True
 
-    app = DisbottApp(base_dir=tmp_path)
-    app.withdraw()
-    app.setup_and_unlock("TestPass!2026")
-    app.update_idletasks()
-    app._on_close()
+    api = DisbottWebApi(
+        tmp_path,
+        emit=lambda _e: None,
+        dialogs=None,  # type: ignore[arg-type]
+        open_path=lambda _p: None,
+        start_security_thread=False,
+    )
+    assert api.auth_submit("TestPass!2026", "TestPass!2026", 15)["ok"] is True
+    state = api.get_state()
+    assert state["locked"] is False
+    assert {"backup", "restore", "archives", "settings", "health"} <= set(state)
+    api.lock("test done")
 
 
 @pytest.mark.skipif(_SEVENZIP is None, reason="7z.exe is not installed")

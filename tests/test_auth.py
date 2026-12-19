@@ -8,9 +8,10 @@ import sys
 import pytest
 
 from disbott.auth import AppAuthManager, verify_cli_auth_if_configured
+from disbott.bitwarden import BitwardenClient
 from disbott.cli import main as cli_main
 from disbott.exceptions import AuthError, AuthLockedError
-from disbott.gui import DisbottApp
+from disbott.web_api import DisbottWebApi
 
 
 def test_argon2id_and_scrypt_fallback_with_lockout(tmp_path: Path) -> None:
@@ -71,28 +72,36 @@ def test_cli_auth_gate_blocks_automation_when_configured(tmp_path: Path, monkeyp
     assert cli_main(["stage", str(tmp_path / "missing.txt")]) == 1
 
 
-def test_gui_launch_gated_until_unlocked_and_wipes_on_lock(tmp_path: Path) -> None:
-    app = DisbottApp(base_dir=tmp_path)
-    app.withdraw()
+def test_web_ui_gated_until_unlocked_and_wipes_on_lock(tmp_path: Path) -> None:
+    api = DisbottWebApi(
+        tmp_path,
+        emit=lambda _e: None,
+        dialogs=None,  # type: ignore[arg-type]
+        open_path=lambda _p: None,
+        start_security_thread=False,
+    )
 
-    # Dashboard widgets must NOT be mounted before setup/unlock
-    assert app._unlocked is False
-    assert not hasattr(app, "notebook")
-    assert not hasattr(app, "stage_tree")
+    # Nothing but the lock screen is exposed before setup/unlock
+    assert api._unlocked is False
+    assert set(api.get_state()) == {"locked", "auth"}
 
-    app.setup_and_unlock("GuiGatePass!2026")
-    assert app._unlocked is True
-    assert hasattr(app, "notebook")
-    assert hasattr(app, "stage_tree")
+    assert api.auth_submit("GuiGatePass!2026", "GuiGatePass!2026", 15)["ok"] is True
+    assert api._unlocked is True
+    assert "backup" in api.get_state()
 
-    app.var_bot_token.set("SensitiveBotToken_XYZ123456")
-    app.lock_app("Test lock")
-    assert app._unlocked is False
-    assert app.config_obj.discord_bot_token == ""
-    assert app.bw_client is None
+    assert api.set_bot_token("SensitiveBotToken_XYZ123456")["ok"] is True
+    fake_bw = tmp_path / "bw.exe"
+    fake_bw.write_bytes(b"")
+    bw = BitwardenClient(fake_bw, session_key="FakeBwSession_0123456789")
+    api._bw = bw
+    api.lock("Test lock")
+    assert api._unlocked is False
+    assert api._config.discord_bot_token == ""
+    assert api._bw is None
+    assert bw.session_key is None
 
-    assert app.unlock_with_password("WrongPass!1") is False
-    assert app._unlocked is False
-    assert app.unlock_with_password("GuiGatePass!2026") is True
-    assert app._unlocked is True
-    app._on_close()
+    assert api.auth_submit("WrongPass!1")["ok"] is False
+    assert api._unlocked is False
+    assert api.auth_submit("GuiGatePass!2026")["ok"] is True
+    assert api._unlocked is True
+    assert api._config.discord_bot_token == "SensitiveBotToken_XYZ123456"

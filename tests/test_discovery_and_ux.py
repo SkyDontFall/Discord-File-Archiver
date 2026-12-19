@@ -1,4 +1,4 @@
-"""Tests for Discord server/channel discovery, channel link parsing, invite URL, CLI & GUI UX helpers."""
+"""Tests for Discord server/channel discovery, channel link parsing, invite URL, CLI & web UI helpers."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import threading
-from tkinter import messagebox, simpledialog
 from typing import Any
 
 import pytest
@@ -20,7 +19,7 @@ from disbott.discord_api import (
     build_bot_invite_url,
     parse_discord_channel_url,
 )
-from disbott.gui import DisbottApp
+from disbott.web_api import DisbottWebApi
 
 
 class _DiscoveryHandler(BaseHTTPRequestHandler):
@@ -127,10 +126,7 @@ def test_cli_config_channel_url_and_guide(tmp_path: Path, monkeypatch: pytest.Mo
     assert parsed.open_invite is True
 
 
-def test_gui_ux_helpers_paste_url_and_index_loaders(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_web_ux_helpers_forum_link_and_index_loaders(tmp_path: Path) -> None:
     # Seed both an exported .index.json and live tracker_state.json
     bot_data = tmp_path / "bot_data"
     store = ArchiveTrackerStore(bot_data / "tracker_state.json")
@@ -146,30 +142,34 @@ def test_gui_ux_helpers_paste_url_and_index_loaders(
     idx_path = store.export_index_file("Film", bot_data / "indexes")
     assert idx_path is not None
 
-    app = DisbottApp(base_dir=tmp_path)
-    app.withdraw()
-    app.setup_and_unlock("TestPass!2026")
-
-    monkeypatch.setattr(
-        simpledialog,
-        "askstring",
-        lambda *_a, **_kw: "https://discord.com/channels/555666777/999888777",
+    api = DisbottWebApi(
+        tmp_path,
+        emit=lambda _e: None,
+        dialogs=None,  # type: ignore[arg-type]
+        open_path=lambda _p: None,
+        start_security_thread=False,
     )
-    monkeypatch.setattr(messagebox, "showinfo", lambda *_a, **_kw: None)
+    assert api.auth_submit("TestPass!2026", "TestPass!2026", 15)["ok"] is True
 
-    app._paste_channel_link_ui()
-    assert app.var_guild_id.get() == "555666777"
-    assert app.var_channel_id.get() == "999888777"
+    # Pasting a channel link fills in Guild + Channel IDs
+    assert api.update_settings({"forumLink": "https://discord.com/channels/555666777/999888777"})["ok"] is True
+    settings = api.get_state()["settings"]
+    assert (settings["guildId"], settings["channelId"]) == ("555666777", "999888777")
 
-    app._load_latest_bot_index_to_tab2()
-    assert app.loaded_index is not None and app.loaded_index.archive_name == "Film"
-    assert len(app.index_tree.get_children()) == 1
+    # Load the newest exported bot index into Restore
+    assert api.latest_index()["ok"] is True
+    restore = api.get_state()["restore"]
+    assert restore["index"]["archiveName"] == "Film"
+    assert restore["indexPath"] == str(idx_path)
 
-    app._send_index_to_restore()
-    assert app.var_restore_index.get() == str(idx_path)
-    assert "Film.7z" in app.var_restore_preview.get()
+    # Live tracker view lists the archive, and picking it re-exports the index for Restore
+    archives = api.get_state()["archives"]
+    assert [a["name"] for a in archives] == ["Film"]
+    assert archives[0]["chunks"] == 1 and archives[0]["status"] == "complete"
+    assert api.select_restore("Film")["ok"] is True
+    restore = api.get_state()["restore"]
+    assert restore["index"]["archiveFilename"] == "Film.7z"
+    assert Path(restore["indexPath"]).name == "Film.index.json"
 
-    app._inspect_live_tracker_ui()
-    assert len(app.index_tree.get_children()) == 1
+    api.lock("test done")
 
-    app._on_close()
