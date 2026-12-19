@@ -1,0 +1,135 @@
+# Disbott Security & Vulnerability Audit — 2026-12-19
+
+Scope: all Python in `disbott/`, `disbott/js/uploader.js`, the React bridge (`web_api.py` / `web_gui.py`), launchers, and dependencies.
+Method: manual review against OWASP ASVS / secure-desktop-app practice, and dependency scans (`npm audit`, `pip-audit -r requirements.lock`).
+This builds on the hardening logged on 2026-12-07 in `docs/WIKI.md`. Controls that already exist are listed at the end so nobody spends time re-doing them.
+
+**Dependency scan:** `npm audit` found 0 issues and `pip-audit` found 0 known vulnerabilities in the pinned lock file (scanned 2026-12-19).
+
+---
+
+## Findings
+
+| ID | Severity | Title |
+|---|---|---|
+| H1 | **High** | Any forum member can mark chunks "VERIFIED", which leads to local staging being deleted (data loss) |
+| H2 | **High** | The app password is a UI gate only: deleting `auth.json` gets past it, and secrets don't depend on it |
+| M1 | Medium | Slash-command permission check fails open when `guild_permissions` is missing |
+| M2 | Medium | 7-Zip and Bitwarden executable paths can be changed from the UI or config with weak trust checks |
+| M3 | Medium | File ACL hardening is fragile (PATH lookup of `icacls`, `USERNAME` instead of the SID, a TOCTOU window, failures are silent) |
+| M4 | Medium | The upload token is accepted in the URL query string, and Chromium's loopback protection is turned off for the bridge port |
+| M5 | Medium | The DevTools "copy paste script" flow trains users to paste code into the Discord console (self-XSS pattern) |
+| L1 | Low | On Windows the config loader still accepts a plaintext `discord_bot_token` |
+| L2 | Low | Public forum posts leak the source name, size and SHA-256 by default (`private_title_mode=False`) |
+| L3 | Low | Malformed `config.json` crashes startup; `compression_level` has no bounds |
+| L4 | Low | Extraction uses `-y` into a directory that may already hold files (silent overwrite) |
+| L5 | Low | Supply chain: the lock file has no hashes, the committed `web/dist` is unverified, there is no CI |
+| L6 | Info | Product risk: browser automation of a user account may break Discord's ToS |
+
+---
+
+### H1 — Tracker poisoning leads to staging deletion (data loss)
+
+- `bot/discord_bot.py` `on_message` skips only `message.author.bot`. **Any human** who can post in the configured forum gets their `.staging.json` ingested and their `.7z.NNN` attachments recorded.
+- `bot/tracker.py:354-357` marks a chunk `VERIFIED` when its filename and **size** match.
+- `staging.verify_staging_against_index()` / `cleanup_verified_staging()` (`staging.py:425-468`) delete the local staging files based only on filename, size and `VERIFIED`.
+- **Scenario:** another member (or a compromised account) posts `Docs_ab12.7z.003` of the same size before the real upload. The uploader's `/manifest` and `/bot-confirm` report it as already uploaded, so the real chunk is skipped. The index says `verified_complete`, auto verify-and-clean deletes the only good copy, and the restore later fails.
+- A forged `.staging.json` can also replace `bitwarden_item_id`, the chunk list and the hashes for an archive name that isn't registered yet.
+
+**Fix plan**
+1. Add `AppConfig.trusted_uploader_ids` (the user's own Discord user ID, captured once during setup). The bot ignores messages from anyone else and logs them as a warning.
+2. Before cleanup, cross-check each record's `sha256` against the **local** `.staging.json`, not only the size. For chunks the bot has seen, have the bot (or `verify_and_clean`) stream-hash the CDN attachment, or at least compare Discord's `attachment.id` and `message.author.id`.
+3. Ignore a `.staging.json` whose `bitwarden_item_id` or `archive_name` conflicts with a local manifest. Never let a remote manifest overwrite a registered entry.
+4. Tests: a chunk from an untrusted author is ignored; a SHA mismatch blocks cleanup.
+
+### H2 — The app lock can be bypassed and protects nothing cryptographically
+
+- `web_api.auth_submit()`: if `auth.json` is missing (`is_configured()` returns False), the page offers **first-run setup**, and the attacker picks a new password and gets full access. The bot token in `config.json` and `tracker_state.json` still decrypt, because DPAPI is bound to the Windows user, not to the app password.
+- `auth.verify_cli_auth_if_configured()` returns silently when `auth.json` is missing, so the CLI and `run_bot.py` skip the gate.
+- The lockout counter is stored in the same file, so deleting or restoring the file resets it.
+
+**Fix plan**
+1. Envelope encryption: derive a KEK from the app password (Argon2id, which you already run) and use it to encrypt the bot token and tracker state, *then* DPAPI-wrap the result. Without the password, the secrets can't be read.
+   - If a full KEK is out of scope, write a **sentinel** (`secrets_initialized: true`) into DPAPI-protected `config.json`. When the sentinel is present and `auth.json` is missing, **refuse** first-run setup and offer "reset = wipe the stored secrets".
+2. `verify_cli_auth_if_configured` must fail closed when a sentinel or stored secrets exist without `auth.json`.
+3. Write down in `WIKI.md` that the lock protects against a casual person at an unlocked PC, not against malware running as the same user.
+
+### M1 — Slash-command auth fails open
+`discord_bot.py:125-127`: `if perms is not None and not (...)`. When `guild_permissions` is missing (DM or `User` object), access is **granted**. Change it to `if perms is None or not (perms.manage_guild or perms.administrator): deny`, and add a test with `perms=None`. Also allow the `trusted_uploader_ids` from H1.
+
+### M2 — Executable path trust
+- `update_settings` accepts any `sevenZipPath` / `bitwardenPath`. `find_executable` only requires the path to be absolute, to be a file, and for its parent not to be the current directory exactly (`_is_in_cwd` checks only the direct parent, so `cwd/tools/x.exe` passes). `find_bitwarden` prefers `base_dir/tools/bw.exe`.
+- Whoever controls the page or `config.json` picks the binary that receives the 7-Zip passwords and `BW_SESSION`.
+
+**Fix plan:** require the app password again when these paths change. Check the Authenticode signer on Windows (`WinVerifyTrust`, publisher "Igor Pavlov" / "Bitwarden Inc."), or at least require the binary to be under `Program Files` / `%LOCALAPPDATA%\Programs` and owned by an admin or the current user. Make `_is_in_cwd` check "inside cwd" (`is_relative_to`). Warn loudly in the UI when a non-default path is used.
+
+### M3 — ACL hardening
+`dpapi.apply_restrictive_permissions`:
+- calls `icacls` through the PATH; use `%SystemRoot%\System32\icacls.exe`
+- grants to `%USERNAME%`, which is spoofable through the environment and ambiguous for domain or Microsoft accounts; use the current user's SID (`*S-1-5-...`) through `GetTokenInformation`, or set the DACL directly with `pywin32` / `ctypes` `SetNamedSecurityInfoW`
+- swallows every failure; log a warning and surface it in Health
+- runs *after* `save_json_atomic` has written the file, and temp files inherit the parent's ACL; create sensitive directories (`bot_data`, the profile, `logs`) with the restrictive DACL **first**, so files inherit it
+
+### M4 — Local upload bridge
+- `uploader.py` `_check_auth` accepts `?token=`, but the JS only uses the `X-Disbott-Token` header. Remove the query path so the token never appears in URLs, history or proxy logs.
+- `browser_runner.py` adds `--ip-address-space-overrides=127.0.0.1:<port>=public`, which disables Private Network Access for that port in the whole browser profile. Keep it only if the `local-network-access` grant alone really fails, write down why, and make sure the token stays mandatory on every route (today it is).
+- Add a cap on concurrent connections (for example a semaphore of 8) so a local process can't exhaust threads.
+- `Origin` checks don't stop non-browser local clients; the token is the real control. Keep the token random (it is, at 128 bits) and rotate it per upload (it is).
+
+### M5 — Self-XSS normalisation
+`copy_paste_script` puts a script that carries a token on the clipboard for pasting into Discord DevTools. Users who learn to "paste this into the console" become targets for account-takeover scams. Make the Playwright runner the only default path, hide the fallback behind Advanced mode, and show a warning: "Only paste scripts produced by this app on this PC. Never paste console code from anyone else." (The 60-second clipboard clear is already done.)
+
+### L1 — Plaintext token fallback
+`config.load()` reads `discord_bot_token` in plaintext when `_enc` is missing, even on Windows. This contradicts the WIKI. On Windows, migrate it (encrypt, re-save, remove the plaintext key) or refuse it. Off Windows, write down that it's plaintext and keep `0o600`.
+
+### L2 — Metadata privacy
+`build_forum_post_body` in public mode posts the source name, exact size and source SHA-256. A hash of a known file confirms what the backup holds. Make `private_title_mode` default to `True` for new installs, and leave the source SHA-256 out of public posts (keep it in Bitwarden only).
+
+### L3 — Config robustness
+`AppConfig.load` calls `int()` with no try/except, so a corrupt value bricks startup. Clamp `compression_level` to 0–9 and `idle_lock_minutes` to 1–1440 (the UI already does). Wrap the load and fall back to defaults with a visible warning.
+
+### L4 — Extraction overwrite
+`7z x -y -o<dir>` overwrites existing files in a restore directory the user chose. Extract into a fresh `restore/<archive>_<ts>.partial/` and rename it into place after the SHA-256 verify, or refuse a restore directory that isn't empty. Also check junctions and reparse points after extraction, not only `is_symlink()`.
+
+### L5 — Supply chain & CI
+- Generate `requirements.lock` with hashes (`pip-compile --generate-hashes`) and install with `--require-hashes`.
+- Use `npm ci` and add a CI job that rebuilds `disbott/web/dist` and diffs it against the committed copy.
+- Add a GitHub Actions workflow (Windows runner) that runs `pytest`, `pip-audit`, `npm audit`, `bandit -r disbott` and `gitleaks`. The repo has no CI today.
+
+### L6 — Platform risk (not a code bug)
+Driving the user's own Discord session with Playwright and injected JS is automation of a user account. Discord may treat it as self-botting under its ToS. Put this in the README so users accept the risk knowingly.
+
+---
+
+## Already in place (verified, no action needed)
+- Secrets go to 7-Zip and `bw` through stdin or `env`; `BW_SESSION` and similar keys are stripped from the 7-Zip and Chromium child environments.
+- Leading `-`/`@` path arguments are refused, and `cmd.exe` metacharacters are checked for `bw.cmd`.
+- Before extraction, `7z l -slt` checks for traversal and links; a symlink escape check runs after.
+- Downloads are limited to HTTPS on Discord CDN hosts, and cross-host redirects are refused.
+- Snowflake IDs are validated before Discord REST calls; `open_external` only opens Discord links.
+- The bridge has Host and Origin allowlists, a `secrets.compare_digest` token check, a 64 KiB status body cap, a Range check, and a file map limited to manifest files.
+- Argon2id (t=3, m=64 MiB, p=2) with lockout; the strength policy applies.
+- The log redactor covers registered secrets, `Authorization`, `BW_SESSION`, query tokens and CDN signatures.
+- No `innerHTML` with dynamic data in `uploader.js`; no `dangerouslySetInnerHTML` in the React app.
+- No Discord tokens or `BW_SESSION` values found in the git history (regex scan).
+
+---
+
+## Work plan (in priority order)
+
+| # | Item | Findings | Effort | Files |
+|---|---|---|---|---|
+| 1 | Trusted uploader allowlist and SHA-based cleanup gate | H1 | M (1–2 d) | `bot/discord_bot.py`, `bot/tracker.py`, `staging.py`, `config.py`, `web_api.py`, settings UI, tests |
+| 2 | Fail-closed auth: secrets sentinel, CLI gate, reset-wipes-secrets | H2 (part 1) | S (0.5 d) | `auth.py`, `web_api.py`, `cli.py`, `run_bot.py`, tests |
+| 3 | Slash-command permission check fails closed | M1 | XS | `bot/discord_bot.py`, tests |
+| 4 | Remove the query-string token; cap bridge concurrency | M4 | XS | `uploader.py`, `tests/test_security.py` |
+| 5 | ACL rewrite (absolute icacls or SetNamedSecurityInfo, SID, pre-created dirs, logged failures) | M3 | S | `dpapi.py`, `models.save_json_atomic`, tests |
+| 6 | Executable trust (re-auth on change, signature or location check, `_is_in_cwd` fix) | M2 | S–M | `config.py`, `web_api.update_settings`, `gui.py`, tests |
+| 7 | Config load hardening and plaintext-token migration | L1, L3 | XS | `config.py`, tests |
+| 8 | Privacy defaults (private title on, no SHA in public posts); README ToS note | L2, L6 | XS | `config.py`, `uploader.build_forum_post_body`, `README.md` |
+| 9 | Safe restore: fresh partial dir, reparse-point check | L4 | S | `retrieval.py`, `sevenzip.py`, tests |
+| 10 | Paste-script fallback moved to Advanced with a warning | M5 | XS | `web/src/pages/backup.tsx`, `gui.py`, rebuild `web/dist` |
+| 11 | Password-derived envelope encryption of stored secrets | H2 (part 2) | L (2–3 d) | `auth.py`, `config.py`, `bot/tracker.py`, `models.py`, migration |
+| 12 | CI: pytest, pip-audit, npm audit, bandit, gitleaks, dist reproducibility; hashed lock file | L5 | S | `.github/workflows/`, `requirements.lock`, `setup_tools.ps1` |
+
+Done means: `.\.venv\Scripts\python.exe -m pytest -v` passes, including the JS DOM test; every fix has a regression test in `tests/test_security.py` or the module's own test file; and `docs/WIKI.md` gets a Session Log entry.
