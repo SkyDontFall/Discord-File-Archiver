@@ -5,6 +5,8 @@ __pycache__/
 *$py.class
 .pytest_cache/
 dist/
+# The React UI build is committed so users never need Node (see docs/WIKI.md).
+!disbott/web/dist/
 build/
 *.egg-info/
 

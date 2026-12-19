@@ -45,7 +45,9 @@ if (-not (Test-Path $venvPy)) {
 }
 Write-Host "Installing Python dependencies..." -ForegroundColor Cyan
 & $venvPy -m pip install --upgrade pip
-& $venvPy -m pip install -r (Join-Path $PSScriptRoot "requirements.txt")
+# requirements.lock pins exact versions (Playwright decides the Chromium build, which the
+# Local Network Access fix depends on); requirements.txt only gives the allowed ranges.
+& $venvPy -m pip install -r (Join-Path $PSScriptRoot "requirements.lock")
 
 Write-Host "Ensuring Playwright Chromium browser is installed..." -ForegroundColor Cyan
 & (Join-Path $PSScriptRoot ".venv\Scripts\playwright.exe") install chromium

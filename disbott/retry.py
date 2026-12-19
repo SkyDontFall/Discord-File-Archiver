@@ -5,10 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import random
+import threading
 import time
 from typing import Callable, TypeVar
 
-from .exceptions import DisbottError, DiscordRateLimitError
+from .exceptions import DisbottError, DiscordRateLimitError, raise_if_cancelled
 
 T = TypeVar("T")
 _LOG = logging.getLogger("disbott.retry")
@@ -32,6 +33,15 @@ class RetryPolicy:
         capped = min(self.max_delay, exp)
         spread = capped * self.jitter
         return max(0.1, capped + random.uniform(-spread, spread))
+
+
+def cancellable_sleep(delay: float, cancel_event: threading.Event | None, what: str = "Operation") -> None:
+    """Backoff sleep for execute_with_retry that wakes and raises OperationCancelledError on cancel."""
+    if cancel_event is None:
+        time.sleep(delay)
+        return
+    cancel_event.wait(delay)
+    raise_if_cancelled(cancel_event, what)
 
 
 def is_retryable_exception(exc: Exception) -> bool:

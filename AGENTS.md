@@ -8,7 +8,7 @@ Welcome! Before modifying any files or answering questions about this repository
    - At the end of any session that makes architectural changes, fixes non-trivial bugs, or uncovers new platform/Discord/7-Zip/Bitwarden facts, **append a dated entry to the Session Log in [docs/WIKI.md](docs/WIKI.md)**.
 2. **Strict Role Separation**:
    - **Never** add Discord User-Token self-botting (`Authorization: <user_token>`) to Python code.
-   - **Browser DevTools JS** (`disbott/uploader.py`, adapted from `owo-helper-pro.js`) runs inside the user's `Ctrl+Shift+I` DevTools console to paste & upload files as the user's own session.
+   - **Browser DevTools JS** (`disbott/js/uploader.js`, filled in and served by `disbott/uploader.py`; adapted from `owo-helper-pro.js`) runs inside the user's `Ctrl+Shift+I` DevTools console to paste & upload files as the user's own session.
    - **Discord Bot** (`disbott/bot/discord_bot.py`) is strictly a passive listener/tracker (`on_message`, `on_raw_message_delete`, `/track`, `/status`, `/scan`, `/export`) using an official Bot Token.
 3. **Never Commit/Log Secrets**:
    - Bot tokens are stored via Windows DPAPI (`disbott/dpapi.py`), never plaintext.

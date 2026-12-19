@@ -10,7 +10,13 @@ import subprocess
 import threading
 from typing import Callable, Sequence
 
-from .exceptions import ArchiveIntegrityError, MissingDependencyError, SevenZipError
+from .exceptions import (
+    ArchiveIntegrityError,
+    MissingDependencyError,
+    OperationCancelledError,
+    SevenZipError,
+    raise_if_cancelled,
+)
 from .logging_utils import scrub_text
 
 _LOG = logging.getLogger("disbott.sevenzip")
@@ -127,6 +133,7 @@ class SevenZipClient:
         compression_level: int = 5,
         volume_spec: str | None = None,
         progress_cb: Callable[[int], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> list[Path]:
         """Encrypt and split source_path (or multiple paths) into encrypted .7z.NNN volumes in staging."""
         sources = [source_path] if isinstance(source_path, Path) else list(source_path)
@@ -181,7 +188,7 @@ class SevenZipClient:
             compression_level,
         )
         code, _stdout, stderr = self._run_with_stdin_password(
-            cmd, password=password, progress_cb=progress_cb
+            cmd, password=password, progress_cb=progress_cb, cancel_event=cancel_event
         )
         if code != 0:
             raise self._map_exit_error("Archive creation", code, stderr)
@@ -207,6 +214,7 @@ class SevenZipClient:
         password: str,
         *,
         progress_cb: Callable[[int], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Verify integrity and decryptability of a split 7z archive via 7z t."""
         if not first_volume_path.is_file():
@@ -225,7 +233,7 @@ class SevenZipClient:
         ]
         _LOG.info("Testing archive integrity: %s", first_volume_path)
         code, _stdout, stderr = self._run_with_stdin_password(
-            cmd, password=password, progress_cb=progress_cb
+            cmd, password=password, progress_cb=progress_cb, cancel_event=cancel_event
         )
         if code != 0:
             err = self._map_exit_error("Archive integrity test", code, stderr)
@@ -239,7 +247,13 @@ class SevenZipClient:
                 details=err.details,
             )
 
-    def _inspect_archive_entries(self, first_volume_path: Path, password: str) -> None:
+    def _inspect_archive_entries(
+        self,
+        first_volume_path: Path,
+        password: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         """Inspect archive entries via '7z l -slt' before extraction to block symlinks and path traversal."""
         cmd = [
             str(self.exe_path),
@@ -247,7 +261,9 @@ class SevenZipClient:
             "-slt",
             _safe_cli_path(first_volume_path),
         ]
-        code, stdout_text, stderr_text = self._run_with_stdin_password(cmd, password=password)
+        code, stdout_text, stderr_text = self._run_with_stdin_password(
+            cmd, password=password, cancel_event=cancel_event
+        )
         if code != 0:
             raise self._map_exit_error("Archive entry inspection", code, stderr_text)
 
@@ -308,6 +324,7 @@ class SevenZipClient:
         password: str,
         *,
         progress_cb: Callable[[int], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Extract and decrypt a split 7z archive into output_dir."""
         if not first_volume_path.is_file():
@@ -317,7 +334,7 @@ class SevenZipClient:
                 remediation="Verify all downloaded .7z.NNN chunks are stored in the same restore directory.",
             )
         _validate_stdin_password(password)
-        self._inspect_archive_entries(first_volume_path, password)
+        self._inspect_archive_entries(first_volume_path, password, cancel_event=cancel_event)
         output_dir.mkdir(parents=True, exist_ok=True)
         resolved_out = output_dir.resolve()
         cmd = [
@@ -330,7 +347,7 @@ class SevenZipClient:
         ]
         _LOG.info("Extracting archive %s -> %s", first_volume_path, resolved_out)
         code, _stdout, stderr = self._run_with_stdin_password(
-            cmd, password=password, progress_cb=progress_cb
+            cmd, password=password, progress_cb=progress_cb, cancel_event=cancel_event
         )
         if code != 0:
             raise self._map_exit_error("Archive extraction", code, stderr)
@@ -351,7 +368,11 @@ class SevenZipClient:
         *,
         password: str,
         progress_cb: Callable[[int], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[int, str, str]:
+        """Run 7z with the password on stdin. Setting ``cancel_event`` kills the process and raises
+        OperationCancelledError (never a retryable 7-Zip error, so callers roll back instead of retrying)."""
+        raise_if_cancelled(cancel_event, "7-Zip")
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(
             cmd,
@@ -376,6 +397,22 @@ class SevenZipClient:
 
         err_thread = threading.Thread(target=_drain_stderr, daemon=True)
         err_thread.start()
+
+        proc_done = threading.Event()
+        if cancel_event is not None:
+
+            def _watch_cancel() -> None:
+                while not proc_done.is_set():
+                    if cancel_event.wait(0.2):
+                        if proc.poll() is None:
+                            _LOG.info("Cancel requested; terminating 7-Zip (pid=%s).", proc.pid)
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+                        return
+
+            threading.Thread(target=_watch_cancel, name="disbott-7z-cancel", daemon=True).start()
 
         try:
             proc.stdin.write((password + "\n").encode("utf-8"))
@@ -404,7 +441,13 @@ class SevenZipClient:
                         progress_cb(pct)
 
         proc.wait()
+        proc_done.set()
         err_thread.join(timeout=5)
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelledError(
+                "7-Zip was cancelled before it finished.",
+                remediation="Start the job again when ready.",
+            )
         stderr_text = scrub_text(b"".join(stderr_chunks).decode("utf-8", errors="replace").strip())
         stdout_text = scrub_text("".join(stdout_chunks))
         return proc.returncode, stdout_text, stderr_text
