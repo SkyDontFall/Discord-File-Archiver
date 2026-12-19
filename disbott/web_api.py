@@ -42,7 +42,7 @@ from .discord_api import (
     validate_discord_channel_url,
     validate_discord_permalink_url,
 )
-from .exceptions import DisbottError
+from .exceptions import DisbottError, OperationCancelledError
 from .guides import BOT_SETUP_GUIDE, CONSOLE_PASTE_GUIDE, DISCORD_DEV_PORTAL_URL
 from .hashing import compute_directory_size
 from .logging_utils import configure_logging, scrub_text
@@ -190,6 +190,8 @@ class DisbottWebApi:
         self._chunks: dict[str, _ChunkView] = {}
         self._server: LocalUploadServer | None = None
         self._upload_thread: threading.Thread | None = None
+        self._stage_cancel: threading.Event | None = None
+        self._stage_thread: threading.Thread | None = None
 
         # Restore
         self._index: IndexManifest | None = None
@@ -200,6 +202,8 @@ class DisbottWebApi:
         self._restore_busy = False
         self._restore_final: str | None = None
         self._restore_label = ""
+        self._restore_cancel: threading.Event | None = None
+        self._restore_thread: threading.Thread | None = None
         self._scan_reconcile: list[dict[str, Any]] = []
 
         if start_security_thread:
@@ -438,6 +442,8 @@ class DisbottWebApi:
             "autoUpload": self._auto_upload,
             "step": self._step,
             "busy": self._busy,
+            "canCancelStaging": self._step == "stage" and self._stage_cancel is not None,
+            "cancellingStaging": self._stage_cancel is not None and self._stage_cancel.is_set(),
             "stageProgress": self._stage_progress,
             "stageLabel": self._stage_label,
             "uploadProgress": self._upload_progress,
@@ -524,6 +530,7 @@ class DisbottWebApi:
             "progress": self._restore_progress,
             "phase": self._restore_phase,
             "busy": self._restore_busy,
+            "cancelling": self._restore_cancel is not None and self._restore_cancel.is_set(),
             "done": self._restore_phase == "done",
             "finalDir": self._restore_final,
             "label": self._restore_label,
@@ -656,9 +663,21 @@ class DisbottWebApi:
         for ev, _box in list(self._pending_confirms.values()):
             ev.set()
         self._stop_upload()
+        self._cancel_jobs_for_shutdown()
         self._clear_clipboard_secret()
         if self._bot.is_active:
             self._bot.stop(timeout=5.0)
+
+    def _cancel_jobs_for_shutdown(self, timeout: float = 15.0) -> None:
+        """Cancel staging/restore on window close so 7z.exe is killed (not orphaned) and staging rolls back."""
+        jobs = [(self._stage_cancel, self._stage_thread), (self._restore_cancel, self._restore_thread)]
+        for ev, _t in jobs:
+            if ev is not None:
+                ev.set()
+        deadline = time.monotonic() + timeout
+        for _ev, t in jobs:
+            if t is not None and t.is_alive():
+                t.join(timeout=max(0.0, deadline - time.monotonic()))
 
     @_requires_unlock
     def answer(self, confirm_id: str, value: bool) -> Result:
@@ -930,6 +949,8 @@ class DisbottWebApi:
         self._step = "stage"
         self._stage_progress = 0.0
         self._stage_label = "Preparing"
+        cancel_event = threading.Event()
+        self._stage_cancel = cancel_event
         chunk_mb = self._config.chunk_size_mb
         self._log(
             f"Staging {display_name}…",
@@ -968,16 +989,23 @@ class DisbottWebApi:
                     bw_client=bw,
                     status_cb=on_status,
                     progress_cb=on_progress,
+                    cancel_event=cancel_event,
                 )
-            except BaseException:
+            except BaseException as exc:
                 with self._lock:
                     self._busy = False
                     self._step = "source"
                     self._stage_progress = 0.0
                     self._stage_label = ""
+                    self._stage_cancel = None
                 self._push("backup")
+                if isinstance(exc, OperationCancelledError):
+                    self._log("Staging cancelled. Partial files and the Bitwarden entry were removed.", level="warn", source="stage")
+                    self._toast("info", "Staging cancelled", "Nothing was kept; start again when ready.")
+                    return
                 raise
             with self._lock:
+                self._stage_cancel = None
                 self._load_manifest(manifest, manifest_path)
                 self._busy = False
                 self._step = "upload"
@@ -994,7 +1022,20 @@ class DisbottWebApi:
             if self._auto_upload:
                 self.start_upload()
 
-        self._thread(work, "disbott-stage")
+        self._stage_thread = self._thread(work, "disbott-stage")
+        return _ok()
+
+    @_requires_unlock
+    def cancel_staging(self) -> Result:
+        """Stop the running encrypt/verify/hash job; partial files and the Bitwarden entry are rolled back."""
+        ev = self._stage_cancel
+        if ev is None or self._step != "stage":
+            return _fail("No staging job is running.")
+        if not ev.is_set():
+            ev.set()
+            self._stage_label = "Cancelling"
+            self._log("Cancelling staging…", source="stage")
+        self._push("backup")
         return _ok()
 
     def _on_upload_event(self, event: str, filename: str, idx: int, total: int) -> None:
@@ -1664,12 +1705,14 @@ class DisbottWebApi:
         self._restore_progress = 0.0
         self._restore_final = None
         self._restore_label = "Refreshing Discord links"
+        cancel_event = threading.Event()
+        self._restore_cancel = cancel_event
         self._push("restore")
 
         def on_overall(phase: str, pct: float, label: str) -> None:
             self._restore_phase = phase  # type: ignore[assignment]
             self._restore_progress = pct
-            self._restore_label = label
+            self._restore_label = "Cancelling" if cancel_event.is_set() else label
             self._push("restore")
 
         def work() -> None:
@@ -1681,13 +1724,24 @@ class DisbottWebApi:
                     bw_client=bw,
                     status_cb=lambda m: self._log(m, source="restore"),
                     overall_progress_cb=on_overall,
+                    cancel_event=cancel_event,
                 )
-            except BaseException:
+            except BaseException as exc:
                 self._restore_busy = False
                 self._restore_phase = "idle"
                 self._restore_label = ""
+                self._restore_cancel = None
                 self._push("restore")
+                if isinstance(exc, OperationCancelledError):
+                    self._log(
+                        "Restore cancelled. Downloaded chunks are kept, so starting again resumes.",
+                        level="warn",
+                        source="restore",
+                    )
+                    self._toast("info", "Restore cancelled", "Downloaded chunks are kept for resuming.")
+                    return
                 raise
+            self._restore_cancel = None
             self._restore_busy = False
             self._restore_phase = "done"
             self._restore_progress = 100.0
@@ -1697,7 +1751,20 @@ class DisbottWebApi:
             self._toast("success", "Restore complete", str(final_dir))
             self._push("restore")
 
-        self._thread(work, "disbott-restore")
+        self._restore_thread = self._thread(work, "disbott-restore")
+        return _ok()
+
+    @_requires_unlock
+    def cancel_restore(self) -> Result:
+        """Stop the running restore at the next checkpoint (kills 7-Zip); downloads stay resumable."""
+        ev = self._restore_cancel
+        if ev is None or not self._restore_busy:
+            return _fail("No restore is running.")
+        if not ev.is_set():
+            ev.set()
+            self._restore_label = "Cancelling"
+            self._log("Cancelling restore…", source="restore")
+        self._push("restore")
         return _ok()
 
     # ================================================================== settings

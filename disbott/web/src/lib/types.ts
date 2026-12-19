@@ -52,6 +52,9 @@ export interface BackupState {
   autoUpload: boolean
   step: PipelineStep
   busy: boolean
+  /** True while staging runs and can be cancelled (Python `cancel_staging`). */
+  canCancelStaging?: boolean
+  cancellingStaging?: boolean
   stageProgress: number
   stageLabel?: string
   uploadProgress: number
@@ -131,6 +134,8 @@ export interface RestoreState {
   progress: number
   phase: "idle" | "links" | "download" | "extract" | "done"
   busy: boolean
+  /** Cancel requested (Python `cancel_restore`); waiting for the job to stop. */
+  cancelling?: boolean
   done: boolean
   finalDir: string | null
   label: string

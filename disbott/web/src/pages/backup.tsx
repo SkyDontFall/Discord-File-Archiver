@@ -282,9 +282,22 @@ function SourceCard() {
             </Button>
           )}
           {backup.step === "stage" && (
-            <Button size="lg" disabled>
-              <Loader2Icon className="animate-spin" /> {backup.stageLabel ? `${backup.stageLabel}…` : "Staging…"}
-            </Button>
+            <>
+              <Button size="lg" disabled>
+                <Loader2Icon className="animate-spin" /> {backup.stageLabel ? `${backup.stageLabel}…` : "Staging…"}
+              </Button>
+              {backup.canCancelStaging && (
+                <Button
+                  size="lg"
+                  variant="destructive"
+                  disabled={backup.cancellingStaging}
+                  onClick={() => void run("cancel_staging")}
+                  title="Stop encrypting; partial files and the Bitwarden entry are removed"
+                >
+                  <SquareIcon /> {backup.cancellingStaging ? "Cancelling…" : "Cancel"}
+                </Button>
+              )}
+            </>
           )}
           {backup.step === "upload" &&
             (backup.busy ? (
