@@ -90,7 +90,7 @@ The app opens in a native window (pywebview + Edge WebView2, built into Windows 
 4. **Settings** — Bot token, Forum channel link, chunk size, Bitwarden item naming, auto-lock, and pre-flight checks.
 
 The sidebar shows the tracker bot, Bitwarden and 7-Zip status (click to start the bot or unlock Bitwarden).
-Run `run_gui.py --tk` for the classic Tkinter window; it is also used automatically if pywebview is missing.
+If pywebview or the built UI (`disbott/web/dist`) is missing, `run_gui.py` shows an error explaining how to fix it.
 
 #### Changing the UI
 
@@ -180,7 +180,6 @@ Disbott/
 │   ├── web/              # React + shadcn/ui desktop UI (built into web/dist)
 │   ├── web_api.py        # Python bridge the web UI calls (pywebview js_api)
 │   ├── web_gui.py        # Native pywebview window + event pump
-│   ├── gui.py / theme.py # Classic Tkinter UI (run_gui.py --tk)
 │   ├── retrieval.py      # End-to-end download, SHA-256 check, and 7z extraction
 │   ├── sevenzip.py       # 7-Zip CLI wrapper (stdin password handling)
 │   ├── staging.py        # Bitwarden + 7-Zip staging pipeline & rollback
