@@ -22,7 +22,9 @@ if ($szFound) {
 # 2. Check Bitwarden CLI
 $bwFound = Get-Command bw -ErrorAction SilentlyContinue
 if (-not $bwFound) {
-    $localBw = Join-Path $PSScriptRoot "tools\bw.exe"
+    # Same folder the app checks: "tools" in the per-user data folder, not in this checkout.
+    $dataDir = if ($env:DISBOTT_HOME) { $env:DISBOTT_HOME } else { Join-Path $env:LOCALAPPDATA "Disbott" }
+    $localBw = Join-Path $dataDir "tools\bw.exe"
     if (Test-Path $localBw) { $bwFound = $localBw }
 }
 if ($bwFound) {
@@ -46,8 +48,9 @@ if (-not (Test-Path $venvPy)) {
 Write-Host "Installing Python dependencies..." -ForegroundColor Cyan
 & $venvPy -m pip install --upgrade pip
 # requirements.lock pins exact versions (Playwright decides the Chromium build, which the
-# Local Network Access fix depends on); requirements.txt only gives the allowed ranges.
-& $venvPy -m pip install -r (Join-Path $PSScriptRoot "requirements.lock")
+# Local Network Access fix depends on) and the hash of every file; requirements.txt only gives
+# the allowed ranges. --require-hashes makes pip refuse any package whose hash does not match.
+& $venvPy -m pip install --require-hashes -r (Join-Path $PSScriptRoot "requirements.lock")
 
 Write-Host "Ensuring Playwright Chromium browser is installed..." -ForegroundColor Cyan
 & (Join-Path $PSScriptRoot ".venv\Scripts\playwright.exe") install chromium

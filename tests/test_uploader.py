@@ -107,9 +107,11 @@ def test_local_upload_server_manifest_skip_uploaded_and_bot_confirm(tmp_path: Pa
     port = server.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        hdrs = {"Origin": "https://discord.com"}
-        assert requests.get(f"{base}/manifest", headers=hdrs, timeout=5).status_code == 403
+        hdrs = {"Origin": "https://discord.com", "X-Disbott-Token": server.token}
+        assert requests.get(f"{base}/manifest", headers={"Origin": "https://discord.com"}, timeout=5).status_code == 403
         assert requests.get(f"{base}/manifest", params={"token": server.token}, timeout=5).status_code == 403
+        # A token in the query string is no longer accepted, even with a valid Origin (audit M4)
+        assert requests.get(f"{base}/manifest", params={"token": server.token}, headers={"Origin": "https://discord.com"}, timeout=5).status_code == 403
 
         opt = requests.options(f"{base}/manifest", headers=hdrs, timeout=5)
         assert opt.status_code == 204
@@ -117,7 +119,7 @@ def test_local_upload_server_manifest_skip_uploaded_and_bot_confirm(tmp_path: Pa
         assert opt.headers.get("Access-Control-Max-Age") == "600"
         assert opt.headers.get("Connection", "").lower() == "close"
 
-        res = requests.get(f"{base}/manifest", params={"token": server.token}, headers=hdrs, timeout=5)
+        res = requests.get(f"{base}/manifest", headers=hdrs, timeout=5)
         assert res.status_code == 200
         assert res.headers.get("Connection", "").lower() == "close"
         assert server.last_contact_at > 0
@@ -133,23 +135,23 @@ def test_local_upload_server_manifest_skip_uploaded_and_bot_confirm(tmp_path: Pa
 
         c1 = requests.get(
             f"{base}/bot-confirm",
-            params={"token": server.token, "filename": "demo.7z.001"},
+            params={"filename": "demo.7z.001"},
             headers=hdrs,
             timeout=5,
         ).json()
         c2 = requests.get(
             f"{base}/bot-confirm",
-            params={"token": server.token, "filename": "demo.7z.002"},
+            params={"filename": "demo.7z.002"},
             headers=hdrs,
             timeout=5,
         ).json()
         assert c1["confirmed"] is True
         assert c2["confirmed"] is False
 
-        f_res = requests.get(f"{base}/files/demo.7z.002", params={"token": server.token}, headers=hdrs, timeout=5)
+        f_res = requests.get(f"{base}/files/demo.7z.002", headers=hdrs, timeout=5)
         assert f_res.status_code == 200
         assert f_res.content == b"chunk-two-bytes"
-        assert requests.get(f"{base}/files/../secret.txt", params={"token": server.token}, headers=hdrs, timeout=5).status_code == 404
+        assert requests.get(f"{base}/files/../secret.txt", headers=hdrs, timeout=5).status_code == 404
     finally:
         server.stop()
 
@@ -290,15 +292,14 @@ def test_local_upload_server_byte_weighted_and_live_file_progress(tmp_path: Path
     port = server.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        hdrs = {"Origin": "https://discord.com"}
+        hdrs = {"Origin": "https://discord.com", "X-Disbott-Token": server.token}
         # Fetching manifest initializes already_uploaded chunks (~50%) instead of 0%
-        assert requests.get(f"{base}/manifest", params={"token": server.token}, headers=hdrs, timeout=5).status_code == 200
+        assert requests.get(f"{base}/manifest", headers=hdrs, timeout=5).status_code == 200
         assert overall and 45.0 <= overall[-1] <= 55.0
 
         # 'start' preserves already-uploaded progress instead of resetting to 0%
         requests.post(
             f"{base}/status",
-            params={"token": server.token},
             headers=hdrs,
             json={"event": "start", "total": 1},
             timeout=5,
@@ -308,7 +309,6 @@ def test_local_upload_server_byte_weighted_and_live_file_progress(tmp_path: Path
         # Live file_progress advances both chunk and overall progress smoothly
         requests.post(
             f"{base}/status",
-            params={"token": server.token},
             headers=hdrs,
             json={"event": "file_progress", "filename": c2.name, "index": 1, "total": 1, "percent": 50},
             timeout=5,
@@ -351,7 +351,10 @@ def test_build_forum_post_body_public_vs_private(tmp_path: Path) -> None:
     manifest, _ = _create_sample_staging(tmp_path)
     pub_body = build_forum_post_body(manifest)
     assert "Source Name: source.bin" in pub_body
-    assert "Source SHA-256:" in pub_body
+    # The source hash is not posted publicly any more (audit L1): it lets anyone confirm a guess of the content.
+    assert "Source SHA-256:" not in pub_body
+    if manifest.original_sha256:
+        assert manifest.original_sha256 not in pub_body
     assert "Source Type: Single File" in pub_body
 
     manifest.private_title = True
@@ -413,12 +416,12 @@ def test_local_upload_server_range_and_normalized_manifest_skip(tmp_path: Path) 
     port = server.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        hdrs = {"Origin": "https://discord.com"}
+        hdrs = {"Origin": "https://discord.com", "X-Disbott-Token": server.token}
         opt = requests.options(f"{base}/files/Pentum_(Test).7z.002", headers=hdrs, timeout=5)
         assert opt.status_code == 204
         assert "Range" in opt.headers.get("Access-Control-Allow-Headers", "")
 
-        m_res = requests.get(f"{base}/manifest", params={"token": server.token}, headers=hdrs, timeout=5).json()
+        m_res = requests.get(f"{base}/manifest", headers=hdrs, timeout=5).json()
         assert m_res["thread_id"] == "222"
         assert [(f["name"], f["already_uploaded"]) for f in m_res["files"]] == [
             ("Pentum_(Test).staging.json", False),
@@ -428,7 +431,6 @@ def test_local_upload_server_range_and_normalized_manifest_skip(tmp_path: Path) 
 
         part = requests.get(
             f"{base}/files/Pentum_(Test).7z.001",
-            params={"token": server.token},
             headers={**hdrs, "Range": "bytes=4-9"},
             timeout=5,
         )
@@ -439,7 +441,6 @@ def test_local_upload_server_range_and_normalized_manifest_skip(tmp_path: Path) 
 
         bad_range = requests.get(
             f"{base}/files/Pentum_(Test).7z.001",
-            params={"token": server.token},
             headers={**hdrs, "Range": "bytes=100-200"},
             timeout=5,
         )
@@ -480,7 +481,10 @@ def test_build_forum_post_body_public_vs_private(tmp_path: Path) -> None:
     manifest, _ = _create_sample_staging(tmp_path)
     pub_body = build_forum_post_body(manifest)
     assert "Source Name: source.bin" in pub_body
-    assert "Source SHA-256:" in pub_body
+    # The source hash is not posted publicly any more (audit L1): it lets anyone confirm a guess of the content.
+    assert "Source SHA-256:" not in pub_body
+    if manifest.original_sha256:
+        assert manifest.original_sha256 not in pub_body
     assert "Source Type: Single File" in pub_body
 
     manifest.private_title = True
@@ -542,12 +546,12 @@ def test_local_upload_server_range_and_normalized_manifest_skip(tmp_path: Path) 
     port = server.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        hdrs = {"Origin": "https://discord.com"}
+        hdrs = {"Origin": "https://discord.com", "X-Disbott-Token": server.token}
         opt = requests.options(f"{base}/files/Pentum_(Test).7z.002", headers=hdrs, timeout=5)
         assert opt.status_code == 204
         assert "Range" in opt.headers.get("Access-Control-Allow-Headers", "")
 
-        m_res = requests.get(f"{base}/manifest", params={"token": server.token}, headers=hdrs, timeout=5).json()
+        m_res = requests.get(f"{base}/manifest", headers=hdrs, timeout=5).json()
         assert m_res["thread_id"] == "222"
         assert [(f["name"], f["already_uploaded"]) for f in m_res["files"]] == [
             ("Pentum_(Test).staging.json", False),
@@ -557,7 +561,6 @@ def test_local_upload_server_range_and_normalized_manifest_skip(tmp_path: Path) 
 
         part = requests.get(
             f"{base}/files/Pentum_(Test).7z.001",
-            params={"token": server.token},
             headers={**hdrs, "Range": "bytes=4-9"},
             timeout=5,
         )
@@ -568,7 +571,6 @@ def test_local_upload_server_range_and_normalized_manifest_skip(tmp_path: Path) 
 
         bad_range = requests.get(
             f"{base}/files/Pentum_(Test).7z.001",
-            params={"token": server.token},
             headers={**hdrs, "Range": "bytes=100-200"},
             timeout=5,
         )

@@ -14,6 +14,8 @@ from disbott.config import AppConfig
 from disbott.web_api import DisbottWebApi
 from disbott.web_gui import _coalesce
 
+TRUSTED_ID = "555000000000000001"
+
 PASSWORD = "WebBridge!2026"
 
 
@@ -87,9 +89,11 @@ def test_first_run_setup_then_lock_and_unlock(tmp_path: Path) -> None:
 
 
 def test_state_never_contains_the_bot_token(tmp_path: Path) -> None:
-    cfg = AppConfig(base_dir=tmp_path, discord_bot_token="secret.bot.token.value")
-    cfg.save()
     api, events, _ = _unlocked(tmp_path)
+    assert api.set_bot_token("secret.bot.token.value")["ok"]
+    api.lock()
+    api.auth_submit(PASSWORD)
+    events.clear()
     state = api.get_state()
     assert state["settings"]["botTokenSet"] is True
     dumped = json.dumps(state) + json.dumps(events)
@@ -234,14 +238,16 @@ def test_archives_state_and_select_restore(tmp_path: Path) -> None:
 
 
 def test_scan_rebuilds_tracker_from_discord(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    api, events, _ = _unlocked(tmp_path)
     AppConfig(
         base_dir=tmp_path,
         discord_bot_token="tok",
         discord_guild_id="111",
         discord_channel_id="222",
         discord_channel_url="https://discord.com/channels/111/222",
+        trusted_uploader_ids=[TRUSTED_ID],
     ).save()
-    api, events, _ = _unlocked(tmp_path)
+    api._config = AppConfig.load(tmp_path)
     monkeypatch.setattr(
         "disbott.scan.DiscordRestClient.verify_channel_access",
         lambda _self, cid: {"id": cid, "type": 15, "guild_id": "111"},
@@ -254,6 +260,7 @@ def test_scan_rebuilds_tracker_from_discord(tmp_path: Path, monkeypatch: pytest.
                 {
                     "id": "9001",
                     "timestamp": "2026-12-03T12:00:00Z",
+                    "author": {"id": TRUSTED_ID},
                     "attachments": [
                         {"filename": "Alpha.7z.001", "size": 2048, "url": "https://cdn.discordapp.com/attachments/333/9001/Alpha.7z.001"}
                     ],
@@ -462,6 +469,7 @@ def test_verified_staging_is_cleaned_and_excluded_from_pending(tmp_path: Path) -
 
     api, _events, _ = _unlocked(tmp_path)
     cfg = AppConfig.load(tmp_path)
+    cfg.trusted_uploader_ids = [TRUSTED_ID]
     api._config = cfg
 
     stage_dir = cfg.resolved_staging_dir() / "DoneArc"
@@ -494,6 +502,7 @@ def test_verified_staging_is_cleaned_and_excluded_from_pending(tmp_path: Path) -
         channel_id="222",
         guild_id="111",
         attachment_url="https://cdn.discordapp.com/attachments/222/9001/DoneArc.7z.001",
+        author_id=TRUSTED_ID,
     )
 
     state = api.get_state()
@@ -507,6 +516,7 @@ def test_try_auto_verify_and_clean_removes_staging_when_verified(tmp_path: Path)
 
     api, _events, _ = _unlocked(tmp_path)
     cfg = AppConfig.load(tmp_path)
+    cfg.trusted_uploader_ids = [TRUSTED_ID]
     api._config = cfg
 
     stage_dir = cfg.resolved_staging_dir() / "AutoArc"
@@ -543,6 +553,7 @@ def test_try_auto_verify_and_clean_removes_staging_when_verified(tmp_path: Path)
         channel_id="222",
         guild_id="111",
         attachment_url="https://cdn.discordapp.com/attachments/222/9002/AutoArc.7z.001",
+        author_id=TRUSTED_ID,
     )
 
     assert api._try_auto_verify_and_clean() is True
@@ -692,9 +703,9 @@ def test_bot_confirm_matches_discord_stripped_parens_and_ignores_restart_baselin
     srv = LocalUploadServer(m, mp, bot_data_dir=bot_data, skip_uploaded=False)
     port = srv.start()
     try:
-        headers = {"Origin": "https://discord.com"}
+        headers = {"Origin": "https://discord.com", "X-Disbott-Token": srv.token}
         r1 = requests.get(
-            f"http://127.0.0.1:{port}/bot-confirm?filename=Pentum_(Test).7z.001&token={srv.token}",
+            f"http://127.0.0.1:{port}/bot-confirm?filename=Pentum_(Test).7z.001",
             headers=headers,
             timeout=5,
         )
@@ -712,7 +723,7 @@ def test_bot_confirm_matches_discord_stripped_parens_and_ignores_restart_baselin
             attachment_url="https://cdn.discordapp.com/attachments/333/1002/Pentum_Test.7z.001",
         )
         r2 = requests.get(
-            f"http://127.0.0.1:{port}/bot-confirm?filename=Pentum_(Test).7z.001&token={srv.token}",
+            f"http://127.0.0.1:{port}/bot-confirm?filename=Pentum_(Test).7z.001",
             headers=headers,
             timeout=5,
         )
@@ -745,38 +756,102 @@ def test_delete_archive_removes_tracker_entry(tmp_path: Path) -> None:
 def test_purge_archive_everywhere_deletes_discord_messages_thread_and_entry(tmp_path: Path, monkeypatch: Any) -> None:
     from disbott.bot.tracker import ArchiveTrackerStore
 
-    api, _events, _ = _unlocked(tmp_path)
+    api, events, _ = _unlocked(tmp_path)
     cfg = AppConfig.load(tmp_path)
     cfg.discord_bot_token = "tok"
     cfg.discord_channel_id = "222"
+    cfg.trusted_uploader_ids = [TRUSTED_ID]
     api._config = cfg
 
     store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
-    store.register_total_chunks("PurgeMe", 2, guild_id="111", channel_id="555")
-    store.record_uploaded_attachment(
-        filename="PurgeMe.7z.001",
-        size=100,
-        message_id="9001",
-        channel_id="555",
-        guild_id="111",
-        attachment_url="https://cdn.discordapp.com/attachments/555/9001/PurgeMe.7z.001",
-    )
+    store.register_total_chunks("PurgeMe", 3, guild_id="111", channel_id="555")
+    for idx, (mid, cid, author) in enumerate(
+        [("9001", "555", TRUSTED_ID), ("9002", "555", "666000000000000002"), ("9003", "888", TRUSTED_ID)], start=1
+    ):
+        store.record_uploaded_attachment(
+            filename=f"PurgeMe.7z.00{idx}",
+            size=100,
+            message_id=mid,
+            channel_id=cid,
+            guild_id="111",
+            attachment_url=f"https://cdn.discordapp.com/attachments/{cid}/{mid}/PurgeMe.7z.00{idx}",
+            author_id=author,
+        )
 
+    # 555 is a thread in the configured forum (222) that the trusted user started; 888 is elsewhere.
+    channels = {
+        "555": {"id": "555", "type": 11, "parent_id": "222", "owner_id": TRUSTED_ID},
+        "888": {"id": "888", "type": 11, "parent_id": "999", "owner_id": TRUSTED_ID},
+    }
+    messages = {
+        ("555", "9001"): {"id": "9001", "author": {"id": TRUSTED_ID}, "attachments": [{"filename": "PurgeMe.7z.001"}]},
+        ("555", "9002"): {"id": "9002", "author": {"id": "666000000000000002"}, "attachments": [{"filename": "PurgeMe.7z.002"}]},
+        ("888", "9003"): {"id": "9003", "author": {"id": TRUSTED_ID}, "attachments": [{"filename": "PurgeMe.7z.003"}]},
+    }
     deleted: dict[str, Any] = {"msgs": [], "threads": []}
+    monkeypatch.setattr("disbott.web_api.DiscordRestClient.verify_channel_access", lambda _s, c: channels[c])
+    monkeypatch.setattr("disbott.web_api.DiscordRestClient.get_message", lambda _s, c, m: messages[(c, m)])
     monkeypatch.setattr("disbott.web_api.DiscordRestClient.delete_message", lambda _s, c, m: deleted["msgs"].append((c, m)) or True)
     monkeypatch.setattr("disbott.web_api.DiscordRestClient.delete_channel_or_thread", lambda _s, c: deleted["threads"].append(c) or True)
 
     res = api.purge_archive_everywhere("PurgeMe")
     assert res["ok"] is True
 
-    import time as _time
-    deadline = _time.time() + 5
-    while api._archives_state() and _time.time() < deadline:
-        _time.sleep(0.02)
+    _wait_for(lambda: any(e.get("type") == "confirm" for e in events))
+    confirm = next(e for e in events if e.get("type") == "confirm")
+    assert "1 file message(s) and the forum post" in confirm["message"]
+    assert "2 item(s) will be left alone" in confirm["message"]
+    api.answer(confirm["id"], True)
 
+    _wait_for(lambda: not api._archives_state())
+    # Only the trusted message inside the configured forum is deleted, plus the trusted thread.
     assert deleted["msgs"] == [("555", "9001")]
     assert deleted["threads"] == ["555"]
-    assert api._archives_state() == []
+
+
+def test_purge_archive_everywhere_refuses_without_trusted_uploaders(tmp_path: Path, monkeypatch: Any) -> None:
+    from disbott.bot.tracker import ArchiveTrackerStore
+
+    api, _events, _ = _unlocked(tmp_path)
+    cfg = AppConfig.load(tmp_path)
+    cfg.discord_bot_token = "tok"
+    cfg.discord_channel_id = "222"
+    api._config = cfg
+    store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
+    store.register_total_chunks("PurgeMe", 1, guild_id="111", channel_id="555")
+
+    called: list[Any] = []
+    monkeypatch.setattr("disbott.web_api.DiscordRestClient.delete_message", lambda *a: called.append(a) or True)
+    res = api.purge_archive_everywhere("PurgeMe")
+    assert res["ok"] is False and res.get("needs") == "settings"
+    assert called == []
+
+
+def test_purge_archive_everywhere_cancel_deletes_nothing(tmp_path: Path, monkeypatch: Any) -> None:
+    from disbott.bot.tracker import ArchiveTrackerStore
+
+    api, events, _ = _unlocked(tmp_path)
+    cfg = AppConfig.load(tmp_path)
+    cfg.discord_bot_token = "tok"
+    cfg.discord_channel_id = "222"
+    cfg.trusted_uploader_ids = [TRUSTED_ID]
+    api._config = cfg
+    store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
+    store.register_total_chunks("Keep", 1, guild_id="111", channel_id="555")
+    monkeypatch.setattr(
+        "disbott.web_api.DiscordRestClient.verify_channel_access",
+        lambda _s, c: {"id": c, "parent_id": "222", "owner_id": TRUSTED_ID},
+    )
+    called: list[Any] = []
+    monkeypatch.setattr("disbott.web_api.DiscordRestClient.delete_channel_or_thread", lambda *a: called.append(a) or True)
+
+    assert api.purge_archive_everywhere("Keep")["ok"] is True
+    _wait_for(lambda: any(e.get("type") == "confirm" for e in events))
+    confirm = next(e for e in events if e.get("type") == "confirm")
+    api.answer(confirm["id"], False)
+    _wait_for(lambda: any("Cancelled deleting" in str(e) for e in events))
+    assert called == []
+    assert [a["name"] for a in api._archives_state()] == ["Keep"]
 
 
 def test_start_upload_syncs_live_discord_files_and_skips_already_live_chunks(
@@ -791,6 +866,7 @@ def test_start_upload_syncs_live_discord_files_and_skips_already_live_chunks(
     cfg.discord_guild_id = "111"
     cfg.discord_channel_id = "222"
     cfg.discord_channel_url = "https://discord.com/channels/111/222"
+    cfg.trusted_uploader_ids = [TRUSTED_ID]
     cfg.save()
     api._config = cfg
 
@@ -867,6 +943,7 @@ def test_start_upload_syncs_live_discord_files_and_skips_already_live_chunks(
                 {
                     "id": "msg-live-1",
                     "timestamp": "2026-12-06T12:00:00Z",
+                    "author": {"id": TRUSTED_ID},
                     "attachments": [
                         {
                             "filename": "Pentum_Sync.7z.001",
@@ -878,6 +955,7 @@ def test_start_upload_syncs_live_discord_files_and_skips_already_live_chunks(
                 {
                     "id": "msg-live-0",
                     "timestamp": "2026-12-06T11:59:00Z",
+                    "author": {"id": TRUSTED_ID},
                     "attachments": [
                         {
                             "filename": "Pentum_Sync.staging.json",
@@ -897,10 +975,9 @@ def test_start_upload_syncs_live_discord_files_and_skips_already_live_chunks(
     def fake_run_upload(server: Any, *_a: Any, **_kw: Any) -> None:
         import requests
 
-        hdrs = {"Origin": "https://discord.com"}
+        hdrs = {"Origin": "https://discord.com", "X-Disbott-Token": server.token}
         body = requests.get(
             f"http://127.0.0.1:{server.port}/manifest",
-            params={"token": server.token},
             headers=hdrs,
             timeout=5,
         ).json()

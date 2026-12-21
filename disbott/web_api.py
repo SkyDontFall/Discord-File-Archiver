@@ -19,22 +19,26 @@ from dataclasses import dataclass
 from datetime import datetime
 import functools
 import itertools
+import json
 import logging
 import os
 from pathlib import Path
+import re
+import secrets
 import sys
 import threading
 import time
+import traceback
 from typing import Any, Callable, Protocol
 import webbrowser
 
-from . import clipboard
-from .auth import AppAuthManager
+from . import clipboard, vault
+from .auth import AppAuthManager, reset_stored_secrets, stored_secrets_exist
 from .bitwarden import BITWARDEN_FORMAT_PLACEHOLDERS, BitwardenClient, format_bitwarden_item_name
 from .bot.runner import BotRunner
 from .bot.tracker import ArchiveTrackerStore, _normalize_archive_key
 from .browser_runner import BrowserUploadRunner
-from .config import DEFAULT_BITWARDEN_ITEM_FORMAT, AppConfig
+from .config import DEFAULT_BITWARDEN_ITEM_FORMAT, AppConfig, is_trusted_program_location
 from .discord_api import (
     DiscordRestClient,
     parse_discord_channel_url,
@@ -42,6 +46,7 @@ from .discord_api import (
     validate_discord_channel_url,
     validate_discord_permalink_url,
 )
+from .dpapi import VaultLockedError
 from .exceptions import DisbottError, OperationCancelledError
 from .guides import BOT_SETUP_GUIDE, CONSOLE_PASTE_GUIDE, DISCORD_DEV_PORTAL_URL
 from .hashing import compute_directory_size
@@ -56,7 +61,15 @@ from .staging import (
     prepare_and_stage,
     sanitize_archive_name,
 )
+from .trust import (
+    NO_TRUSTED_UPLOADERS_HINT,
+    owner_ids_from_application,
+    parse_user_ids,
+    rest_message_author_id,
+    trusted_ids_for_config,
+)
 from .uploader import LocalUploadServer, discover_staging_manifests, resolve_staging_manifest
+from .dpapi import ensure_private_dir
 
 Event = dict[str, Any]
 Result = dict[str, Any]
@@ -101,8 +114,20 @@ def _fail(error: str, **extra: Any) -> Result:
 
 def _err_text(exc: BaseException) -> str:
     if isinstance(exc, DisbottError):
-        return exc.message + (f" {exc.remediation}" if getattr(exc, "remediation", "") else "")
-    return str(exc) or exc.__class__.__name__
+        return scrub_text(exc.message + (f" {exc.remediation}" if getattr(exc, "remediation", "") else ""))
+    return "Something went wrong."
+
+
+def _log_unexpected(exc: BaseException, where: str) -> str:
+    """Log an unexpected exception with its traceback (redacted) and return a short reference.
+
+    The page only gets a generic message plus this reference (audit N5): raw exception text can
+    carry local paths or other internals, and the log redactor did not cover the returned value.
+    """
+    ref = secrets.token_hex(3).upper()
+    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    _LOG.error("Unexpected error in %s (ref %s): %s", where, ref, scrub_text(detail))
+    return ref
 
 
 def _requires_unlock(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -116,11 +141,12 @@ def _requires_unlock(fn: Callable[..., Any]) -> Callable[..., Any]:
         try:
             return fn(self, *args, **kwargs)
         except DisbottError as exc:
-            self._log(exc.format_report(), level="error")
+            self._log(scrub_text(exc.format_report()), level="error")
             return _fail(_err_text(exc))
         except Exception as exc:  # never let a page call raise into the bridge
-            self._log(f"Unexpected error: {exc}", level="error")
-            return _fail(str(exc))
+            ref = _log_unexpected(exc, fn.__name__)
+            self._log(f"Unexpected error (ref {ref}); details are in logs/disbott.log.", level="error")
+            return _fail(f"Something went wrong (ref {ref}). Details are in logs/disbott.log.")
 
     return wrapper
 
@@ -171,6 +197,7 @@ class DisbottWebApi:
         self._skip_uploaded = True
         self._clipboard_secret = ""
         self._clipboard_timer: threading.Timer | None = None
+        self._owner_ids_cache: frozenset[str] = frozenset()
 
         # Backup pipeline
         self._sources: list[Path] = []
@@ -292,11 +319,12 @@ class DisbottWebApi:
             try:
                 target()
             except DisbottError as exc:
-                self._log(exc.format_report(), level="error")
-                self._toast("error", exc.code, exc.message)
+                self._log(scrub_text(exc.format_report()), level="error")
+                self._toast("error", exc.code, scrub_text(exc.message))
             except Exception as exc:
-                self._log(f"Unexpected error: {exc}", level="error")
-                self._toast("error", "Something went wrong", str(exc))
+                ref = _log_unexpected(exc, name)
+                self._log(f"Unexpected error (ref {ref}); details are in logs/disbott.log.", level="error")
+                self._toast("error", "Something went wrong", f"Ref {ref}. Details are in logs/disbott.log.")
 
         t = threading.Thread(target=run, name=name, daemon=True)
         t.start()
@@ -304,12 +332,16 @@ class DisbottWebApi:
 
     # ================================================================== state snapshots
     def _locked_state(self) -> dict[str, Any]:
+        configured = self._auth.is_configured()
         return {
             "locked": True,
             "auth": {
-                "configured": self._auth.is_configured(),
+                "configured": configured,
                 "notice": self._notice,
-                "lockoutSeconds": self._auth.remaining_lockout_seconds() if self._auth.is_configured() else 0,
+                "lockoutSeconds": self._auth.remaining_lockout_seconds() if configured else 0,
+                # auth.json is gone but a bot token / tracker state is still stored: setup is refused
+                # until those are wiped (audit H2).
+                "secretsWithoutPassword": (not configured) and stored_secrets_exist(self._base_dir),
             },
         }
 
@@ -366,6 +398,11 @@ class DisbottWebApi:
             "bitwardenPath": c.bw_path,
             "resolvedSevenZip": str(c.resolve_sevenzip() or ""),
             "resolvedBitwarden": str(c.resolve_bitwarden() or ""),
+            # A configured path outside the standard install folders is ignored (audit M2).
+            "sevenZipPathTrusted": (not c.sevenzip_path) or is_trusted_program_location(Path(c.sevenzip_path), c.base_dir),
+            "bitwardenPathTrusted": (not c.bw_path) or is_trusted_program_location(Path(c.bw_path), c.base_dir),
+            "trustedUploaderIds": list(c.trusted_uploader_ids),
+            "trustedUploaderFallback": sorted(self._owner_ids_cache) if not c.trusted_uploader_ids else [],
         }
 
     def _backup_state(self) -> dict[str, Any]:
@@ -387,10 +424,12 @@ class DisbottWebApi:
                             )
                         ):
                             try:
-                                cleanup_verified_staging(index, staging_root)
+                                cleanup_verified_staging(
+                                    index, staging_root, trusted_ids=self._trusted_ids(allow_network=False)
+                                )
+                                continue
                             except Exception:
                                 pass
-                            continue
                     pending.append(
                         {
                             "path": str(p),
@@ -461,7 +500,25 @@ class DisbottWebApi:
         state_file = self._config.resolved_bot_data_dir() / "tracker_state.json"
         if not state_file.is_file():
             return None
-        return ArchiveTrackerStore(state_file)
+        try:
+            return ArchiveTrackerStore(state_file)
+        except VaultLockedError:
+            # A background job finished after the app locked; the tracker needs the app password.
+            return None
+
+    def _trusted_ids(self, *, allow_network: bool = True) -> frozenset[str]:
+        """Discord user IDs whose uploads count (configured, else the bot application's owner)."""
+        configured = parse_user_ids(self._config.trusted_uploader_ids)
+        if configured:
+            return frozenset(configured)
+        if self._owner_ids_cache:
+            return self._owner_ids_cache
+        if not allow_network:
+            return frozenset()
+        ids = trusted_ids_for_config(self._config, allow_network=True)
+        if ids:
+            self._owner_ids_cache = ids
+        return ids
 
     def _archives_state(self) -> list[dict[str, Any]]:
         try:
@@ -562,6 +619,12 @@ class DisbottWebApi:
         """Create the app password on first run, otherwise unlock with it."""
         try:
             if not self._auth.is_configured():
+                if stored_secrets_exist(self._base_dir):
+                    return _fail(
+                        "auth.json is missing, but a bot token or tracker state is still stored. "
+                        "Reset stored secrets to set a new password.",
+                        needsReset=True,
+                    )
                 if password != (confirm or ""):
                     return _fail("Passwords do not match.")
                 try:
@@ -580,6 +643,8 @@ class DisbottWebApi:
             elif not self._auth.verify_password(password):
                 rem = self._auth.remaining_lockout_seconds()
                 return _fail(f"Too many failed attempts. Try again in {rem}s." if rem else "Incorrect app password.")
+            else:
+                self._auth.open_vault(password)
         except DisbottError as exc:
             return _fail(exc.message)
         finally:
@@ -587,19 +652,65 @@ class DisbottWebApi:
         self._complete_unlock()
         return _ok(state=self.get_state())
 
-    def _complete_unlock(self) -> None:
+    def reset_stored_secrets(self, confirm_text: str) -> Result:
+        """Wipe the stored bot token and tracker state when auth.json is missing (lock screen only).
+
+        Without this, deleting auth.json let anyone set a new password and use the old secrets.
+        """
+        if self._unlocked:
+            return _fail("Lock Disbott first.")
+        if self._auth.is_configured():
+            return _fail("An app password is set; unlock with it instead.")
+        if str(confirm_text or "").strip().upper() != "RESET":
+            return _fail('Type RESET to confirm.')
+        removed = reset_stored_secrets(self._base_dir)
         self._config = AppConfig.load(self._base_dir)
+        _LOG.warning("Stored secrets reset from the lock screen: %s", ", ".join(removed) or "nothing")
+        self._notice = (
+            "Stored secrets were wiped ("
+            + (", ".join(removed) or "nothing")
+            + "). Set a new app password, then re-enter your bot token and run Scan Discord."
+        )
+        self._send({"type": "state", "state": self._locked_state()})
+        return _ok(state=self._locked_state())
+
+    def _migrate_secrets_to_vault(self) -> None:
+        """Re-save files written before the vault existed so they need the app password too."""
+        try:
+            if self._config.needs_resave and self._config.discord_bot_token:
+                self._config.save()
+                self._log("Bound the stored bot token to your app password.", detail="config.json re-encrypted.")
+        except Exception as exc:
+            _LOG.warning("Could not re-encrypt config.json: %s", scrub_text(str(exc)))
+        state_file = self._config.resolved_bot_data_dir() / "tracker_state.json"
+        if state_file.is_file() and not self._bot.is_active:
+            try:
+                raw = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and raw.get("protected") != "dpapi+k1" and sys.platform == "win32":
+                    ArchiveTrackerStore(state_file).save()
+                    self._log("Bound the tracker state to your app password.", detail="tracker_state.json re-encrypted.")
+            except Exception as exc:
+                _LOG.warning("Could not re-encrypt tracker_state.json: %s", scrub_text(str(exc)))
+
+    def _complete_unlock(self) -> None:
+        self._config = AppConfig.load(self._base_dir, on_warning=lambda w: self._log(w, level="warn"))
         rec = self._auth.load_record()
         if rec is not None:
             self._config.idle_lock_minutes = rec.idle_lock_minutes
             self._config.lock_on_minimize = rec.lock_on_minimize
             self._config.lock_on_session_lock = rec.lock_on_session_lock
         configure_logging(self._config.resolved_logs_dir())
+        try:
+            ensure_private_dir(self._config.resolved_bot_data_dir())
+        except Exception as exc:
+            _LOG.warning("Could not prepare the bot data folder: %s", exc)
         self._private_title = bool(self._config.private_title_mode)
         self._auto_upload = False
         self._notice = ""
+        self._owner_ids_cache = frozenset()
         self._unlocked = True
         self._last_activity = time.monotonic()
+        self._migrate_secrets_to_vault()
         self._log("Disbott unlocked.")
         if self._config.discord_bot_token and self._config.discord_channel_id:
             try:
@@ -620,8 +731,15 @@ class DisbottWebApi:
             self._bw = None
         os.environ.pop("BW_SESSION", None)
         self._config.discord_bot_token = ""
+        self._owner_ids_cache = frozenset()
         if self._bot.is_active:
             self._thread(lambda: self._bot.stop(timeout=3.0), "disbott-bot-lock-stop")
+        vault.lock()
+        try:
+            # Reload so the in-memory config carries the sealed token (a save while locked keeps it).
+            self._config = AppConfig.load(self._base_dir)
+        except Exception as exc:
+            _LOG.warning("Could not reload config after locking: %s", scrub_text(str(exc)))
         with self._lock:
             self._reset_backup()
             self._index = None
@@ -1134,6 +1252,7 @@ class DisbottWebApi:
                             bot_runner=self._bot,
                             state_file=self._config.resolved_bot_data_dir() / "tracker_state.json",
                             status_cb=lambda m: self._log(m, source="upload"),
+                            trusted_ids=self._trusted_ids(),
                         )
                         server.staging_live_override = sync_res.staging_live
                         confirmed_cnt, total_cnt = self._sync_chunk_views_from_confirmed(
@@ -1255,8 +1374,15 @@ class DisbottWebApi:
         if index is None:
             return False
         try:
-            removed = cleanup_verified_staging(index, self._config.resolved_staging_dir())
-        except DisbottError:
+            removed = cleanup_verified_staging(
+                index, self._config.resolved_staging_dir(), trusted_ids=self._trusted_ids()
+            )
+        except DisbottError as exc:
+            self._log(
+                "Kept the local staging files: " + scrub_text(exc.message),
+                level="warn",
+                source="stage",
+            )
             return False
         self._log(
             f"Verified all chunks on Discord and removed {removed.name}.",
@@ -1280,7 +1406,7 @@ class DisbottWebApi:
             return _fail(
                 "The tracker bot hasn't recorded this archive yet. Start the bot (or run Scan Discord) and try again."
             )
-        removed = cleanup_verified_staging(index, self._config.resolved_staging_dir())
+        removed = cleanup_verified_staging(index, self._config.resolved_staging_dir(), trusted_ids=self._trusted_ids())
         self._log(f"Verified all chunks on Discord and removed {removed.name}.", level="success", source="stage", detail=f"Removed {removed}")
         self._toast("success", "Backup finished", f"{m.original_name} is safely on Discord.")
         self._reset_backup()
@@ -1296,7 +1422,13 @@ class DisbottWebApi:
 
     @_requires_unlock
     def copy_paste_script(self) -> Result:
-        """Fallback: copy the DevTools console uploader for the running upload (auto-clears in 60 s)."""
+        """Fallback: copy the DevTools console uploader for the running upload (auto-clears in 60 s).
+
+        Advanced mode only (audit M5): pasting code into a browser console is how account-takeover
+        scams work, so the normal path is the automated browser and this stays out of sight.
+        """
+        if self._config.ui_mode != "advanced":
+            return _fail("The console script is an Advanced-mode fallback. Turn on Advanced mode in Settings first.")
         if self._server is None:
             return _fail("Start an upload first; the script is tied to that upload.")
         script = self._server.build_paste_script(delay_ms=self._paste_delay_ms)
@@ -1413,7 +1545,14 @@ class DisbottWebApi:
                 bot_runner=self._bot,
                 state_file=self._config.resolved_bot_data_dir() / "tracker_state.json",
                 status_cb=self._log,
+                trusted_ids=self._trusted_ids(),
             )
+            if res.untrusted_messages:
+                self._log(
+                    f"Warning: ignored {res.untrusted_messages} message(s) with backup files from users who are not "
+                    "trusted uploaders.",
+                    source="bot",
+                )
             for name in res.conflicts:
                 self._log(
                     f"Warning: '{name}' on Discord is a different backup than the one tracked under that name; skipped its manifest.",
@@ -1551,40 +1690,109 @@ class DisbottWebApi:
 
     @_requires_unlock
     def purge_archive_everywhere(self, name: str) -> Result:
+        """Delete an archive's chunk messages and forum post on Discord, then its tracker entry.
+
+        The message and thread IDs come from tracker state, which other forum members could once
+        influence (audit H1), so every target is re-checked on Discord before deleting (audit N2):
+        a message is deleted only if a trusted uploader posted it, it still holds the recorded file,
+        and it sits in a thread of the configured forum; the thread only if it belongs to that forum
+        and a trusted uploader started it. The page is asked to confirm with the real counts.
+        """
         self._drop_scan_reconcile(name)
         token = self._config.discord_bot_token
         if not token:
             return _fail("Bot token is not configured.", needs="settings")
+        forum_id = str(self._config.discord_channel_id or "")
+        if not forum_id:
+            return _fail("Add your Discord forum link in Settings first.", needs="settings")
 
         store = self._tracker_store()
         entry = store.get_archive(name) if store is not None else None
         if entry is None:
             return _fail(f"No tracked archive named '{name}'.")
+        trusted = self._trusted_ids()
+        if not trusted:
+            return _fail(NO_TRUSTED_UPLOADERS_HINT, needs="settings")
 
-        msg_targets = [
-            (str(rec.get("channel_id") or ""), str(rec.get("message_id") or ""))
+        records = [
+            dict(rec)
             for rec in entry.recorded_chunks.values()
             if rec.get("channel_id") and rec.get("message_id")
         ]
         thread_id = str(entry.channel_id or "")
-        forum_id = str(self._config.discord_channel_id or "")
 
         def work() -> None:
             dc = DiscordRestClient(token)
+            thread_ok: dict[str, bool] = {}
+
+            def in_forum(cid: str) -> bool:
+                if cid not in thread_ok:
+                    try:
+                        ch = dc.verify_channel_access(cid)
+                        thread_ok[cid] = cid != forum_id and str(ch.get("parent_id") or "") == forum_id
+                    except Exception:
+                        thread_ok[cid] = False
+                return thread_ok[cid]
+
+            to_delete: list[tuple[str, str]] = []
+            skipped = 0
+            for rec in records:
+                cid, mid = str(rec["channel_id"]), str(rec["message_id"])
+                if rec.get("author_id") and str(rec["author_id"]) not in trusted:
+                    skipped += 1
+                    continue
+                if not in_forum(cid):
+                    skipped += 1
+                    continue
+                try:
+                    msg = dc.get_message(cid, mid)
+                except Exception:
+                    continue  # already gone (or unreadable): nothing to delete
+                author = rest_message_author_id(msg)
+                names = {_normalize_archive_key(str(a.get("filename", ""))) for a in msg.get("attachments", [])}
+                if author not in trusted or _normalize_archive_key(str(rec.get("filename", ""))) not in names:
+                    skipped += 1
+                    continue
+                to_delete.append((cid, mid))
+
+            delete_thread = False
+            if thread_id and thread_id != forum_id:
+                try:
+                    th = dc.verify_channel_access(thread_id)
+                    delete_thread = (
+                        str(th.get("parent_id") or "") == forum_id and str(th.get("owner_id") or "") in trusted
+                    )
+                    if not delete_thread:
+                        skipped += 1
+                except Exception:
+                    delete_thread = False
+
+            summary = f"{len(to_delete)} file message(s)" + (" and the forum post" if delete_thread else "")
+            if skipped:
+                summary += f". {skipped} item(s) will be left alone (not posted by a trusted uploader, or outside your forum)"
+            if not self._ask(
+                "Delete this backup from Discord?",
+                f"This deletes {summary}, then removes '{name}' from Disbott's tracker. This cannot be undone.",
+                confirm_label="Delete",
+                cancel_label="Cancel",
+            ):
+                self._log(f"Cancelled deleting '{name}' from Discord.", source="bot")
+                return
+
             deleted_msgs = 0
-            for cid, mid in msg_targets:
+            for cid, mid in to_delete:
                 try:
                     if dc.delete_message(cid, mid):
                         deleted_msgs += 1
                 except Exception as exc:
-                    self._log(f"Could not delete message {mid} in {cid}: {exc}", level="warning", source="bot")
+                    self._log(f"Could not delete message {mid} in {cid}: {scrub_text(str(exc))}", level="warning", source="bot")
 
             deleted_thread = False
-            if thread_id and thread_id != forum_id:
+            if delete_thread:
                 try:
                     deleted_thread = dc.delete_channel_or_thread(thread_id)
                 except Exception as exc:
-                    self._log(f"Could not delete thread {thread_id}: {exc}", level="warning", source="bot")
+                    self._log(f"Could not delete thread {thread_id}: {scrub_text(str(exc))}", level="warning", source="bot")
 
             via_bot, _ = self._bot.call_with_store(lambda st: st.delete_archive(name))
             if not via_bot:
@@ -1594,7 +1802,8 @@ class DisbottWebApi:
 
             self._push("archives", "backup")
             self._log(
-                f"Deleted '{name}' ({deleted_msgs} file(s), thread={'yes' if deleted_thread else 'skipped'}, tracker entry).",
+                f"Deleted '{name}' ({deleted_msgs} file(s), thread={'yes' if deleted_thread else 'skipped'}, "
+                f"tracker entry; {skipped} item(s) left alone).",
                 level="success",
                 source="bot",
             )
@@ -1798,11 +2007,16 @@ class DisbottWebApi:
         for key, attr in (("stagingDir", "staging_dir"), ("restoreDir", "restore_dir")):
             if key in patch:
                 setattr(c, attr, str(patch[key]).strip() or ("staging" if key == "stagingDir" else "restore"))
-        for key, attr in (("sevenZipPath", "sevenzip_path"), ("bitwardenPath", "bw_path")):
-            if key in patch:
-                setattr(c, attr, str(patch[key]).strip())
-                if key == "bitwardenPath":
-                    self._bw = None
+        if "sevenZipPath" in patch or "bitwardenPath" in patch:
+            # These binaries receive archive passwords and BW_SESSION: changing them needs the app
+            # password again (set_program_path), not a plain settings save (audit M2).
+            errors.append("Program paths are changed with your app password (Settings -> Programs).")
+        if "trustedUploaderIds" in patch:
+            try:
+                c.trusted_uploader_ids = parse_user_ids(patch["trustedUploaderIds"])
+                self._owner_ids_cache = frozenset()
+            except ValueError as exc:
+                errors.append(str(exc))
         for key, attr in (("lockOnMinimize", "lock_on_minimize"), ("lockOnSessionLock", "lock_on_session_lock"), ("privateTitleDefault", "private_title_mode")):
             if key in patch:
                 setattr(c, attr, bool(patch[key]))
@@ -1836,6 +2050,53 @@ class DisbottWebApi:
         c.save()
         self._push("settings", "health", "backup")
         return _fail(" ".join(errors)) if errors else _ok()
+
+    @_requires_unlock
+    def set_program_path(self, kind: str, path: str, password: str) -> Result:
+        """Change the 7-Zip or Bitwarden CLI path after re-checking the app password (audit M2)."""
+        try:
+            attr = {"sevenZipPath": "sevenzip_path", "bitwardenPath": "bw_path"}.get(str(kind))
+            if attr is None:
+                return _fail("Unknown program setting.")
+            if not self._auth.verify_password(str(password or "")):
+                rem = self._auth.remaining_lockout_seconds()
+                return _fail(f"Too many failed attempts. Try again in {rem}s." if rem else "Incorrect app password.")
+            cleaned = str(path or "").strip()
+            if cleaned:
+                candidate = Path(cleaned)
+                if not candidate.is_absolute() or not candidate.is_file():
+                    return _fail("Choose the program file itself (a full path to an existing .exe).")
+                if not is_trusted_program_location(candidate, self._config.base_dir):
+                    return _fail(
+                        "That program is not in a standard install folder (Program Files, "
+                        "%LOCALAPPDATA%\\Programs, WinGet, npm, or Disbott's tools folder). "
+                        "Install it there, or copy it into Disbott's tools folder."
+                    )
+            setattr(self._config, attr, cleaned)
+            if attr == "bw_path":
+                self._bw = None
+            self._config.save()
+        except DisbottError as exc:
+            return _fail(exc.message)
+        finally:
+            password = ""
+        label = "7-Zip" if kind == "sevenZipPath" else "Bitwarden CLI"
+        self._log(f"{label} path {'set to ' + cleaned if cleaned else 'reset to automatic detection'}.", level="warn" if cleaned else "info")
+        self._push("settings", "health")
+        return _ok()
+
+    @_requires_unlock
+    def detect_trusted_uploader(self) -> Result:
+        """Look up the bot application's owner on Discord (the default trusted uploader)."""
+        token = self._config.discord_bot_token
+        if not token:
+            return _fail("Add a bot token first.")
+        ids = sorted(owner_ids_from_application(DiscordRestClient(token).get_current_application()))
+        if not ids:
+            return _fail("Discord did not return an owner for this bot application.")
+        self._owner_ids_cache = frozenset(ids)
+        self._push("settings")
+        return _ok(ids=ids)
 
     @_requires_unlock
     def set_bot_token(self, token: str) -> Result:
@@ -1968,6 +2229,10 @@ class DisbottWebApi:
             chosen = self._dialogs.pick_folder("Choose a folder")
         elif kind in ("sevenZipPath", "bitwardenPath"):
             chosen = self._dialogs.pick_file("Locate the program", ("Programs (*.exe;*.cmd;*.bat)",))
+            if not chosen:
+                return _ok(cancelled=True)
+            # Not saved here: the page confirms with the app password via set_program_path().
+            return _ok(path=chosen, needsPassword=True)
         else:
             return _fail("Unknown setting.")
         if not chosen:

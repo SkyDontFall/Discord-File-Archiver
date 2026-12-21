@@ -131,10 +131,11 @@ def test_bot_runner_startup_failure_resets_to_stopped_and_records_error(tmp_path
 
 
 def test_web_bot_toggle_start_and_stop_transitions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = AppConfig(base_dir=tmp_path, discord_bot_token="FakeBotToken_ABCDEF12345")
-    cfg.save()
-
     api = _unlocked_web_api(tmp_path)
+    cfg = AppConfig.load(tmp_path)
+    cfg.discord_bot_token = "FakeBotToken_ABCDEF12345"
+    cfg.save()
+    api._config = AppConfig.load(tmp_path)
     runner = api._bot
     created: list[_FakeAsyncDiscordClient] = []
 

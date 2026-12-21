@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 from .bot.runner import BotRunner
 from .bot.tracker import ArchiveTrackerStore, _normalize_archive_key, parse_chunk_filename
@@ -13,6 +13,7 @@ from .discord_api import DiscordRestClient
 from .exceptions import DiscordNotFoundError
 from .logging_utils import scrub_text
 from .models import IndexManifest, StagingManifest
+from .trust import NO_TRUSTED_UPLOADERS_HINT, rest_message_author_id
 
 _MAX_MANIFEST_BYTES = 5 * 1024 * 1024
 
@@ -25,6 +26,8 @@ class ScanResult:
     conflicts: list[str] = field(default_factory=list)
     missing_thread_archives: list[str] = field(default_factory=list)
     partially_deleted: list[dict[str, object]] = field(default_factory=list)
+    # Messages with backup files that were skipped because a non-trusted user posted them (audit H1).
+    untrusted_messages: int = 0
 
 
 @dataclass
@@ -46,12 +49,20 @@ def sync_archive_with_discord(
     bot_runner: BotRunner | None = None,
     state_file: Path,
     status_cb: Callable[[str], None] | None = None,
+    trusted_ids: Iterable[str] = (),
 ) -> LiveArchiveSyncResult:
-    """Check the live Discord channel/thread for already-uploaded files of ``manifest`` and sync tracker."""
+    """Check the live Discord channel/thread for already-uploaded files of ``manifest`` and sync tracker.
+
+    Only messages posted by ``trusted_ids`` count as uploaded (audit H1).
+    """
 
     def emit(msg: str) -> None:
         if status_cb:
             status_cb(msg)
+
+    trusted = {str(t) for t in trusted_ids}
+    if not trusted:
+        emit(f"[Bot] Warning: {NO_TRUSTED_UPLOADERS_HINT}")
 
     dc = DiscordRestClient(token)
     ch_info = dc.verify_forum_channel_access(channel_id)
@@ -109,6 +120,7 @@ def sync_archive_with_discord(
             candidate_cids = [resolved_forum_id]
 
     seen_msg_ids: set[tuple[str, str]] = set()
+    untrusted_msg_ids: set[tuple[str, str]] = set()
     scanned_cids_set = set(candidate_cids)
     live_staging: list[tuple[StagingManifest, str]] = []
     conflicting_cids: set[str] = set()
@@ -119,6 +131,10 @@ def sync_archive_with_discord(
             msg_id = str(msg.get("id", ""))
             seen_msg_ids.add((target_cid, msg_id))
             uploaded_at = str(msg.get("timestamp", "")) or None
+            author_id = rest_message_author_id(msg)
+            if author_id is None or author_id not in trusted:
+                untrusted_msg_ids.add((target_cid, msg_id))
+                continue
             for att in msg.get("attachments", []):
                 fname = str(att.get("filename", ""))
                 url = str(att.get("url") or "")
@@ -154,6 +170,7 @@ def sync_archive_with_discord(
                                 "guild_id": resolved_gid,
                                 "attachment_url": url,
                                 "uploaded_at": uploaded_at,
+                                "author_id": author_id,
                             }
                         )
 
@@ -169,7 +186,11 @@ def sync_archive_with_discord(
                 rec = entry.recorded_chunks[part_key]
                 rcid = str(rec.get("channel_id") or "")
                 rmid = str(rec.get("message_id") or "")
-                if rcid in dead_thread_ids or (rcid in scanned_cids_set and (rcid, rmid) not in seen_msg_ids):
+                if (
+                    rcid in dead_thread_ids
+                    or (rcid in scanned_cids_set and (rcid, rmid) not in seen_msg_ids)
+                    or (rcid, rmid) in untrusted_msg_ids
+                ):
                     entry.recorded_chunks.pop(part_key, None)
                     entry.auto_exported = False
                     removed_cnt += 1
@@ -210,7 +231,11 @@ def sync_archive_with_discord(
             parsed = parse_chunk_filename(str(rec["filename"]))
             part_key = str(parsed[1]) if parsed is not None else ""
             existing_rec = entry.recorded_chunks.get(part_key) if (entry is not None and part_key) else None
-            if existing_rec is None or str(existing_rec.get("message_id") or "") != str(rec["message_id"]):
+            if (
+                existing_rec is None
+                or str(existing_rec.get("message_id") or "") != str(rec["message_id"])
+                or not existing_rec.get("author_id")
+            ):
                 discovered_cnt += 1
                 store.record_uploaded_attachment(**rec)  # type: ignore[arg-type]
                 entry = store.get_archive(manifest.archive_name)
@@ -259,6 +284,7 @@ def scan_discord_channel(
     bot_runner: BotRunner,
     state_file: Path,
     status_cb: Callable[[str], None] | None = None,
+    trusted_ids: Iterable[str] = (),
 ) -> ScanResult:
     """Read every Forum post (or the channel) and apply manifests + chunks to the tracker.
 
@@ -269,6 +295,10 @@ def scan_discord_channel(
     def emit(msg: str) -> None:
         if status_cb:
             status_cb(msg)
+
+    trusted = {str(t) for t in trusted_ids}
+    if not trusted:
+        emit(f"[Bot] Warning: {NO_TRUSTED_UPLOADERS_HINT}")
 
     dc = DiscordRestClient(token)
     ch_info = dc.verify_channel_access(channel_id)
@@ -285,6 +315,7 @@ def scan_discord_channel(
     manifests: list[tuple[StagingManifest, str]] = []
     chunk_records: list[dict[str, object]] = []
     seen_msg_ids: set[tuple[str, str]] = set()
+    untrusted_msg_ids: set[tuple[str, str]] = set()
     scanned_channels_set = set(channel_ids)
     for target_cid in channel_ids:
         for msg in dc.iter_channel_messages(target_cid):
@@ -292,6 +323,16 @@ def scan_discord_channel(
             msg_id = str(msg.get("id", ""))
             seen_msg_ids.add((target_cid, msg_id))
             uploaded_at = str(msg.get("timestamp", "")) or None
+            author_id = rest_message_author_id(msg)
+            if author_id is None or author_id not in trusted:
+                untrusted_msg_ids.add((target_cid, msg_id))
+                if any(
+                    str(a.get("filename", "")).lower().endswith(".staging.json")
+                    or parse_chunk_filename(str(a.get("filename", ""))) is not None
+                    for a in msg.get("attachments", [])
+                ):
+                    result.untrusted_messages += 1
+                continue
             for att in msg.get("attachments", []):
                 fname = str(att.get("filename", ""))
                 if not att.get("url"):
@@ -312,6 +353,7 @@ def scan_discord_channel(
                             "guild_id": resolved_gid,
                             "attachment_url": str(att["url"]),
                             "uploaded_at": uploaded_at,
+                            "author_id": author_id,
                         }
                     )
 
@@ -363,6 +405,13 @@ def scan_discord_channel(
                 rec = entry.recorded_chunks[part_key]
                 rcid = str(rec.get("channel_id") or "")
                 rmid = str(rec.get("message_id") or "")
+                if (rcid, rmid) in untrusted_msg_ids:
+                    # Recorded before uploads were limited to trusted users: drop it quietly.
+                    entry.recorded_chunks.pop(part_key, None)
+                    entry.auto_exported = False
+                    touched.add(entry.archive_name)
+                    store.save()
+                    continue
                 if rcid in deleted_thread_ids or (rcid in scanned_channels_set and (rcid, rmid) not in seen_msg_ids):
                     entry.recorded_chunks.pop(part_key, None)
                     entry.auto_exported = False

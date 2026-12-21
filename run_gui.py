@@ -30,10 +30,15 @@ def _ensure_venv() -> None:
 
 
 def _show_fatal_error(exc_text: str) -> None:
-    log_dir = _ROOT / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    with (log_dir / "error.log").open("a", encoding="utf-8") as fh:
-        fh.write("\n[GUI Startup Crash]\n" + exc_text + "\n")
+    try:
+        from disbott.config import default_data_dir
+
+        log_dir = default_data_dir() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with (log_dir / "error.log").open("a", encoding="utf-8") as fh:
+            fh.write("\n[GUI Startup Crash]\n" + exc_text + "\n")
+    except Exception:  # a broken install must still show the message box below
+        pass
     if sys.platform == "win32":
         ctypes.windll.user32.MessageBoxW(
             None,
@@ -70,9 +75,13 @@ if __name__ == "__main__":
         _show_fatal_error(problem)
         sys.exit(1)
     try:
+        from disbott.config import resolve_app_home
         from disbott.web_gui import launch_web_gui
 
-        launch_web_gui(_ROOT)
+        # WebView DevTools need BOTH the --debug flag and DISBOTT_WEB_DEBUG=1 (audit N4), so a
+        # stray environment variable alone never opens them.
+        debug = "--debug" in sys.argv[1:] and os.environ.get("DISBOTT_WEB_DEBUG") == "1"
+        launch_web_gui(resolve_app_home(_ROOT), debug=debug)
     except Exception:
         tb = traceback.format_exc()
         print(tb, file=sys.stderr)

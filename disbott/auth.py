@@ -8,6 +8,7 @@ import getpass as _getpass
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -16,8 +17,9 @@ import sys
 import time
 from typing import Any, Callable
 
-from .dpapi import apply_restrictive_permissions, protect_secret, unprotect_secret
-from .exceptions import AuthError, AuthLockedError
+from . import vault
+from .dpapi import protect_bytes, protect_secret, unprotect_bytes, unprotect_secret
+from .exceptions import AuthError, AuthLockedError, DisbottError
 from .logging_utils import register_secret
 from .models import save_json_atomic
 
@@ -25,13 +27,17 @@ try:
     from argon2 import PasswordHasher as _Argon2PasswordHasher
     from argon2.exceptions import VerifyMismatchError as _Argon2VerifyMismatchError
     from argon2.low_level import Type as _Argon2Type
+    from argon2.low_level import hash_secret_raw as _argon2_hash_secret_raw
 
     _HAS_ARGON2 = True
 except ImportError:  # pragma: no cover - fallback tested explicitly
     _Argon2PasswordHasher = None  # type: ignore[assignment,misc]
     _Argon2VerifyMismatchError = Exception  # type: ignore[assignment,misc]
     _Argon2Type = None  # type: ignore[assignment]
+    _argon2_hash_secret_raw = None  # type: ignore[assignment]
     _HAS_ARGON2 = False
+
+_LOG = logging.getLogger("disbott.auth")
 
 MIN_PASSWORD_LENGTH = 10
 MAX_FREE_ATTEMPTS = 5
@@ -47,11 +53,6 @@ _WEAK_PASSWORDS = frozenset(
         "disbott123",
     }
 )
-
-
-def _apply_restrictive_permissions(path: Path) -> None:
-    """Restrict auth.json access to the current Windows user (best-effort) or chmod 0o600."""
-    apply_restrictive_permissions(path, is_dir=False)
 
 
 def validate_password_strength(password: str) -> None:
@@ -163,6 +164,50 @@ def _verify_hash(password: str, kdf: str, stored_hash: str, salt: bytes) -> bool
     return False
 
 
+def _derive_kek(password: str, salt: bytes, kdf: str) -> bytes:
+    """Derive the 32-byte key-encryption key that unwraps the vault data key."""
+    if kdf == "argon2id":
+        if _argon2_hash_secret_raw is None or _Argon2Type is None:
+            raise AuthError(
+                "Auth metadata uses Argon2id, but 'argon2-cffi' is not installed.",
+                code="ERR_MISSING_DEPENDENCY",
+                remediation="Install argon2-cffi in .venv (pip install argon2-cffi).",
+            )
+        return _argon2_hash_secret_raw(
+            secret=password.encode("utf-8"),
+            salt=salt,
+            time_cost=3,
+            memory_cost=65536,
+            parallelism=2,
+            hash_len=32,
+            type=_Argon2Type.ID,
+        )
+    return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+
+
+def _wrap_data_key(dek: bytes, kek: bytes) -> str:
+    if sys.platform == "win32":
+        return "dpapi+kek:" + base64.b64encode(protect_bytes(dek, entropy=kek)).decode("ascii")
+    # Off Windows there is no DPAPI: XOR with the KEK (both are 32 random-looking bytes) plus an
+    # HMAC check so a wrong password is detected. auth.json is 0o600 there.
+    mac = hmac.new(kek, b"disbott-dek" + dek, hashlib.sha256).digest()
+    wrapped = bytes(a ^ b for a, b in zip(dek, kek))
+    return "xor+kek:" + base64.b64encode(wrapped + mac).decode("ascii")
+
+
+def _unwrap_data_key(wrapped: str, kek: bytes) -> bytes:
+    if wrapped.startswith("dpapi+kek:"):
+        return unprotect_bytes(base64.b64decode(wrapped[len("dpapi+kek:") :]), entropy=kek)
+    if wrapped.startswith("xor+kek:"):
+        raw = base64.b64decode(wrapped[len("xor+kek:") :])
+        dek = bytes(a ^ b for a, b in zip(raw[:32], kek))
+        expected = hmac.new(kek, b"disbott-dek" + dek, hashlib.sha256).digest()
+        if not hmac.compare_digest(expected, raw[32:]):
+            raise AuthError("The vault key does not match this password.", code="ERR_AUTH_VAULT")
+        return dek
+    raise AuthError("Unknown vault key format in auth.json.", code="ERR_AUTH_CORRUPTED")
+
+
 @dataclass
 class AuthRecord:
     """Persisted authentication metadata protected via Windows DPAPI when available."""
@@ -176,6 +221,9 @@ class AuthRecord:
     lock_on_minimize: bool = False
     lock_on_session_lock: bool = True
     version: int = 1
+    # Vault data key (see vault.py), wrapped with a key derived from the app password.
+    kek_salt_b64: str = ""
+    wrapped_dek: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -188,6 +236,8 @@ class AuthRecord:
             "idle_lock_minutes": self.idle_lock_minutes,
             "lock_on_minimize": self.lock_on_minimize,
             "lock_on_session_lock": self.lock_on_session_lock,
+            "kek_salt_b64": self.kek_salt_b64,
+            "wrapped_dek": self.wrapped_dek,
         }
 
     @classmethod
@@ -202,6 +252,8 @@ class AuthRecord:
             idle_lock_minutes=int(data.get("idle_lock_minutes", 15)),
             lock_on_minimize=bool(data.get("lock_on_minimize", False)),
             lock_on_session_lock=bool(data.get("lock_on_session_lock", True)),
+            kek_salt_b64=str(data.get("kek_salt_b64", "") or ""),
+            wrapped_dek=str(data.get("wrapped_dek", "") or ""),
         )
 
 
@@ -245,8 +297,7 @@ class AppAuthManager:
             }
         else:
             payload = inner
-        save_json_atomic(self.auth_path, payload)
-        _apply_restrictive_permissions(self.auth_path)
+        save_json_atomic(self.auth_path, payload, private=True)
         return self.auth_path
 
     def setup_password(
@@ -257,11 +308,18 @@ class AppAuthManager:
         lock_on_minimize: bool = False,
         lock_on_session_lock: bool = True,
         force_scrypt: bool = False,
+        data_key: bytes | None = None,
     ) -> AuthRecord:
-        """Create and persist a salted Argon2id (or scrypt) password hash."""
+        """Create and persist a salted Argon2id (or scrypt) password hash and a vault data key.
+
+        ``data_key`` keeps an existing vault key (password change); otherwise a new one is made.
+        The data key is also unlocked in memory, since the caller has just proven the password.
+        """
         validate_password_strength(password)
         salt = secrets.token_bytes(16)
         kdf, pw_hash = _hash_password(password, salt, force_scrypt=force_scrypt)
+        dek = data_key or secrets.token_bytes(32)
+        kek_salt = secrets.token_bytes(16)
         rec = AuthRecord(
             kdf=kdf,
             salt_b64=base64.b64encode(salt).decode("ascii"),
@@ -271,12 +329,18 @@ class AppAuthManager:
             idle_lock_minutes=max(1, int(idle_lock_minutes)),
             lock_on_minimize=bool(lock_on_minimize),
             lock_on_session_lock=bool(lock_on_session_lock),
+            kek_salt_b64=base64.b64encode(kek_salt).decode("ascii"),
+            wrapped_dek=_wrap_data_key(dek, _derive_kek(password, kek_salt, kdf)),
         )
         self.save_record(rec)
+        vault.unlock(dek)
         return rec
 
     def change_password(self, current_password: str, new_password: str) -> AuthRecord:
-        self.verify_password(current_password)
+        """Re-wrap the same vault data key under the new password (stored secrets stay readable)."""
+        if not self.verify_password(current_password):
+            raise AuthError("Current app password is incorrect.", code="ERR_AUTH_INVALID")
+        dek = self.open_vault(current_password)
         rec = self.load_record()
         assert rec is not None
         return self.setup_password(
@@ -284,7 +348,38 @@ class AppAuthManager:
             idle_lock_minutes=rec.idle_lock_minutes,
             lock_on_minimize=rec.lock_on_minimize,
             lock_on_session_lock=rec.lock_on_session_lock,
+            data_key=dek,
         )
+
+    def open_vault(self, password: str) -> bytes:
+        """Unwrap the vault data key with a password that ``verify_password`` already accepted.
+
+        Installs from before the vault existed have no wrapped key: one is created now (the
+        caller then re-saves config and tracker state so they become bound to the password).
+        Returns the key and holds it in ``vault`` until the app locks.
+        """
+        rec = self.load_record()
+        if rec is None:
+            raise AuthError("App password is not configured yet.", code="ERR_AUTH_NOT_CONFIGURED")
+        if rec.wrapped_dek and rec.kek_salt_b64:
+            kek = _derive_kek(password, base64.b64decode(rec.kek_salt_b64), rec.kdf)
+            try:
+                dek = _unwrap_data_key(rec.wrapped_dek, kek)
+            except DisbottError as exc:
+                raise AuthError(
+                    "Could not open the stored secrets with this password.",
+                    code="ERR_AUTH_VAULT",
+                    remediation="auth.json may be damaged. Use 'Reset stored secrets' on the lock screen.",
+                ) from exc
+        else:
+            dek = secrets.token_bytes(32)
+            kek_salt = secrets.token_bytes(16)
+            rec.kek_salt_b64 = base64.b64encode(kek_salt).decode("ascii")
+            rec.wrapped_dek = _wrap_data_key(dek, _derive_kek(password, kek_salt, rec.kdf))
+            self.save_record(rec)
+            _LOG.info("Created the app-password vault key (upgrading an older install).")
+        vault.unlock(dek)
+        return dek
 
     def remaining_lockout_seconds(self) -> int:
         rec = self.load_record()
@@ -338,14 +433,86 @@ class AppAuthManager:
         return False
 
 
+def stored_secrets_exist(base_dir: Path) -> bool:
+    """True when config.json holds a bot token or the tracker state file exists (read without decrypting)."""
+    cfg_path = base_dir / "config.json"
+    bot_data = "bot_data"
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            raw = {}
+        if isinstance(raw, dict):
+            if str(raw.get("discord_bot_token_enc") or "").strip() or str(raw.get("discord_bot_token") or "").strip():
+                return True
+            bot_data = str(raw.get("bot_data_dir") or "bot_data")
+    data_dir = Path(bot_data)
+    if not data_dir.is_absolute():
+        data_dir = base_dir / data_dir
+    return (data_dir / "tracker_state.json").is_file()
+
+
+def reset_stored_secrets(base_dir: Path) -> list[str]:
+    """Wipe the stored bot token and tracker state so a new app password can be set up.
+
+    Used when ``auth.json`` is missing but secrets exist (audit H2): rather than letting anyone pick a
+    new password and read the old secrets, the old secrets are destroyed first. The tracker can be
+    rebuilt from Discord with Scan; the bot token has to be entered again. Returns what was removed.
+    """
+    removed: list[str] = []
+    cfg_path = base_dir / "config.json"
+    bot_data = "bot_data"
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            raw = None
+        if isinstance(raw, dict):
+            bot_data = str(raw.get("bot_data_dir") or "bot_data")
+            had_token = bool(raw.get("discord_bot_token_enc") or raw.get("discord_bot_token"))
+            raw.pop("discord_bot_token", None)
+            raw["discord_bot_token_enc"] = ""
+            save_json_atomic(cfg_path, raw, private=True)
+            if had_token:
+                removed.append("bot token")
+    data_dir = Path(bot_data)
+    if not data_dir.is_absolute():
+        data_dir = base_dir / data_dir
+    for name, label in (("tracker_state.json", "tracker state"), ("private_titles.json", "private title map")):
+        target = data_dir / name
+        if target.is_file():
+            target.unlink()
+            removed.append(label)
+    auth_path = base_dir / "auth.json"
+    if auth_path.is_file():
+        auth_path.unlink()
+    vault.lock()
+    return removed
+
+
 def verify_cli_auth_if_configured(
     base_dir: Path,
     *,
     prompt_fn: Callable[[str], str] | None = None,
 ) -> None:
-    """Gate CLI commands behind app password verification when auth.json exists."""
+    """Gate CLI commands behind the app password and unlock the vault (fails closed).
+
+    - ``auth.json`` present: ask for the password, verify it, unlock the vault.
+    - ``auth.json`` missing but a bot token or tracker state exists: refuse (someone may have deleted
+      auth.json to get past the lock). The user resets stored secrets from the app's lock screen.
+    - Nothing stored yet: allowed (first run; there is nothing to protect).
+    """
     mgr = AppAuthManager(base_dir)
     if not mgr.is_configured():
+        if stored_secrets_exist(base_dir):
+            raise AuthError(
+                "auth.json is missing, but a stored bot token or tracker state exists.",
+                code="ERR_AUTH_MISSING",
+                remediation=(
+                    "If you deleted auth.json yourself, open the Disbott app and choose 'Reset stored secrets' "
+                    "on the lock screen, then set a new app password."
+                ),
+            )
         return
 
     rem = mgr.remaining_lockout_seconds()
@@ -369,3 +536,4 @@ def verify_cli_auth_if_configured(
             code="ERR_AUTH_INVALID",
             remediation="Re-run the command and enter the correct Disbott app password.",
         )
+    mgr.open_vault(entered)

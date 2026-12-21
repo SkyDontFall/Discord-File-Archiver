@@ -11,11 +11,11 @@ import secrets
 import shutil
 import sys
 import threading
-from typing import Callable, Sequence
+from typing import Callable, Iterable, Sequence
 
 from .bitwarden import BitwardenClient, format_bitwarden_item_name
 from .config import AppConfig
-from .dpapi import apply_restrictive_permissions, protect_secret, unprotect_secret
+from .dpapi import protect_secret, unprotect_secret
 from .exceptions import (
     ArchiveIntegrityError,
     DisbottError,
@@ -116,15 +116,16 @@ def _record_private_title_mapping(bot_data_dir: Path, archive_name: str, real_na
                 mapping = json.loads(unprotect_secret(str(raw["dpapi_titles"]), require_dpapi_on_windows=True))
             elif isinstance(raw, dict) and sys.platform != "win32":
                 mapping = {str(k): str(v) for k, v in raw.items()}
-        except Exception:
-            mapping = {}
+        except Exception as exc:
+            # Never overwrite a mapping we could not read: that would lose every other title.
+            _LOG.warning("Could not read %s (%s); not recording the private title for '%s'.", map_path, exc, archive_name)
+            return
     mapping[archive_name] = real_name
     if sys.platform == "win32":
         payload = {"protected": "dpapi", "dpapi_titles": protect_secret(json.dumps(mapping, ensure_ascii=False))}
     else:
         payload = mapping
-    save_json_atomic(map_path, payload)
-    apply_restrictive_permissions(map_path)
+    save_json_atomic(map_path, payload, private=True)
 
 
 def prepare_and_stage(
@@ -421,13 +422,39 @@ def _resolve_staging_job_dir(index: "IndexManifest", staging_root: Path) -> Path
     return exact
 
 
-def verify_staging_against_index(index: "IndexManifest", staging_root: Path) -> tuple[bool, list[str]]:
-    """Verify every staged chunk exists in an IndexManifest without gaps or size mismatches."""
+def _local_staging_manifest(job_dir: Path) -> StagingManifest | None:
+    """The .staging.json written when this folder was staged (None if missing or unreadable)."""
+    try:
+        candidates = sorted(job_dir.glob("*.staging.json"))
+    except OSError:
+        return None
+    for cand in candidates:
+        try:
+            return StagingManifest.load(cand)
+        except Exception:
+            continue
+    return None
+
+
+def verify_staging_against_index(
+    index: "IndexManifest",
+    staging_root: Path,
+    *,
+    trusted_ids: "Iterable[str] | None" = None,
+) -> tuple[bool, list[str]]:
+    """Verify every staged chunk is on Discord, intact, and posted by a trusted uploader.
+
+    Besides gaps and sizes (the old checks), this compares each chunk's SHA-256 with the LOCAL
+    ``.staging.json`` (not only the copy the tracker learned from Discord), checks the Bitwarden
+    item matches, and requires every chunk to have been posted by one of ``trusted_ids``. Any
+    doubt blocks cleanup: deleting the only good copy is the failure this guards against (audit H1).
+    """
     from .bot.tracker import _normalize_archive_key
     from .models import IndexManifest
 
     if not isinstance(index, IndexManifest):
         raise TypeError("index must be an IndexManifest")
+    trusted = {str(t) for t in (trusted_ids or ())}
 
     problems: list[str] = []
     if not index.verified_complete:
@@ -443,6 +470,26 @@ def verify_staging_against_index(index: "IndexManifest", staging_root: Path) -> 
     indexed_by_alnum = {_alnum_norm(c.filename): c for c in index.chunks}
     norm_prefix = _normalize_archive_key(index.archive_filename) + "."
     alnum_prefix = _alnum_norm(index.archive_filename) + "."
+    local = None
+    if job_dir != root_resolved and job_dir.is_relative_to(root_resolved) and job_dir.exists():
+        local = _local_staging_manifest(job_dir)
+        if local is None:
+            problems.append("The local .staging.json is missing or unreadable, so chunk hashes cannot be checked.")
+        elif local.bitwarden_item_id and index.bitwarden_item_id and local.bitwarden_item_id != index.bitwarden_item_id:
+            problems.append(
+                "The archive tracked on Discord belongs to a different Bitwarden entry than the local staging folder."
+            )
+    local_sha = {}
+    if local is not None:
+        for c in local.chunks:
+            local_sha[c.filename] = c.sha256
+            local_sha[_normalize_archive_key(c.filename)] = c.sha256
+            local_sha[_alnum_norm(c.filename)] = c.sha256
+    if not trusted:
+        problems.append(
+            "No trusted uploader is configured, so Disbott cannot confirm who posted the chunks. "
+            "Add your Discord user ID in Settings."
+        )
     if job_dir != root_resolved and job_dir.is_relative_to(root_resolved) and job_dir.exists():
         for entry in sorted(job_dir.iterdir()):
             entry_norm = _normalize_archive_key(entry.name)
@@ -466,13 +513,33 @@ def verify_staging_against_index(index: "IndexManifest", staging_root: Path) -> 
                     )
                 elif rec.status != "VERIFIED":
                     problems.append(f"Chunk '{entry.name}' has non-verified status: {rec.status}")
+                else:
+                    expected_sha = (
+                        local_sha.get(entry.name) or local_sha.get(entry_norm) or local_sha.get(entry_alnum)
+                    )
+                    if local is not None and not expected_sha:
+                        problems.append(f"'{entry.name}' is not listed in the local .staging.json.")
+                    elif expected_sha and (rec.sha256 or "").lower() != expected_sha.lower():
+                        problems.append(
+                            f"SHA-256 for '{entry.name}' on Discord does not match the local staging manifest."
+                        )
+                    if trusted and str(rec.author_id or "") not in trusted:
+                        problems.append(
+                            f"'{entry.name}' was not posted by a trusted uploader"
+                            + (" (uploader unknown; run Scan Discord to refresh)." if not rec.author_id else ".")
+                        )
 
     return len(problems) == 0, problems
 
 
-def cleanup_verified_staging(index: "IndexManifest", staging_root: Path) -> Path:
+def cleanup_verified_staging(
+    index: "IndexManifest",
+    staging_root: Path,
+    *,
+    trusted_ids: "Iterable[str] | None" = None,
+) -> Path:
     """Safely delete local staging folder only after verifying 100% completeness against index."""
-    ok, problems = verify_staging_against_index(index, staging_root)
+    ok, problems = verify_staging_against_index(index, staging_root, trusted_ids=trusted_ids)
     if not ok:
         raise DisbottError(
             "Refusing to delete staging files because Discord index verification failed:\n"

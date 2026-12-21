@@ -9,7 +9,8 @@ import re
 import sys
 from typing import Any
 
-from ..dpapi import apply_restrictive_permissions, protect_secret, unprotect_secret
+from .. import vault
+from ..dpapi import is_vault_sealed, protect_secret, unprotect_secret
 from ..exceptions import ManifestError
 from ..models import (
     IndexChunk,
@@ -114,9 +115,12 @@ class ArchiveEvaluation:
 class ArchiveTrackerStore:
     """Thread/async-friendly persistent store tracking uploaded archive segments."""
 
-    def __init__(self, state_path: Path) -> None:
+    def __init__(self, state_path: Path, *, vault_key: bytes | None = None) -> None:
         self.state_path = state_path
         self.archives: dict[str, TrackedArchive] = {}
+        # Keep our own copy of the app-password vault key: the running bot owns a store for its
+        # whole life, and a save during shutdown (after the app locked) must not downgrade the file.
+        self._vault_key = vault_key or vault.current_key()
         self.load()
 
     def load(self) -> None:
@@ -124,7 +128,9 @@ class ArchiveTrackerStore:
             return
         raw = load_json_dict(self.state_path)
         if "dpapi_state" in raw:
-            raw = json.loads(unprotect_secret(str(raw["dpapi_state"]), require_dpapi_on_windows=True))
+            raw = json.loads(
+                unprotect_secret(str(raw["dpapi_state"]), require_dpapi_on_windows=True, vault_key=self._vault_key)
+            )
         elif sys.platform == "win32":
             raise ManifestError(
                 "Unprotected tracker_state.json is not allowed on Windows.",
@@ -189,14 +195,14 @@ class ArchiveTrackerStore:
             "archives": {k: asdict(v) for k, v in self.archives.items()},
         }
         if sys.platform == "win32":
+            sealed = protect_secret(json.dumps(inner, ensure_ascii=False), use_vault=True, vault_key=self._vault_key)
             payload: dict[str, Any] = {
-                "protected": "dpapi",
-                "dpapi_state": protect_secret(json.dumps(inner, ensure_ascii=False)),
+                "protected": "dpapi+k1" if is_vault_sealed(sealed) else "dpapi",
+                "dpapi_state": sealed,
             }
         else:
             payload = inner
-        save_json_atomic(self.state_path, payload)
-        apply_restrictive_permissions(self.state_path)
+        save_json_atomic(self.state_path, payload, private=True)
 
     def get_archive(self, archive_name: str) -> TrackedArchive | None:
         """Look up a TrackedArchive by exact lowercase name or Discord-normalized name."""
@@ -331,8 +337,13 @@ class ArchiveTrackerStore:
         guild_id: str,
         attachment_url: str,
         uploaded_at: str | None = None,
+        author_id: str | None = None,
     ) -> tuple[TrackedArchive, IndexChunk] | None:
-        """Record a Discord attachment if its filename matches '.7z.NNN'."""
+        """Record a Discord attachment if its filename matches '.7z.NNN'.
+
+        ``author_id`` is the Discord user who posted it. Callers only pass messages from trusted
+        uploaders (audit H1); cleanup and purge re-check it before deleting anything.
+        """
         parsed = parse_chunk_filename(filename)
         if parsed is None:
             return None
@@ -370,6 +381,7 @@ class ArchiveTrackerStore:
             uploaded_at=uploaded_at or utc_now_iso(),
             duplicate_message_urls=duplicates,
             status=status,
+            author_id=str(author_id) if author_id else None,
         )
         entry.recorded_chunks[part_key] = asdict(chunk)
         entry.updated_at = utc_now_iso()

@@ -47,7 +47,7 @@ def test_name_in_bitwarden_or_staging_gets_timestamp_then_counter(tmp_path: Path
 
 @pytest.mark.skipif(_SEVENZIP is None, reason="7z.exe is not installed")
 def test_staging_same_source_twice_creates_two_distinct_archives(tmp_path: Path) -> None:
-    cfg = AppConfig(base_dir=tmp_path, chunk_size_mb=990)
+    cfg = AppConfig(base_dir=tmp_path, chunk_size_mb=990, private_title_mode=False)
     bw = FakeBitwarden()
     sz = SevenZipClient(_SEVENZIP)
     src = tmp_path / "Documents"

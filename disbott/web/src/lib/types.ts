@@ -112,6 +112,13 @@ export interface Settings {
   bitwardenPath: string
   resolvedSevenZip: string
   resolvedBitwarden: string
+  /** False when the configured path is outside the standard install folders (it is then ignored). */
+  sevenZipPathTrusted?: boolean
+  bitwardenPathTrusted?: boolean
+  /** Discord user IDs whose uploads count. Empty = the bot application's owner. */
+  trustedUploaderIds?: string[]
+  /** The bot owner's ID(s) in use while trustedUploaderIds is empty (once looked up). */
+  trustedUploaderFallback?: string[]
 }
 
 export interface RestoreIndex {
@@ -145,6 +152,8 @@ export interface AuthState {
   configured: boolean
   notice: string
   lockoutSeconds: number
+  /** auth.json is missing but a bot token / tracker state is stored: reset before setup. */
+  secretsWithoutPassword?: boolean
 }
 
 export interface ScanReconcileItem {

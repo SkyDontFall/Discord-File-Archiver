@@ -185,3 +185,33 @@ H1, H2, M1, M2, M3, M4, M5, L1, L3, L4 and L5 are all **still present, unchanged
 | 13 | CI (pytest incl. JS DOM, pip-audit, npm audit, bandit, gitleaks, dist rebuild diff); hashed lock file | L5 | S |
 
 Done means the same as above: full `pytest -v` (Windows venv) passes, every fix has a regression test, and `docs/WIKI.md` gets a Session Log entry.
+
+---
+
+## Fix status (2026-12-19, branch `claude/security-fixes`)
+
+All 13 work-plan items are implemented. Regression tests are in `tests/test_security_fixes.py` unless noted. Full `pytest -v` passes (172 tests, JS DOM tests included).
+
+| ID | Status | What changed |
+|---|---|---|
+| H1 | Fixed | Only *trusted uploaders* count: `AppConfig.trusted_uploader_ids`, or the bot application's owner/team when that is empty (`disbott/trust.py`). The bot, Scan Discord and the pre-upload sync ignore everyone else and store `author_id` on each chunk. Scan also drops existing records whose message is untrusted. Cleanup needs every chunk to have a trusted `author_id`, a SHA-256 equal to the **local** `.staging.json`, and the same Bitwarden item. If any of these are missing or unknown, cleanup is blocked. |
+| H2 pt 1 | Fixed | If `auth.json` is missing while a token or tracker state exists, web setup is refused (`needsReset`) and the CLI fails closed (`ERR_AUTH_MISSING`). The lock screen's **Reset stored secrets** (type RESET) wipes the token, tracker state and private-title map before a new password can be set. |
+| H2 pt 2 | Fixed | The bot token and tracker state are sealed with DPAPI plus a 32-byte data key used as DPAPI entropy (`dpapi+k1:`). The key is wrapped in `auth.json` under an Argon2id-derived key (`dpapi+kek:`) and is held in memory (`disbott/vault.py`) only while unlocked. A password change re-wraps the same key. Legacy files are re-sealed on the first unlock. Limit: malware running as the user *while Disbott is unlocked* can still read process memory; this protects the locked state. |
+| M1 | Fixed | `_interaction_authorized` fails closed when `guild_permissions` is missing. Trusted uploaders are allowed. |
+| M2 | Fixed | Explicit 7-Zip/`bw` paths are used only inside standard install folders or `<app>/tools`; anything else is ignored with a warning. The UI changes them only through `set_program_path`, which re-checks the app password; `update_settings` refuses them. `_is_in_cwd` now uses `is_relative_to`. Authenticode signature checks were **not** added: location plus re-auth covers the tampered-config case without a new dependency. |
+| M3 | Fixed | Owner-only DACL by user SID (`SetNamedSecurityInfoW`, falling back to the absolute `System32\icacls.exe` with `*SID`). Private files are created with the DACL (`CreateFileW` + SECURITY_ATTRIBUTES), so there is no TOCTOU window. Folders are pre-created with `ensure_private_dir`, and failures are logged. |
+| M4 | Fixed (partly by design) | Token accepted in the `X-Disbott-Token` header only. At most 16 concurrent connections per bridge. Chromium's loopback override flag is **kept**: Discord's page needs it to reach `127.0.0.1` under Local Network Access. The comment in `browser_runner.py` explains this, and the bridge stays protected by the token, Host and Origin checks. |
+| M5 | Fixed | The console paste script is Advanced-mode only and comes with a warning (UI tooltip, `CONSOLE_PASTE_GUIDE`, CLI `--manual-console`). |
+| L1 | Fixed | A plaintext token in `config.json` is accepted once and encrypted on the next save. The source SHA-256 is no longer in the public forum post. |
+| L2 | Fixed | `private_title_mode` defaults to on for configs without the key. An explicit `false` is kept. |
+| L3 | Fixed | Integer settings are clamped. A corrupt `config.json` is moved to `config.json.corrupt-<time>` and defaults are used. A token DPAPI cannot decrypt is kept and reported, and the app still starts. |
+| L4 | Fixed | Restore extracts into `.<name>.partial-<time>`, checks the SHA-256 there, then moves files in without replacing anything (`ERR_RESTORE_TARGET_EXISTS`). Symlinks, junctions and other reparse points anywhere in the extracted tree are rejected. |
+| L5 | Fixed | `.github/workflows/ci.yml`: Windows pytest, fresh `npm ci && npm run build` compared with the committed `dist`, `pip-audit`, `bandit -ll`, `npm audit`, `gitleaks`; actions pinned by commit SHA. `requirements.lock` now has hashes (same versions) and is installed with `--require-hashes`. |
+| L6 | Documented | README warns that automating a user account is against Discord's Terms of Service. |
+| N1 | Fixed | Strict CSP injected into `web/dist/index.html` at build time (`script-src 'self'`, no `unsafe-eval`, `object-src`/`base-uri`/`frame-src` `'none'`). Verified in WebView2 that the pywebview bridge works under it. Top-level navigation away from the local origin is cancelled, external links open in the browser, and downloads are off. |
+| N2 | Fixed | Purge needs the configured forum and trusted IDs. It re-fetches each message (author and file name must match) and each thread (`parent_id` must be the forum and `owner_id` trusted), then asks the user with the real counts before deleting anything. |
+| N3 | Fixed | `--bot-token` removed; `config`/`discover` take `--bot-token-stdin`, with a hidden prompt when run interactively. |
+| N4 | Fixed | DevTools need `run_gui.py --debug` **and** `DISBOTT_WEB_DEBUG=1`, and log a warning. |
+| N5 | Fixed | Non-Disbott exceptions reach the page as "Something went wrong (ref XXXXXX)"; the redacted traceback is logged under that reference. |
+
+Not verified here: the CI workflow has not run yet (it runs on the first push to GitHub).

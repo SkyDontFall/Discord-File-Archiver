@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any, Callable, TypeVar
 
-from .dpapi import apply_restrictive_permissions, protect_secret, unprotect_secret
+from .dpapi import create_private_file, protect_secret, unprotect_secret
 from .exceptions import ManifestError
 
 _T = TypeVar("_T")
@@ -89,13 +89,23 @@ def _retry_on_windows_lock(action: Callable[[], _T]) -> _T:
     return action()
 
 
-def save_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    """Write JSON atomically using a unique temporary file and os.replace (retried on Windows locks)."""
+def save_json_atomic(path: Path, payload: dict[str, Any], *, private: bool = False) -> None:
+    """Write JSON atomically using a unique temporary file and os.replace (retried on Windows locks).
+
+    ``private=True`` creates the temp file owner-only from the start (``dpapi.create_private_file``),
+    so the file never exists with the parent folder's inherited permissions; ``os.replace`` keeps
+    that descriptor.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     text = json.dumps(payload, indent=2, ensure_ascii=False)
     try:
-        tmp_path.write_text(text, encoding="utf-8")
+        if private:
+            tmp_path.unlink(missing_ok=True)
+            with create_private_file(tmp_path) as fh:
+                fh.write(text.encode("utf-8"))
+        else:
+            tmp_path.write_text(text, encoding="utf-8")
         _retry_on_windows_lock(lambda: os.replace(tmp_path, path))
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -230,6 +240,7 @@ class IndexChunk:
     uploaded_at: str = field(default_factory=utc_now_iso)
     duplicate_message_urls: list[str] = field(default_factory=list)
     status: str = "VERIFIED"  # VERIFIED | SIZE_MISMATCH | MISSING
+    author_id: str | None = None  # Discord user who posted the chunk (None in older indexes)
 
 
 def _optional_non_negative_int(value: Any) -> int | None:
@@ -286,6 +297,8 @@ class IndexManifest:
                 validate_safe_filename(c.filename, "chunk.filename")
                 if int(c.index) < 1 or int(c.size) < 0:
                     raise ValueError("Invalid chunk index or size")
+                if c.author_id is not None:
+                    c.author_id = _validate_optional_discord_id(c.author_id, "chunk.author_id") or None
             return cls(
                 manifest_version=str(data.get("manifest_version", "1.0")),
                 archive_name=archive_name,
@@ -358,8 +371,7 @@ class RetrievalState:
             }
         else:
             payload = inner
-        save_json_atomic(path, payload)
-        apply_restrictive_permissions(path)
+        save_json_atomic(path, payload, private=True)
 
     @classmethod
     def load_or_create(cls, path: Path, archive_name: str) -> "RetrievalState":
