@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from functools import partial
 import json
 import logging
 from pathlib import Path
@@ -11,11 +12,12 @@ import secrets
 import shutil
 import sys
 import threading
-from typing import Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
+from . import vault
 from .bitwarden import BitwardenClient, format_bitwarden_item_name
 from .config import AppConfig
-from .dpapi import protect_secret, unprotect_secret
+from .dpapi import is_vault_sealed, protect_secret, unprotect_secret
 from .exceptions import (
     ArchiveIntegrityError,
     DisbottError,
@@ -28,6 +30,9 @@ from .models import StagingChunk, StagingManifest, save_json_atomic, utc_now_iso
 from .preflight import check_disk_space
 from .retry import RetryPolicy, cancellable_sleep, execute_with_retry
 from .sevenzip import SevenZipClient
+
+if TYPE_CHECKING:
+    from .remote_proof import DiscordReader
 
 _LOG = logging.getLogger("disbott.staging")
 
@@ -105,15 +110,19 @@ def choose_unique_archive_name(
     return candidate, reason
 
 
-def _record_private_title_mapping(bot_data_dir: Path, archive_name: str, real_name: str) -> None:
-    """Persist local DPAPI-protected obfuscated-to-real archive title mapping."""
+def _record_private_title_mapping(
+    bot_data_dir: Path, archive_name: str, real_name: str, *, vault_key: bytes | None = None
+) -> None:
+    """Persist the obfuscated-to-real archive title mapping, bound to the app password when one is set."""
     map_path = bot_data_dir / "private_titles.json"
     mapping: dict[str, str] = {}
     if map_path.is_file():
         try:
             raw = json.loads(map_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and "dpapi_titles" in raw:
-                mapping = json.loads(unprotect_secret(str(raw["dpapi_titles"]), require_dpapi_on_windows=True))
+                mapping = json.loads(
+                    unprotect_secret(str(raw["dpapi_titles"]), require_dpapi_on_windows=True, vault_key=vault_key)
+                )
             elif isinstance(raw, dict) and sys.platform != "win32":
                 mapping = {str(k): str(v) for k, v in raw.items()}
         except Exception as exc:
@@ -122,7 +131,8 @@ def _record_private_title_mapping(bot_data_dir: Path, archive_name: str, real_na
             return
     mapping[archive_name] = real_name
     if sys.platform == "win32":
-        payload = {"protected": "dpapi", "dpapi_titles": protect_secret(json.dumps(mapping, ensure_ascii=False))}
+        sealed = protect_secret(json.dumps(mapping, ensure_ascii=False), use_vault=True, vault_key=vault_key)
+        payload = {"protected": "dpapi+k1" if is_vault_sealed(sealed) else "dpapi", "dpapi_titles": sealed}
     else:
         payload = mapping
     save_json_atomic(map_path, payload, private=True)
@@ -190,11 +200,12 @@ def prepare_and_stage(
     display_name = derive_multi_folder_display_name(sources)
     default_stem = sources[0].stem if (len(sources) == 1 and sources[0].is_file()) else display_name
 
-    sz = sz_client or SevenZipClient(config.resolve_sevenzip())
-    bw = bw_client or BitwardenClient(config.resolve_bitwarden())
+    sz = sz_client or SevenZipClient(config.require_sevenzip())
+    bw = bw_client or BitwardenClient(config.require_bitwarden(), verify=partial(config.ensure_program_allowed, "bitwarden"))
     raise_if_cancelled(cancel_event, "Staging")
     bw.ensure_unlocked()
 
+    vault_key = vault.current_key()  # the app may lock itself while a large source is being encrypted
     use_private_title = config.private_title_mode if private_title_mode is None else bool(private_title_mode)
     if use_private_title:
         base_name = f"vault_{secrets.token_hex(6)}"
@@ -360,7 +371,7 @@ def prepare_and_stage(
     )
     manifest.save(manifest_path)
     if use_private_title:
-        _record_private_title_mapping(config.resolved_bot_data_dir(), base_name, display_name)
+        _record_private_title_mapping(config.resolved_bot_data_dir(), base_name, display_name, vault_key=vault_key)
 
     final_notes = (
         f"Disbott Encrypted Archive (VERIFIED)\n"
@@ -442,12 +453,11 @@ def verify_staging_against_index(
     *,
     trusted_ids: "Iterable[str] | None" = None,
 ) -> tuple[bool, list[str]]:
-    """Verify every staged chunk is on Discord, intact, and posted by a trusted uploader.
+    """Check the tracker's records against the local staging folder (offline, first gate only).
 
-    Besides gaps and sizes (the old checks), this compares each chunk's SHA-256 with the LOCAL
-    ``.staging.json`` (not only the copy the tracker learned from Discord), checks the Bitwarden
-    item matches, and requires every chunk to have been posted by one of ``trusted_ids``. Any
-    doubt blocks cleanup: deleting the only good copy is the failure this guards against (audit H1).
+    Compares gaps, sizes, expected hashes, the Bitwarden item and the recorded uploader. The hashes
+    come from the manifest, not from the bytes on Discord, so passing this is NOT proof of a good
+    copy: ``cleanup_verified_staging`` also runs ``remote_proof.prove_remote_copy`` (audit H1).
     """
     from .bot.tracker import _normalize_archive_key
     from .models import IndexManifest
@@ -519,7 +529,7 @@ def verify_staging_against_index(
                     )
                     if local is not None and not expected_sha:
                         problems.append(f"'{entry.name}' is not listed in the local .staging.json.")
-                    elif expected_sha and (rec.sha256 or "").lower() != expected_sha.lower():
+                    elif expected_sha and (rec.wanted_sha256 or "").lower() != expected_sha.lower():
                         problems.append(
                             f"SHA-256 for '{entry.name}' on Discord does not match the local staging manifest."
                         )
@@ -536,10 +546,24 @@ def cleanup_verified_staging(
     index: "IndexManifest",
     staging_root: Path,
     *,
-    trusted_ids: "Iterable[str] | None" = None,
+    trusted_ids: Iterable[str],
+    discord: "DiscordReader",
+    forum_id: str,
+    status_cb: Callable[[str], None] | None = None,
+    progress_cb: Callable[[float], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    on_proven: Callable[[dict[int, str]], None] | None = None,
 ) -> Path:
-    """Safely delete local staging folder only after verifying 100% completeness against index."""
-    ok, problems = verify_staging_against_index(index, staging_root, trusted_ids=trusted_ids)
+    """Delete the local staging folder, but only once Discord provably holds the same bytes.
+
+    This is the only way staging files of a finished upload are deleted. It downloads every chunk to
+    hash it (``remote_proof``), so it takes as long as a restore. Any doubt, network error or
+    cancellation raises and keeps the files.
+    """
+    from .remote_proof import prove_remote_copy
+
+    trusted = frozenset(str(t) for t in trusted_ids)
+    ok, problems = verify_staging_against_index(index, staging_root, trusted_ids=trusted)
     if not ok:
         raise DisbottError(
             "Refusing to delete staging files because Discord index verification failed:\n"
@@ -554,6 +578,24 @@ def cleanup_verified_staging(
             f"Refusing to delete staging directory outside staging root: {job_dir}",
             code="ERR_UNSAFE_PATH",
         )
+    local = _local_staging_manifest(job_dir)
+    if local is None:
+        raise DisbottError(
+            "Refusing to delete staging files: the local .staging.json is missing.",
+            code="ERR_STAGING_CLEANUP_BLOCKED",
+        )
+    hashes = prove_remote_copy(
+        local,
+        index,
+        discord=discord,
+        forum_id=forum_id,
+        trusted_ids=trusted,
+        status_cb=status_cb,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+    )
+    if on_proven is not None:
+        on_proven(hashes)
     _cleanup_staging_dir(job_dir)
     return job_dir
 

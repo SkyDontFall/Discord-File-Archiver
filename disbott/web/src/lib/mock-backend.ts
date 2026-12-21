@@ -43,6 +43,7 @@ function initialState(): AppState {
       resolvedSevenZip: "C:\\Program Files\\7-Zip\\7z.exe",
       resolvedBitwarden: "C:\\Users\\you\\AppData\\Roaming\\npm\\bw.exe",
       sevenZipPathTrusted: true,
+      sevenZipNote: "This 7-Zip is not signed. It is accepted because only an administrator can change that folder.",
       bitwardenPathTrusted: true,
       trustedUploaderIds: [],
       trustedUploaderFallback: ["123456789012345678"],
@@ -85,6 +86,15 @@ export function createMockBackend(): Backend {
     }))
     b.stagingDir = `staging\\${name}`
     b.archiveFilename = `${name}.7z`
+  }
+
+  const finishVerify = () => {
+    const compSize = b.chunks.reduce((sum, c) => sum + c.sizeBytes, 0) || b.sourceSizeBytes
+    archives.unshift({ name: b.archiveName, originalName: b.sourcePath?.split("\\").pop() ?? b.archiveName, sourceKind: b.sourceKind ?? "file", chunks: b.chunks.length, expectedChunks: b.chunks.length, missing: 0, sizeBytes: compSize, originalSizeBytes: b.sourceSizeBytes, compressedSizeBytes: compSize, status: "complete", updatedAt: new Date().toISOString(), threadId: "1314000000000000000", threadUrl: "https://discord.com/channels/1/2" })
+    log("Verified all chunks on Discord and removed the staging folder.", "success", "stage")
+    toast("success", "Backup finished", "Your files are safely on Discord.")
+    methods.reset_backup()
+    push("archives")
   }
 
   const methods: Record<string, (...a: never[]) => Result | AppState | string> = {
@@ -185,7 +195,7 @@ export function createMockBackend(): Backend {
           s.health.uploading = false
           s.health.uploadPort = null
           log("All chunks uploaded and verified!", "success", "upload")
-          toast("success", "Upload complete", "Every chunk was posted. Verify to clean up local files.")
+          toast("success", "Upload complete", "Every chunk was posted. Verify the content on Discord to remove the local files.")
           push("backup", "health")
           return true
         }
@@ -215,13 +225,25 @@ export function createMockBackend(): Backend {
       push("restore")
       return ok()
     },
+    cancel_verify: () => ((b.cancellingVerify = true), push("backup"), ok()),
     verify_and_clean: () => {
-      const compSize = b.chunks.reduce((sum, c) => sum + c.sizeBytes, 0) || b.sourceSizeBytes
-      archives.unshift({ name: b.archiveName, originalName: b.sourcePath?.split("\\").pop() ?? b.archiveName, sourceKind: b.sourceKind ?? "file", chunks: b.chunks.length, expectedChunks: b.chunks.length, missing: 0, sizeBytes: compSize, originalSizeBytes: b.sourceSizeBytes, compressedSizeBytes: compSize, status: "complete", updatedAt: new Date().toISOString(), threadId: "1314000000000000000", threadUrl: "https://discord.com/channels/1/2" })
-      log("Verified all chunks on Discord and removed the staging folder.", "success", "stage")
-      toast("success", "Backup finished", "Your files are safely on Discord.")
-      methods.reset_backup()
-      push("archives")
+      Object.assign(b, { busy: true, verifying: true, cancellingVerify: false, verifyProgress: 0 })
+      log("Downloading chunks from Discord to compare them with the local files…", "info", "stage")
+      push("backup")
+      every(100, () => {
+        if (b.cancellingVerify) {
+          Object.assign(b, { busy: false, verifying: false, cancellingVerify: false, verifyProgress: 0 })
+          log("Verification cancelled. The local files were kept.", "warn", "stage")
+          push("backup")
+          return true
+        }
+        b.verifyProgress = Math.min(100, (b.verifyProgress ?? 0) + 4)
+        push("backup")
+        if (b.verifyProgress < 100) return false
+        Object.assign(b, { busy: false, verifying: false, verifyProgress: 0 })
+        finishVerify()
+        return true
+      })
       return ok()
     },
     toggle_bot: () => {
@@ -296,8 +318,12 @@ export function createMockBackend(): Backend {
       push("settings", "backup")
       return ok()
     },
-    set_program_path: (kind: string, path: string, pw: string) => {
+    set_program_path: (kind: string, path: string, pw: string, approve?: boolean) => {
       if (!pw) return fail("Incorrect app password.")
+      const note = `This ${kind === "sevenZipPath" ? "7-Zip" : "Bitwarden CLI"} is not signed`
+      if (path && !approve) return { ok: false, error: `${note}, so it needs your approval before it can run.`, needsApproval: true }
+      if (kind === "sevenZipPath") s.settings.sevenZipNote = path ? `${note}. You approved exactly this file.` : ""
+      else s.settings.bitwardenNote = path ? `${note}. You approved exactly this file.` : ""
       if (kind === "sevenZipPath") s.settings.sevenZipPath = path
       else s.settings.bitwardenPath = path
       push("settings")

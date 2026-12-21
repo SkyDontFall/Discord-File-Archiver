@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
+import logging
 from pathlib import Path
 import re
 import sys
-from typing import Any
+from typing import Any, Iterable
 
 from .. import vault
 from ..dpapi import is_vault_sealed, protect_secret, unprotect_secret
@@ -21,6 +22,8 @@ from ..models import (
     utc_now_iso,
     validate_safe_filename,
 )
+
+_LOG = logging.getLogger("disbott.tracker")
 
 # Matches filenames such as 'backup.7z.001' or 'my.archive.7z.042'
 CHUNK_FILENAME_RE = re.compile(r"^(?P<archive>.+?)\.7z\.(?P<part>\d{3,})$", re.IGNORECASE)
@@ -70,12 +73,47 @@ class TrackedArchive:
     expected_chunks: dict[str, dict[str, Any]] = field(default_factory=dict)
     recorded_chunks: dict[str, dict[str, Any]] = field(default_factory=dict)
     status_message_id: str | None = None
+    # expected_chunks can come from the local manifest before anything is posted (upload start), so
+    # "we know the manifest" and "the manifest is on Discord" are tracked separately.
+    manifest_on_discord: bool = False
     auto_exported: bool = False
     updated_at: str = field(default_factory=utc_now_iso)
 
     def __post_init__(self) -> None:
         if not self.bitwarden_item_name:
             self.bitwarden_item_name = self.archive_filename
+
+
+def same_backup(
+    manifest: StagingManifest, *, bitwarden_item_id: str | None, chunk_hashes: dict[int, str | None]
+) -> bool:
+    """False when ``manifest`` describes a different backup than the given Bitwarden item and hashes.
+
+    A missing Bitwarden ID on either side does not excuse different chunk hashes.
+    """
+    if manifest.bitwarden_item_id and bitwarden_item_id and manifest.bitwarden_item_id != bitwarden_item_id:
+        return False
+    for c in manifest.chunks:
+        known = chunk_hashes.get(c.index)
+        if known and c.sha256 and known.lower() != c.sha256.lower():
+            return False
+    return True
+
+
+def _upgrade_archive_record(item: dict[str, Any]) -> dict[str, Any]:
+    """Convert a tracker entry written before ``expected_sha256`` / ``manifest_on_discord`` existed."""
+    if "manifest_on_discord" not in item:
+        item["manifest_on_discord"] = bool(item.get("expected_chunks"))
+    expected = item.get("expected_chunks") or {}
+    for part_key, rec in (item.get("recorded_chunks") or {}).items():
+        if "expected_sha256" in rec:
+            continue
+        # The old "sha256" was copied from the manifest, never computed from the uploaded bytes.
+        rec["expected_sha256"] = rec.get("sha256")
+        rec["sha256"] = None
+        if rec.get("status") == "VERIFIED" and (expected.get(part_key) or {}).get("size") is None:
+            rec["status"] = "UNVERIFIED"
+    return item
 
 
 @dataclass
@@ -140,7 +178,7 @@ class ArchiveTrackerStore:
         by_norm: dict[str, str] = {}
         merged = False
         for key, item in raw.get("archives", {}).items():
-            incoming = TrackedArchive(**item)
+            incoming = TrackedArchive(**_upgrade_archive_record(item))
             norm = _normalize_archive_key(key)
             existing_key = by_norm.get(norm)
             if existing_key is None:
@@ -244,8 +282,12 @@ class ArchiveTrackerStore:
         *,
         guild_id: str = "",
         channel_id: str = "",
+        on_discord: bool = True,
     ) -> TrackedArchive:
-        """Register expected chunk count, sizes, and SHA-256 hashes from a staging manifest."""
+        """Register expected chunk count, sizes, and SHA-256 hashes from a staging manifest.
+
+        ``on_discord`` says whether the manifest file itself has been posted.
+        """
         entry = self._get_or_create(manifest.archive_name, guild_id=guild_id, channel_id=channel_id)
         entry.archive_name = manifest.archive_name
         entry.archive_filename = manifest.archive_filename
@@ -267,48 +309,91 @@ class ArchiveTrackerStore:
             }
             for c in manifest.chunks
         }
+        entry.manifest_on_discord = on_discord
         self._backfill_recorded_chunks(entry)
         entry.updated_at = utc_now_iso()
         self.save()
         return entry
 
     @staticmethod
+    def is_same_backup(entry: TrackedArchive, manifest: StagingManifest) -> bool:
+        """Whether ``manifest`` describes the backup already tracked in ``entry``."""
+        return same_backup(
+            manifest,
+            bitwarden_item_id=entry.bitwarden_item_id,
+            chunk_hashes={int(k): v.get("sha256") for k, v in entry.expected_chunks.items()},
+        )
+
+    def register_local_manifest(self, manifest: StagingManifest) -> str:
+        """Make the manifest staged on this PC authoritative before its upload starts.
+
+        Manifests read from Discord never replace a registered entry, so registering the local one
+        first means nothing posted there can decide what the chunks should look like. Returns
+        'registered', or 'conflict' when a different backup with uploaded chunks has this name.
+        """
+        entry = self.get_archive(manifest.archive_name)
+        same = entry is not None and self.is_same_backup(entry, manifest)
+        if entry is not None and not same:
+            if entry.recorded_chunks:
+                return "conflict"
+            # Only a foreign manifest, no chunks: drop it, including the thread it pointed to.
+            entry.channel_id = ""
+            entry.status_message_id = None
+        on_discord = bool(entry is not None and same and entry.manifest_on_discord)
+        self.register_staging_manifest(manifest, on_discord=on_discord)
+        return "registered"
+
+    @staticmethod
     def _backfill_recorded_chunks(entry: TrackedArchive) -> None:
-        """Populate missing sha256 and re-check size mismatches when expected_chunks arrive."""
+        """Apply the expected hash and size to chunks recorded before the manifest was known."""
         for part_key, rec in entry.recorded_chunks.items():
             exp = entry.expected_chunks.get(part_key)
             if not exp:
                 continue
-            if not rec.get("sha256") and exp.get("sha256"):
-                rec["sha256"] = exp["sha256"]
+            if exp.get("sha256"):
+                rec["expected_sha256"] = exp["sha256"]
             exp_size = exp.get("size")
-            if exp_size is not None and int(exp_size) != int(rec.get("size", -1)):
-                rec["status"] = "SIZE_MISMATCH"
+            if exp_size is not None:
+                rec["status"] = "VERIFIED" if int(exp_size) == int(rec.get("size", -1)) else "SIZE_MISMATCH"
+
+    @staticmethod
+    def _accept_author(what: str, author_id: str | None, trusted_ids: Iterable[str]) -> bool:
+        """The one rule for everything read from Discord: only trusted uploaders count (audit H1)."""
+        if author_id and str(author_id) in {str(t) for t in trusted_ids}:
+            return True
+        _LOG.warning("Ignored %s posted by Discord user %s: not a trusted uploader.", what, author_id or "?")
+        return False
 
     def ingest_staging_manifest(
         self,
         manifest: StagingManifest,
         *,
+        author_id: str | None,
+        trusted_ids: Iterable[str],
         guild_id: str = "",
         channel_id: str = "",
     ) -> str:
-        """Register a .staging.json seen on Discord. Returns 'registered', 'duplicate' or 'conflict'.
+        """Register a .staging.json seen on Discord.
 
-        'conflict' means a *different* backup (different Bitwarden item) is already tracked under the
-        same name; it is never merged into the existing record.
+        Returns 'registered', 'duplicate', 'conflict' or 'untrusted'. 'conflict' means a *different*
+        backup (other Bitwarden item, or other chunk hashes) is already tracked under the same name.
+        An entry that already has a manifest is never overwritten from Discord.
         """
+        if not self._accept_author(f"the manifest of '{manifest.archive_name}'", author_id, trusted_ids):
+            return "untrusted"
         existing = self.get_archive(manifest.archive_name)
         if existing is not None and existing.expected_chunks:
-            if (
-                manifest.bitwarden_item_id
-                and existing.bitwarden_item_id
-                and manifest.bitwarden_item_id != existing.bitwarden_item_id
-            ):
+            if not self.is_same_backup(existing, manifest):
                 return "conflict"
-            if existing.is_directory is None:
-                existing.is_directory = manifest.is_directory
+            first_sighting = not existing.manifest_on_discord
+            if first_sighting or existing.is_directory is None:
+                existing.manifest_on_discord = True
+                existing.guild_id = existing.guild_id or guild_id
+                existing.channel_id = existing.channel_id or channel_id
+                if existing.is_directory is None:
+                    existing.is_directory = manifest.is_directory
                 self.save()
-            return "duplicate"
+            return "registered" if first_sighting else "duplicate"
         self.register_staging_manifest(manifest, guild_id=guild_id, channel_id=channel_id)
         return "registered"
 
@@ -336,16 +421,19 @@ class ArchiveTrackerStore:
         channel_id: str,
         guild_id: str,
         attachment_url: str,
+        author_id: str | None,
+        trusted_ids: Iterable[str],
         uploaded_at: str | None = None,
-        author_id: str | None = None,
     ) -> tuple[TrackedArchive, IndexChunk] | None:
-        """Record a Discord attachment if its filename matches '.7z.NNN'.
+        """Record a Discord attachment if a trusted uploader posted it and it is named '.7z.NNN'.
 
-        ``author_id`` is the Discord user who posted it. Callers only pass messages from trusted
-        uploaders (audit H1); cleanup and purge re-check it before deleting anything.
+        The allowlist is enforced here, so the bot, /scan, Scan Discord and the pre-upload sync all
+        obey it (audit H1). Cleanup and purge ask Discord again before deleting anything.
         """
         parsed = parse_chunk_filename(filename)
         if parsed is None:
+            return None
+        if not self._accept_author(f"'{filename}'", author_id, trusted_ids):
             return None
 
         archive_name, part_idx = parsed
@@ -364,9 +452,16 @@ class ArchiveTrackerStore:
         expected_info = entry.expected_chunks.get(part_key, {})
         expected_size = expected_info.get("size")
         expected_hash = expected_info.get("sha256")
-        status = "VERIFIED"
-        if expected_size is not None and int(expected_size) != int(size):
+        if expected_size is None:
+            status = "UNVERIFIED"  # nothing to compare with yet; the manifest upgrades it
+        elif int(expected_size) != int(size):
             status = "SIZE_MISMATCH"
+        else:
+            status = "VERIFIED"
+        # A hash computed from the real bytes stays valid for the same message only.
+        proven_hash = None
+        if existing and str(existing.get("message_id")) == str(message_id):
+            proven_hash = existing.get("sha256")
 
         chunk = IndexChunk(
             index=part_idx,
@@ -377,7 +472,8 @@ class ArchiveTrackerStore:
             guild_id=str(guild_id),
             message_url=msg_url,
             attachment_url=attachment_url,
-            sha256=expected_hash,
+            sha256=proven_hash,
+            expected_sha256=expected_hash,
             uploaded_at=uploaded_at or utc_now_iso(),
             duplicate_message_urls=duplicates,
             status=status,
@@ -387,6 +483,17 @@ class ArchiveTrackerStore:
         entry.updated_at = utc_now_iso()
         self.save()
         return entry, chunk
+
+    def record_proven_hashes(self, archive_name: str, hashes: dict[int, str]) -> None:
+        """Store hashes computed from the bytes on Discord (``remote_proof.prove_remote_copy``)."""
+        entry = self.get_archive(archive_name)
+        if entry is None:
+            return
+        for idx, digest in hashes.items():
+            rec = entry.recorded_chunks.get(str(idx))
+            if rec is not None:
+                rec["sha256"] = digest
+        self.save()
 
     def remove_message_chunks(self, message_id: str) -> list[str]:
         """Remove any recorded chunks pointing to a deleted Discord message ID."""
@@ -436,6 +543,7 @@ class ArchiveTrackerStore:
             if entry.channel_id == target_id:
                 entry.channel_id = ""
                 entry.status_message_id = None
+                entry.manifest_on_discord = False
                 changed = True
             if to_delete:
                 for k in to_delete:

@@ -18,7 +18,8 @@ Disbott packages large files and folders into AES-256 encrypted **7-Zip** split 
   - Bot token and tracker state encrypted with **Windows DPAPI plus a key unwrapped by the app password**, so another program running as you cannot read them while Disbott is locked. Retrieval state uses plain DPAPI.
   - Private files (`config.json`, `auth.json`, `bot_data/`, the Playwright profile) get an **owner-only ACL** when they are created.
   - **Trusted uploaders**: only files posted by your own Discord account count as uploaded, so another forum member cannot fake an upload and get your only local copy deleted.
-  - **Private Title Mode** (on by default) hides source names in Forum post titles and archive filenames, plus path-stripped `.staging.json` manifests.
+  - **Private Title Mode** (on by default for new installs) hides source names in Forum post titles and archive filenames, and the exact source size.
+  - The **source SHA-256 is never posted on Discord**: a hash of a well-known file would prove what the backup contains. It stays in the Bitwarden notes and in the local `.staging.json`, and a restore reads it from Bitwarden. Posts made by older versions still contain it, so delete and re-upload those backups if that matters to you. Do not post files from the staging folder by hand: the `.staging.json` there is the private copy.
   - Secrets passed strictly via `stdin` or transient subprocess `env` (never CLI arguments) and scrubbed from `logs/`.
   - The desktop window runs under a strict Content Security Policy and cannot navigate away from the local UI.
 
@@ -95,7 +96,7 @@ Double-click `Launch_Disbott.bat` or run:
 ```
 
 The app opens in a native window (pywebview + Edge WebView2, built into Windows 10/11) with four pages:
-1. **Backup** — Pick a file or folder, then Encrypt & stage → Upload to Discord → Verify & clean up.
+1. **Backup** — Pick a file or folder, then Encrypt & stage → Upload to Discord → Verify & clean up. The last step downloads every chunk from Discord and compares its SHA-256 with your local files before it removes them, so it takes about as long as a restore. Nothing is deleted until you start it.
 2. **Restore** — Pick a tracked backup (or import `<archive>.index.json`) and download, verify and decrypt it.
 3. **Archives** — Every backup the tracker bot has seen; Scan Discord rebuilds the list on a new PC.
 4. **Settings** — Bot token, Forum channel link, chunk size, Bitwarden item naming, auto-lock, and pre-flight checks.
@@ -107,7 +108,8 @@ If pywebview or the built UI (`disbott/web/dist`) is missing, `run_gui.py` shows
 
 - **App password.** Set on first start. It unlocks the stored bot token and tracker state. If `auth.json`
   is deleted while a token or tracker state is still stored, the lock screen will not let you set a new
-  password until you choose **Reset stored secrets**: this wipes the token and tracker state (run **Scan
+  password until you choose **Reset stored secrets**: this wipes the token, tracker state, private titles and
+  the Discord sign-in of the upload browser (run **Scan
   Discord** afterwards to rebuild the tracker, and enter the token again).
 - **Trusted uploader IDs** (Settings → Discord). Discord user IDs whose uploads count. If empty, the owner
   of the bot application is trusted (**Use bot owner** shows who that is). Uploads from anyone else are
@@ -117,7 +119,12 @@ If pywebview or the built UI (`disbott/web/dist`) is missing, `run_gui.py` shows
 - **7-Zip / Bitwarden CLI paths** (Settings → Tools, Advanced mode). Changing them asks for the app
   password, and the program must be in a standard install folder (Program Files,
   `%LOCALAPPDATA%\Programs`, WinGet, npm, Chocolatey, Scoop) or in Disbott's own `tools\` folder. A path
-  outside those folders in `config.json` is ignored.
+  outside those folders in `config.json` is ignored. The signature is checked before the program runs:
+  a broken signature is always refused, and an unsigned program outside Program Files (npm's `bw.cmd`,
+  Scoop, `tools\`) runs only after you approve that exact file there or with
+  `disbott config --approve-program bitwarden`. For `bw.cmd` this covers the script, not the Node files
+  it starts; `winget install Bitwarden.CLI` gives you the signed program. The official 7-Zip is not
+  signed, so Settings always shows a note about it.
 - **Developer tools** in the window are off. They only turn on with `run_gui.py --debug` **and** the
   environment variable `DISBOTT_WEB_DEBUG=1`, because DevTools can call every bridge function.
 
@@ -158,7 +165,7 @@ npm run build   # rebuild disbott/web/dist for the desktop app
 # 5. Run the passive Tracker Bot (in a separate terminal or via GUI)
 .\.venv\Scripts\python.exe run_bot.py
 
-# 6. Inspect exported index & clean local staging once 100% verified
+# 6. Inspect exported index; download and hash every chunk, then clean local staging
 .\.venv\Scripts\python.exe -m disbott inspect "$env:LOCALAPPDATA\Disbott\bot_data\indexes\MyBackup.index.json" --clean-staging
 
 # 7. Retrieve, verify SHA-256, and decrypt back to disk

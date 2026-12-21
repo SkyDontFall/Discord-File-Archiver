@@ -15,7 +15,7 @@ Secrets (bot token, BW_SESSION, app password) are accepted from the page but nev
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import functools
 import itertools
@@ -32,8 +32,8 @@ import traceback
 from typing import Any, Callable, Protocol
 import webbrowser
 
-from . import clipboard, vault
-from .auth import AppAuthManager, reset_stored_secrets, stored_secrets_exist
+from . import clipboard, signatures, vault
+from .auth import AppAuthManager, bind_file_to_vault, reset_stored_secrets, stored_secrets_exist
 from .bitwarden import BITWARDEN_FORMAT_PLACEHOLDERS, BitwardenClient, format_bitwarden_item_name
 from .bot.runner import BotRunner
 from .bot.tracker import ArchiveTrackerStore, _normalize_archive_key
@@ -47,7 +47,7 @@ from .discord_api import (
     validate_discord_permalink_url,
 )
 from .dpapi import VaultLockedError
-from .exceptions import DisbottError, OperationCancelledError
+from .exceptions import DisbottError, DiscordNotFoundError, OperationCancelledError
 from .guides import BOT_SETUP_GUIDE, CONSOLE_PASTE_GUIDE, DISCORD_DEV_PORTAL_URL
 from .hashing import compute_directory_size
 from .logging_utils import configure_logging, scrub_text
@@ -77,6 +77,7 @@ Result = dict[str, Any]
 _LOG = logging.getLogger("disbott.web_api")
 _SECURITY_TICK_S = 5.0
 _CLIPBOARD_CLEAR_S = 60.0
+_MAX_PURGE_THREAD_MESSAGES = 5000
 
 
 class Dialogs(Protocol):
@@ -219,6 +220,9 @@ class DisbottWebApi:
         self._upload_thread: threading.Thread | None = None
         self._stage_cancel: threading.Event | None = None
         self._stage_thread: threading.Thread | None = None
+        self._verify_progress = 0.0
+        self._verify_cancel: threading.Event | None = None
+        self._verify_thread: threading.Thread | None = None
 
         # Restore
         self._index: IndexManifest | None = None
@@ -353,7 +357,7 @@ class DisbottWebApi:
     def _health_state(self) -> dict[str, Any]:
         bot_state = {"RUNNING": "online", "STARTING": "starting", "STOPPING": "stopping"}.get(self._bot.state, "offline")
         if self._config.resolve_bitwarden() is None:
-            bw = "missing"
+            bw = self._why_unusable(signatures.BITWARDEN)
         else:
             bw = "unlocked" if self._bw_active() else "locked"
         cid = self._config.discord_channel_id
@@ -361,10 +365,26 @@ class DisbottWebApi:
             "bot": bot_state,
             "botError": self._bot.last_error,
             "bitwarden": bw,
-            "sevenZip": "ok" if self._config.resolve_sevenzip() is not None else "missing",
+            "sevenZip": (
+                "ok" if self._config.resolve_sevenzip() is not None else self._why_unusable(signatures.SEVENZIP)
+            ),
             "forum": (f"#{self._forum_name}" if self._forum_name else f"Forum {cid}") if cid else None,
             "uploadPort": self._upload_port(),
             "uploading": self._server is not None or self._browser.is_running,
+        }
+
+    def _why_unusable(self, kind: str) -> str:
+        trust = self._config.check_program(kind, cached=True)
+        return "blocked" if trust is not None and not trust.allowed else "missing"
+
+    def _program_state(self, prefix: str, kind: str) -> dict[str, Any]:
+        trust = self._config.check_program(kind, cached=True)
+        return {
+            f"resolved{prefix[0].upper()}{prefix[1:]}": str(trust.path) if trust else "",
+            # Shown for as long as it applies: an unsigned program is a standing risk (audit M2).
+            f"{prefix}Note": trust.note if trust else "",
+            f"{prefix}Blocked": bool(trust and not trust.allowed),
+            f"{prefix}NeedsApproval": bool(trust and trust.needs_approval),
         }
 
     def _upload_port(self) -> int | None:
@@ -396,8 +416,8 @@ class DisbottWebApi:
             "privateTitleDefault": c.private_title_mode,
             "sevenZipPath": c.sevenzip_path,
             "bitwardenPath": c.bw_path,
-            "resolvedSevenZip": str(c.resolve_sevenzip() or ""),
-            "resolvedBitwarden": str(c.resolve_bitwarden() or ""),
+            **self._program_state("sevenZip", signatures.SEVENZIP),
+            **self._program_state("bitwarden", signatures.BITWARDEN),
             # A configured path outside the standard install folders is ignored (audit M2).
             "sevenZipPathTrusted": (not c.sevenzip_path) or is_trusted_program_location(Path(c.sevenzip_path), c.base_dir),
             "bitwardenPathTrusted": (not c.bw_path) or is_trusted_program_location(Path(c.bw_path), c.base_dir),
@@ -409,27 +429,8 @@ class DisbottWebApi:
         pending: list[dict[str, Any]] = []
         if self._step == "source" and not self._busy:
             try:
-                store = self._tracker_store()
-                staging_root = self._config.resolved_staging_dir()
-                for m, p in discover_staging_manifests(staging_root):
-                    if store is not None:
-                        index = store.build_index_manifest(m.archive_name)
-                        if (
-                            index is not None
-                            and index.verified_complete
-                            and (
-                                not m.bitwarden_item_id
-                                or not index.bitwarden_item_id
-                                or index.bitwarden_item_id == m.bitwarden_item_id
-                            )
-                        ):
-                            try:
-                                cleanup_verified_staging(
-                                    index, staging_root, trusted_ids=self._trusted_ids(allow_network=False)
-                                )
-                                continue
-                            except Exception:
-                                pass
+                # Drawing the page never deletes anything: only verify_and_clean() does (audit H1).
+                for m, p in discover_staging_manifests(self._config.resolved_staging_dir()):
                     pending.append(
                         {
                             "path": str(p),
@@ -475,7 +476,7 @@ class DisbottWebApi:
             "parentFolder": str(self._parent_folder) if self._parent_folder else None,
             "subfolders": subfolders,
             "sourceKind": source_kind,
-            "sourceSizeBytes": self._source_size or (m.original_size if m else 0),
+            "sourceSizeBytes": self._source_size or (m.original_size if m else 0) or 0,
             "archiveName": self._archive_name,
             "privateTitle": self._private_title,
             "autoUpload": self._auto_upload,
@@ -486,6 +487,9 @@ class DisbottWebApi:
             "stageProgress": self._stage_progress,
             "stageLabel": self._stage_label,
             "uploadProgress": self._upload_progress,
+            "verifying": self._verify_cancel is not None,
+            "cancellingVerify": self._verify_cancel is not None and self._verify_cancel.is_set(),
+            "verifyProgress": self._verify_progress,
             "chunkSizeMb": self._config.chunk_size_mb,
             "chunks": [
                 {"name": c.name, "sizeBytes": c.size, "sha256": c.sha256, "state": c.state, "progress": c.progress}
@@ -682,15 +686,16 @@ class DisbottWebApi:
                 self._log("Bound the stored bot token to your app password.", detail="config.json re-encrypted.")
         except Exception as exc:
             _LOG.warning("Could not re-encrypt config.json: %s", scrub_text(str(exc)))
-        state_file = self._config.resolved_bot_data_dir() / "tracker_state.json"
-        if state_file.is_file() and not self._bot.is_active:
+        data_dir = self._config.resolved_bot_data_dir()
+        files = [data_dir / "private_titles.json", *self._config.resolved_restore_dir().glob("*/*.retrieval_state.json")]
+        if not self._bot.is_active:  # the running bot rewrites its own file, already sealed
+            files.insert(0, data_dir / "tracker_state.json")
+        for path in files:
             try:
-                raw = json.loads(state_file.read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and raw.get("protected") != "dpapi+k1" and sys.platform == "win32":
-                    ArchiveTrackerStore(state_file).save()
-                    self._log("Bound the tracker state to your app password.", detail="tracker_state.json re-encrypted.")
+                if bind_file_to_vault(path):
+                    self._log(f"Bound {path.name} to your app password.")
             except Exception as exc:
-                _LOG.warning("Could not re-encrypt tracker_state.json: %s", scrub_text(str(exc)))
+                _LOG.warning("Could not re-encrypt %s: %s", path.name, scrub_text(str(exc)))
 
     def _complete_unlock(self) -> None:
         self._config = AppConfig.load(self._base_dir, on_warning=lambda w: self._log(w, level="warn"))
@@ -788,7 +793,11 @@ class DisbottWebApi:
 
     def _cancel_jobs_for_shutdown(self, timeout: float = 15.0) -> None:
         """Cancel staging/restore on window close so 7z.exe is killed (not orphaned) and staging rolls back."""
-        jobs = [(self._stage_cancel, self._stage_thread), (self._restore_cancel, self._restore_thread)]
+        jobs = [
+            (self._stage_cancel, self._stage_thread),
+            (self._restore_cancel, self._restore_thread),
+            (self._verify_cancel, self._verify_thread),
+        ]
         for ev, _t in jobs:
             if ev is not None:
                 ev.set()
@@ -816,7 +825,7 @@ class DisbottWebApi:
     # ================================================================== Bitwarden
     def _bw_client(self) -> BitwardenClient:
         if self._bw is None:
-            self._bw = BitwardenClient(self._config.resolve_bitwarden())
+            self._bw = BitwardenClient(self._config.require_bitwarden(), verify=functools.partial(self._config.ensure_program_allowed, "bitwarden"))
         return self._bw
 
     def _bw_ready(self) -> Result | None:
@@ -1022,11 +1031,7 @@ class DisbottWebApi:
         if self._skip_uploaded:
             store = self._tracker_store()
             entry = store.get_archive(manifest.archive_name) if store is not None else None
-            if entry is not None and (
-                not manifest.bitwarden_item_id
-                or not entry.bitwarden_item_id
-                or manifest.bitwarden_item_id == entry.bitwarden_item_id
-            ):
+            if entry is not None and ArchiveTrackerStore.is_same_backup(entry, manifest):
                 confirmed = {
                     str(rec["filename"])
                     for rec in entry.recorded_chunks.values()
@@ -1184,6 +1189,8 @@ class DisbottWebApi:
     def start_upload(self, *, skip_uploaded: bool | None = None) -> Result:
         if self._server is not None or self._browser.is_running:
             return _fail("An upload is already running.")
+        if self._verify_cancel is not None:
+            return _fail("Wait for the content check to finish, or cancel it first.")
         if self._manifest is None or self._manifest_path is None or not self._manifest_path.is_file():
             return _fail("Nothing is staged. Encrypt a file or folder first.")
         target_url = self._config.resolved_discord_url()
@@ -1195,6 +1202,12 @@ class DisbottWebApi:
             return _fail(bot_err, needs="settings")
         manifest, manifest_path = self._manifest, self._manifest_path
         effective_skip = self._skip_uploaded if skip_uploaded is None else bool(skip_uploaded)
+        # The manifest staged on this PC decides what the chunks must look like, not one from Discord.
+        if self._with_store(lambda st: st.register_local_manifest(manifest)) == "conflict":
+            return _fail(
+                f"A different backup named '{manifest.archive_name}' was already uploaded. "
+                "Encrypt the source again so it gets a unique archive name, then upload that."
+            )
 
         def on_progress(pct: float) -> None:
             self._upload_progress = pct
@@ -1322,9 +1335,11 @@ class DisbottWebApi:
             if err:
                 self._toast("error", "Upload did not finish", err)
             elif all_sent:
-                cleaned = self._try_auto_verify_and_clean()
-                if not cleaned:
-                    self._toast("success", "Upload complete", "Every chunk was posted. Verify to clean up local files.")
+                self._toast(
+                    "success",
+                    "Upload complete",
+                    "Every chunk was posted. Verify the content on Discord to remove the local files.",
+                )
             self._push("backup", "health", "archives")
 
         self._upload_thread = self._thread(work, "disbott-upload")
@@ -1364,54 +1379,107 @@ class DisbottWebApi:
         self._push("backup", "health")
         return self.start_upload(skip_uploaded=False)
 
-    def _try_auto_verify_and_clean(self) -> bool:
-        """Verify against tracker and delete local staging if all chunks are already confirmed."""
-        m = self._manifest
-        if m is None:
-            return False
-        store = self._tracker_store()
-        index = store.build_index_manifest(m.archive_name) if store else None
-        if index is None:
-            return False
-        try:
-            removed = cleanup_verified_staging(
-                index, self._config.resolved_staging_dir(), trusted_ids=self._trusted_ids()
-            )
-        except DisbottError as exc:
-            self._log(
-                "Kept the local staging files: " + scrub_text(exc.message),
-                level="warn",
-                source="stage",
-            )
-            return False
-        self._log(
-            f"Verified all chunks on Discord and removed {removed.name}.",
-            level="success",
-            source="stage",
-            detail=f"Removed {removed}",
-        )
-        self._toast("success", "Backup finished", f"{m.original_name} is safely on Discord.")
-        self._reset_backup()
-        return True
-
     @_requires_unlock
     def verify_and_clean(self) -> Result:
-        """Check every chunk against the tracker, then delete the local staging folder."""
+        """Prove every chunk on Discord matches the local files, then delete the staging folder.
+
+        This downloads the whole backup to hash it (audit H1), so it runs in the background, can be
+        cancelled, and only ever starts when the user asks for it.
+        """
         m = self._manifest
         if m is None:
             return _fail("Nothing is staged.")
+        if self._busy:
+            return _fail("Wait for the current step to finish first.")
+        if not self._config.discord_bot_token or not self._config.discord_channel_id:
+            return _fail("Add your forum link and bot token in Settings first.", needs="settings")
         store = self._tracker_store()
         index = store.build_index_manifest(m.archive_name) if store else None
         if index is None:
             return _fail(
                 "The tracker bot hasn't recorded this archive yet. Start the bot (or run Scan Discord) and try again."
             )
-        removed = cleanup_verified_staging(index, self._config.resolved_staging_dir(), trusted_ids=self._trusted_ids())
-        self._log(f"Verified all chunks on Discord and removed {removed.name}.", level="success", source="stage", detail=f"Removed {removed}")
-        self._toast("success", "Backup finished", f"{m.original_name} is safely on Discord.")
-        self._reset_backup()
-        self._push("backup", "archives")
+        discord = DiscordRestClient(self._config.discord_bot_token)
+        forum_id = self._config.discord_channel_id
+        staging_root = self._config.resolved_staging_dir()
+        # The check can outlast the idle lock, which forgets the vault key and stops the bot. Keep the
+        # key so the result can still be saved, sealed as before.
+        vault_key = vault.current_key()
+        cancel_event = threading.Event()
+        self._verify_cancel = cancel_event
+        self._verify_progress = 0.0
+        self._busy = True
+        self._log(
+            f"Downloading {m.total_chunks} chunk(s) from Discord to compare them with the local files…",
+            source="stage",
+        )
+        self._push("backup")
+
+        def on_progress(pct: float) -> None:
+            if pct - self._verify_progress >= 0.5 or pct >= 100.0:
+                self._verify_progress = pct
+                self._push("backup")
+
+        def on_proven(hashes: dict[int, str]) -> None:
+            try:
+                self._with_store(lambda st: st.record_proven_hashes(m.archive_name, hashes), vault_key=vault_key)
+            except Exception as exc:  # bookkeeping only: the proof itself already succeeded
+                self._log(f"Could not save the verified hashes: {scrub_text(str(exc))}", level="warning", source="stage")
+
+        def work() -> None:
+            removed: Path | None = None
+            try:
+                removed = cleanup_verified_staging(
+                    index,
+                    staging_root,
+                    trusted_ids=self._trusted_ids(),
+                    discord=discord,
+                    forum_id=forum_id,
+                    status_cb=lambda msg: self._log(msg, source="stage"),
+                    progress_cb=on_progress,
+                    cancel_event=cancel_event,
+                    on_proven=on_proven,
+                )
+            except OperationCancelledError:
+                self._log("Verification cancelled. The local files were kept.", level="warn", source="stage")
+                self._toast("info", "Verification cancelled", "The local files were kept.")
+            finally:
+                with self._lock:
+                    self._busy = False
+                    self._verify_cancel = None
+                    self._verify_progress = 0.0
+                    if removed is not None and self._manifest is m:
+                        self._reset_backup()
+                self._push("backup", "archives")
+            if removed is not None:
+                self._log(
+                    f"Every chunk on Discord matches; removed {removed.name}.",
+                    level="success",
+                    source="stage",
+                    detail=f"Removed {removed}",
+                )
+                self._toast("success", "Backup finished", f"{m.original_name} is safely on Discord.")
+
+        self._verify_thread = self._thread(work, "disbott-verify")
         return _ok()
+
+    @_requires_unlock
+    def cancel_verify(self) -> Result:
+        """Stop the running content check; the local files stay."""
+        ev = self._verify_cancel
+        if ev is None:
+            return _fail("No verification is running.")
+        ev.set()
+        self._push("backup")
+        return _ok()
+
+    def _with_store(self, fn: Callable[[ArchiveTrackerStore], Any], *, vault_key: bytes | None = None) -> Any:
+        """Run ``fn`` on the tracker store: through the bot when it runs (single writer), else directly."""
+        via_bot, result = self._bot.call_with_store(fn)
+        if via_bot:
+            return result
+        state_file = self._config.resolved_bot_data_dir() / "tracker_state.json"
+        return fn(ArchiveTrackerStore(state_file, vault_key=vault_key))
 
     @_requires_unlock
     def open_staging_folder(self) -> Result:
@@ -1695,8 +1763,9 @@ class DisbottWebApi:
         The message and thread IDs come from tracker state, which other forum members could once
         influence (audit H1), so every target is re-checked on Discord before deleting (audit N2):
         a message is deleted only if a trusted uploader posted it, it still holds the recorded file,
-        and it sits in a thread of the configured forum; the thread only if it belongs to that forum
-        and a trusted uploader started it. The page is asked to confirm with the real counts.
+        and it sits in a thread of the configured forum; the thread only if it belongs to that forum,
+        a trusted uploader started it and nobody else (apart from this bot) has posted in it. A network
+        error stops the whole purge. The page is asked to confirm with the real counts.
         """
         self._drop_scan_reconcile(name)
         token = self._config.discord_bot_token
@@ -1730,7 +1799,7 @@ class DisbottWebApi:
                     try:
                         ch = dc.verify_channel_access(cid)
                         thread_ok[cid] = cid != forum_id and str(ch.get("parent_id") or "") == forum_id
-                    except Exception:
+                    except DiscordNotFoundError:
                         thread_ok[cid] = False
                 return thread_ok[cid]
 
@@ -1746,8 +1815,8 @@ class DisbottWebApi:
                     continue
                 try:
                     msg = dc.get_message(cid, mid)
-                except Exception:
-                    continue  # already gone (or unreadable): nothing to delete
+                except DiscordNotFoundError:
+                    continue  # already gone: nothing to delete
                 author = rest_message_author_id(msg)
                 names = {_normalize_archive_key(str(a.get("filename", ""))) for a in msg.get("attachments", [])}
                 if author not in trusted or _normalize_archive_key(str(rec.get("filename", ""))) not in names:
@@ -1760,16 +1829,18 @@ class DisbottWebApi:
                 try:
                     th = dc.verify_channel_access(thread_id)
                     delete_thread = (
-                        str(th.get("parent_id") or "") == forum_id and str(th.get("owner_id") or "") in trusted
+                        str(th.get("parent_id") or "") == forum_id
+                        and str(th.get("owner_id") or "") in trusted
+                        and self._only_ours(dc, thread_id, trusted)
                     )
                     if not delete_thread:
                         skipped += 1
-                except Exception:
+                except DiscordNotFoundError:
                     delete_thread = False
 
             summary = f"{len(to_delete)} file message(s)" + (" and the forum post" if delete_thread else "")
             if skipped:
-                summary += f". {skipped} item(s) will be left alone (not posted by a trusted uploader, or outside your forum)"
+                summary += f". {skipped} item(s) will be left alone (other people's posts, or outside your forum)"
             if not self._ask(
                 "Delete this backup from Discord?",
                 f"This deletes {summary}, then removes '{name}' from Disbott's tracker. This cannot be undone.",
@@ -1779,20 +1850,27 @@ class DisbottWebApi:
                 self._log(f"Cancelled deleting '{name}' from Discord.", source="bot")
                 return
 
-            deleted_msgs = 0
+            deleted_msgs = failed = 0
             for cid, mid in to_delete:
                 try:
                     if dc.delete_message(cid, mid):
                         deleted_msgs += 1
                 except Exception as exc:
+                    failed += 1
                     self._log(f"Could not delete message {mid} in {cid}: {scrub_text(str(exc))}", level="warning", source="bot")
 
             deleted_thread = False
-            if delete_thread:
+            if delete_thread and not failed:
                 try:
                     deleted_thread = dc.delete_channel_or_thread(thread_id)
                 except Exception as exc:
+                    failed += 1
                     self._log(f"Could not delete thread {thread_id}: {scrub_text(str(exc))}", level="warning", source="bot")
+
+            if failed:
+                # Keep the entry: it is the only record of where the remaining files are.
+                self._toast("error", "Backup not fully deleted", f"{failed} item(s) could not be deleted. Try again.")
+                return
 
             via_bot, _ = self._bot.call_with_store(lambda st: st.delete_archive(name))
             if not via_bot:
@@ -1811,6 +1889,17 @@ class DisbottWebApi:
 
         self._thread(work, "disbott-purge-archive")
         return _ok()
+
+    @staticmethod
+    def _only_ours(dc: DiscordRestClient, thread_id: str, trusted: frozenset[str]) -> bool:
+        """True when every message in the thread is from a trusted uploader or this bot."""
+        bot_id = str(dc.get_bot_user().get("id") or "")
+        seen = 0
+        for msg in dc.iter_channel_messages(thread_id, max_messages=_MAX_PURGE_THREAD_MESSAGES):
+            seen += 1
+            if str((msg.get("author") or {}).get("id") or "") != bot_id and rest_message_author_id(msg) not in trusted:
+                return False
+        return seen < _MAX_PURGE_THREAD_MESSAGES  # too long to check completely: leave it alone
 
     @_requires_unlock
     def open_thread(self, name: str) -> Result:
@@ -2052,8 +2141,13 @@ class DisbottWebApi:
         return _fail(" ".join(errors)) if errors else _ok()
 
     @_requires_unlock
-    def set_program_path(self, kind: str, path: str, password: str) -> Result:
-        """Change the 7-Zip or Bitwarden CLI path after re-checking the app password (audit M2)."""
+    def set_program_path(self, kind: str, path: str, password: str, approve: bool = False) -> Result:
+        """Change the 7-Zip or Bitwarden CLI path after re-checking the app password (audit M2).
+
+        A program that is not signed by its publisher is refused with ``needsApproval`` unless
+        ``approve`` is set, which allows exactly this file. An empty path means automatic detection;
+        with ``approve`` it approves the program found that way.
+        """
         try:
             attr = {"sevenZipPath": "sevenzip_path", "bitwardenPath": "bw_path"}.get(str(kind))
             if attr is None:
@@ -2072,6 +2166,17 @@ class DisbottWebApi:
                         "%LOCALAPPDATA%\\Programs, WinGet, npm, or Disbott's tools folder). "
                         "Install it there, or copy it into Disbott's tools folder."
                     )
+            program = signatures.SEVENZIP if attr == "sevenzip_path" else signatures.BITWARDEN
+            target = Path(cleaned) if cleaned else None
+            if target is None and approve:
+                target = replace(self._config, **{attr: ""}).find_program(program)
+            if target is not None:
+                trust = signatures.check_program(program, target, approvals=self._config.approved_programs())
+                if trust.needs_approval and approve is True:
+                    self._config.approve_program(program, target)
+                    self._log(f"Approved {target} although it is not signed by its publisher.", level="warn")
+                elif not trust.allowed:
+                    return _fail(trust.note, needsApproval=trust.needs_approval)
             setattr(self._config, attr, cleaned)
             if attr == "bw_path":
                 self._bw = None

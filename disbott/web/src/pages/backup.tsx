@@ -36,7 +36,7 @@ const steps: { id: PipelineStep; label: string; detail: string }[] = [
   { id: "source", label: "Choose", detail: "File or folder" },
   { id: "stage", label: "Encrypt", detail: "7-Zip + Bitwarden" },
   { id: "upload", label: "Upload", detail: "Discord forum post" },
-  { id: "verify", label: "Verify", detail: "Bot confirms chunks" },
+  { id: "verify", label: "Verify", detail: "Content check on Discord" },
 ]
 
 export function BackupPage() {
@@ -321,13 +321,27 @@ function SourceCard() {
             ))}
           {backup.step === "verify" && (
             <>
-              <Button size="lg" onClick={() => void run("verify_and_clean")}>
-                <ShieldCheckIcon /> Verify & clean up
-              </Button>
-              <Button size="lg" variant="ghost" onClick={() => void run("reset_backup")} title="Start a new backup">
-                <XIcon /> Start over
-              </Button>
+              {!backup.verifying && (
+                <>
+                  <Button
+                    size="lg"
+                    disabled={backup.busy}
+                    onClick={() => void run("verify_and_clean")}
+                    title="Downloads every chunk from Discord, compares it with your files, then removes the local staging files"
+                  >
+                    <ShieldCheckIcon /> Verify & clean up
+                  </Button>
+                  <Button size="lg" variant="ghost" onClick={() => void run("reset_backup")} title="Start a new backup and keep the local files">
+                    <XIcon /> Start over
+                  </Button>
+                </>
+              )}
             </>
+          )}
+          {backup.verifying && (
+            <Button size="lg" variant="destructive" disabled={backup.cancellingVerify} onClick={() => void run("cancel_verify")} title="Stop checking; the local files are kept">
+              <SquareIcon /> {backup.cancellingVerify ? "Cancelling…" : "Cancel check"}
+            </Button>
           )}
           {backup.step !== "source" && (
             <Button size="lg" variant="ghost" onClick={() => void run("open_staging_folder")}>
@@ -341,6 +355,11 @@ function SourceCard() {
           )}
           {backup.step === "source" && backup.sourcePath && health.bitwarden === "locked" && (
             <span className="text-xs text-warning">You'll be asked to unlock Bitwarden.</span>
+          )}
+          {backup.step === "verify" && !backup.verifying && (
+            <span className="text-xs text-muted-foreground">
+              Downloads {formatBytes(backup.chunks.reduce((sum, c) => sum + c.sizeBytes, 0))} to compare every byte before the local files are removed.
+            </span>
           )}
           {backup.step === "verify" && health.bot !== "online" && (
             <span className="text-xs text-warning">Start the tracker bot so it can confirm the chunks.</span>
@@ -373,7 +392,8 @@ function ChunksCard() {
       </CardHeader>
       <CardContent className="flex flex-1 flex-col gap-4">
         {staging && <OverallBar label={backup.stageLabel || "Staging"} value={backup.stageProgress} />}
-        {!staging && total > 0 && backup.step !== "source" && (backup.busy || backup.uploadProgress > 0) && <OverallBar label={backup.busy ? "Uploading" : "Uploaded"} value={backup.uploadProgress} />}
+        {backup.verifying && <OverallBar label="Checking content on Discord" value={backup.verifyProgress ?? 0} />}
+        {!staging && !backup.verifying && total > 0 && backup.step !== "source" && (backup.busy || backup.uploadProgress > 0) && <OverallBar label={backup.busy ? "Uploading" : "Uploaded"} value={backup.uploadProgress} />}
         {total === 0 ? (
           !staging && (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border py-12 text-center">

@@ -17,6 +17,8 @@ from disbott.uploader import (
     resolve_staging_manifest,
 )
 
+TRUSTED_ID = "555000000000000001"
+
 _NODE = shutil.which("node")
 _JS_HARNESS = Path(__file__).parent / "test_uploader_js_dom.mjs"
 
@@ -92,6 +94,8 @@ def test_local_upload_server_manifest_skip_uploaded_and_bot_confirm(tmp_path: Pa
         channel_id="2",
         guild_id="1",
         attachment_url="https://cdn.example/1",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
 
     events: list[str] = []
@@ -277,6 +281,8 @@ def test_local_upload_server_byte_weighted_and_live_file_progress(tmp_path: Path
         channel_id="2",
         guild_id="1",
         attachment_url="https://cdn.example/1",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
 
     overall: list[float] = []
@@ -404,6 +410,8 @@ def test_local_upload_server_range_and_normalized_manifest_skip(tmp_path: Path) 
         channel_id="222",
         guild_id="111",
         attachment_url="https://cdn.example/1",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
 
     server = LocalUploadServer(
@@ -534,6 +542,8 @@ def test_local_upload_server_range_and_normalized_manifest_skip(tmp_path: Path) 
         channel_id="222",
         guild_id="111",
         attachment_url="https://cdn.example/1",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
 
     server = LocalUploadServer(
@@ -593,6 +603,8 @@ def test_js_paste_script_waits_for_resumed_thread_composer_in_split_view(tmp_pat
         channel_id="2",
         guild_id="1",
         attachment_url="https://cdn.example/1",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
 
     server = LocalUploadServer(manifest, manifest_path, bot_data_dir=bot_data, skip_uploaded=True)

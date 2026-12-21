@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import threading
 from typing import Any
 
@@ -115,10 +117,12 @@ class _MockDiscordHandler(BaseHTTPRequestHandler):
             body = json.dumps(
                 {
                     "id": msg_id,
+                    "author": {"id": TRUSTED_ID},
                     "attachments": [
                         {
                             "id": f"att-{msg_id}",
                             "filename": filename,
+                            "size": len(self.chunks_by_name[filename]),
                             "url": f"{self.base_url}/cdn/{filename}",
                         }
                     ],
@@ -214,6 +218,7 @@ def test_full_staging_bot_tracking_and_retrieval_roundtrip(
             guild_id="111",
             attachment_url="https://expired.cdn.invalid/old",  # Intentionally stale!
             author_id=TRUSTED_ID,
+            trusted_ids={TRUSTED_ID},
         )
 
     index_path = store.export_index_file("ImportantBackup", cfg.resolved_bot_data_dir() / "indexes")
@@ -257,13 +262,31 @@ def test_full_staging_bot_tracking_and_retrieval_roundtrip(
         restored_file = extracted_dir / "important_dataset.bin"
         assert restored_file.read_bytes() == raw_payload
 
+        # The copy of the index on Discord has no source hash; the Bitwarden notes still catch bad content.
+        public_index = tmp_path / "from_discord.index.json"
+        public_index.write_bytes(loaded_idx.public_bytes())
+        assert IndexManifest.load(public_index).original_sha256 is None
+        notes = bw.items["bw-1"]["notes"]
+        bw.items["bw-1"]["notes"] = notes.replace(str(staging_manifest.original_sha256), "0" * 64)
+        with pytest.raises(DisbottError) as mismatch:
+            retrieve_and_restore(
+                public_index, cfg, output_dir=tmp_path / "again",
+                bw_client=bw, sz_client=sz, discord_client=dc,  # type: ignore[arg-type]
+            )
+        assert mismatch.value.code == "ERR_RESTORED_HASH_MISMATCH"
+        bw.items["bw-1"]["notes"] = notes
+
         # Test staging cleanup gate: refuses if incomplete, succeeds when complete
         bad_idx = IndexManifest.load(index_path)
         bad_idx.verified_complete = False
         with pytest.raises(DisbottError):
-            cleanup_verified_staging(bad_idx, cfg.resolved_staging_dir(), trusted_ids={TRUSTED_ID})
+            cleanup_verified_staging(
+                bad_idx, cfg.resolved_staging_dir(), trusted_ids={TRUSTED_ID}, discord=dc, forum_id="222"
+            )
 
-        removed = cleanup_verified_staging(loaded_idx, cfg.resolved_staging_dir(), trusted_ids={TRUSTED_ID})
+        removed = cleanup_verified_staging(
+            loaded_idx, cfg.resolved_staging_dir(), trusted_ids={TRUSTED_ID}, discord=dc, forum_id="222"
+        )
         assert not removed.exists()
     finally:
         server.shutdown()
@@ -385,7 +408,7 @@ def test_private_title_mode_obfuscates_discord_filenames_and_manifest(tmp_path: 
     assert "HighlySensitiveTaxReturn2026.txt" in bw.items["bw-1"]["notes"]
 
 
-def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: Path) -> None:
+def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: Path, fake_discord: Any) -> None:
     staging_root = tmp_path / "staging"
     archive_name = "Pentum_-_Smaller_FIles_(Excluding_EnvAssets_and_faction_folders)"
     archive_filename = f"{archive_name}.7z"
@@ -411,8 +434,8 @@ def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: 
         bitwarden_item_id="bw-pentum",
         staging_dir=str(job_dir),
         chunks=[
-            StagingChunk(1, c1.name, len(b"chunk-1-data"), "1" * 64),
-            StagingChunk(2, c2.name, len(b"chunk-2"), "2" * 64),
+            StagingChunk(1, c1.name, len(b"chunk-1-data"), hashlib.sha256(b"chunk-1-data").hexdigest()),
+            StagingChunk(2, c2.name, len(b"chunk-2"), hashlib.sha256(b"chunk-2").hexdigest()),
         ],
     )
     # Written directly: the atomic-save temp name would push this deliberately long path past MAX_PATH.
@@ -428,6 +451,7 @@ def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: 
         guild_id="111",
         attachment_url="https://cdn.example/001",
         author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     store.record_uploaded_attachment(
         filename=f"{discord_base}.002",
@@ -437,6 +461,7 @@ def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: 
         guild_id="111",
         attachment_url="https://cdn.example/002",
         author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
 
     index = store.build_index_manifest(archive_name)
@@ -463,14 +488,18 @@ def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: 
         guild_id="111",
         channel_id="555",
         chunks=[
-            IndexChunk(1, f"{discord_base}.001", len(b"chunk-1-data"), "9001", "555", "111", "u1", "a1", "1" * 64, author_id=TRUSTED_ID),
-            IndexChunk(2, f"{discord_base}.002", len(b"chunk-2"), "9002", "555", "111", "u2", "a2", "2" * 64, author_id=TRUSTED_ID),
+            IndexChunk(1, f"{discord_base}.001", len(b"chunk-1-data"), "9001", "555", "111", "u1", "a1", hashlib.sha256(b"chunk-1-data").hexdigest(), author_id=TRUSTED_ID),
+            IndexChunk(2, f"{discord_base}.002", len(b"chunk-2"), "9002", "555", "111", "u2", "a2", hashlib.sha256(b"chunk-2").hexdigest(), author_id=TRUSTED_ID),
         ],
     )
     ok_norm, probs_norm = verify_staging_against_index(norm_only_idx, staging_root, trusted_ids={TRUSTED_ID})
     assert ok_norm and not probs_norm
 
-    removed = cleanup_verified_staging(index, staging_root, trusted_ids={TRUSTED_ID})
+    fake_discord.add_file("555", "9001", f"{discord_base}.001", b"chunk-1-data")
+    fake_discord.add_file("555", "9002", f"{discord_base}.002", b"chunk-2")
+    removed = cleanup_verified_staging(
+        index, staging_root, trusted_ids={TRUSTED_ID}, discord=fake_discord, forum_id="222"
+    )
     assert removed == job_dir.resolve()
     assert not job_dir.exists()
 
@@ -514,8 +543,7 @@ def test_staging_and_restore_progress_callbacks_cover_all_phases(
                 progress_cb(100)
 
         def extract_archive(self, _vol, output_dir: Path, _pw, progress_cb=None, **_kw):
-            output_dir.mkdir(parents=True, exist_ok=True)
-            (output_dir / "src_folder").mkdir(exist_ok=True)
+            shutil.copytree(src_dir, output_dir / "src_folder", dirs_exist_ok=True)
             if progress_cb:
                 progress_cb(50)
                 progress_cb(100)

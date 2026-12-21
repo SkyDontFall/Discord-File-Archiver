@@ -183,7 +183,7 @@ def test_start_staging_asks_for_bitwarden_when_locked(tmp_path: Path, monkeypatc
     class _FakeBw:
         session_key = None
 
-        def __init__(self, *_a: Any) -> None: ...
+        def __init__(self, *_a: Any, **_kw: Any) -> None: ...
 
         def status(self) -> BitwardenStatus:
             return BitwardenStatus(status="locked")
@@ -207,6 +207,8 @@ def _seed_tracker(cfg: AppConfig) -> None:
             channel_id="333",
             guild_id="111",
             attachment_url=f"https://cdn.discordapp.com/attachments/333/90{i}/Alpha.7z.00{i}",
+            author_id=TRUSTED_ID,
+            trusted_ids={TRUSTED_ID},
         )
     store.register_total_chunks("Beta", 3, guild_id="111", channel_id="334")
     store.record_uploaded_attachment(
@@ -216,6 +218,8 @@ def _seed_tracker(cfg: AppConfig) -> None:
         channel_id="334",
         guild_id="111",
         attachment_url="https://cdn.discordapp.com/attachments/334/801/Beta.7z.001",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     store.save()
 
@@ -397,6 +401,8 @@ def test_archives_state_reports_file_vs_folder_and_dir_sha256(tmp_path: Path) ->
         channel_id="333",
         guild_id="111",
         attachment_url="https://cdn.example/f1",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     rows = {r["name"]: r for r in api.get_state()["archives"]}
     assert rows["FolderArc"]["sourceKind"] == "folder"
@@ -456,6 +462,9 @@ def test_start_upload_requires_and_autostarts_bot(tmp_path: Path, monkeypatch: p
         def stop(self, **_kw: Any) -> bool:
             return True
 
+        def call_with_store(self, _fn: Any) -> tuple[bool, Any]:
+            return False, None
+
     api._bot = _FakeBot()  # type: ignore[assignment]
     monkeypatch.setattr(api._browser, "run_upload", lambda *a, **kw: setattr(a[0], "stopped_by_user", True) or a[0].done_event.set())
     res = api.start_upload()
@@ -463,103 +472,139 @@ def test_start_upload_requires_and_autostarts_bot(tmp_path: Path, monkeypatch: p
     assert started["called"] is True
 
 
-def test_verified_staging_is_cleaned_and_excluded_from_pending(tmp_path: Path) -> None:
+def _uploaded_backup(tmp_path: Path, api: DisbottWebApi, name: str = "DoneArc") -> tuple[Any, Path, Path]:
+    """A staged backup that the tracker already lists as complete. Its one chunk holds b"data"."""
+    import hashlib
+
     from disbott.bot.tracker import ArchiveTrackerStore
     from disbott.models import StagingChunk, StagingManifest
 
-    api, _events, _ = _unlocked(tmp_path)
     cfg = AppConfig.load(tmp_path)
+    cfg.discord_bot_token = "tok"
+    cfg.discord_channel_id = "222"
     cfg.trusted_uploader_ids = [TRUSTED_ID]
     api._config = cfg
-
-    stage_dir = cfg.resolved_staging_dir() / "DoneArc"
+    stage_dir = cfg.resolved_staging_dir() / name
     stage_dir.mkdir(parents=True, exist_ok=True)
-    chunk_path = stage_dir / "DoneArc.7z.001"
-    chunk_path.write_bytes(b"data")
+    (stage_dir / f"{name}.7z.001").write_bytes(b"data")
     m = StagingManifest(
-        archive_name="DoneArc",
-        archive_filename="DoneArc.7z",
+        archive_name=name,
+        archive_filename=f"{name}.7z",
         original_name="done.txt",
         original_size=4,
         original_sha256="a" * 64,
         is_directory=False,
         chunk_size_mb=950,
         total_chunks=1,
-        bitwarden_item_name="DoneArc.7z",
+        bitwarden_item_name=f"{name}.7z",
         bitwarden_item_id="bw-done",
         staging_dir=str(stage_dir),
-        chunks=[StagingChunk(1, "DoneArc.7z.001", 4, "b" * 64)],
+        chunks=[StagingChunk(1, f"{name}.7z.001", 4, hashlib.sha256(b"data").hexdigest())],
     )
-    mp = stage_dir / "DoneArc.staging.json"
+    mp = stage_dir / f"{name}.staging.json"
     m.save(mp)
-
     store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
-    store.register_staging_manifest(m, guild_id="111", channel_id="222")
+    store.register_staging_manifest(m, guild_id="111", channel_id="555")
     store.record_uploaded_attachment(
-        filename="DoneArc.7z.001",
+        filename=f"{name}.7z.001",
         size=4,
         message_id="9001",
-        channel_id="222",
+        channel_id="555",
         guild_id="111",
-        attachment_url="https://cdn.discordapp.com/attachments/222/9001/DoneArc.7z.001",
+        attachment_url=f"https://cdn.discordapp.com/attachments/555/9001/{name}.7z.001",
         author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
-
-    state = api.get_state()
-    assert state["backup"]["pending"] == []
-    assert not stage_dir.exists()
+    return m, mp, stage_dir
 
 
-def test_try_auto_verify_and_clean_removes_staging_when_verified(tmp_path: Path) -> None:
-    from disbott.bot.tracker import ArchiveTrackerStore
-    from disbott.models import StagingChunk, StagingManifest
-
+def test_drawing_the_page_never_deletes_staging(tmp_path: Path, fake_discord: Any) -> None:
     api, _events, _ = _unlocked(tmp_path)
-    cfg = AppConfig.load(tmp_path)
-    cfg.trusted_uploader_ids = [TRUSTED_ID]
-    api._config = cfg
+    _m, _mp, stage_dir = _uploaded_backup(tmp_path, api)
+    fake_discord.add_file("555", "9001", "DoneArc.7z.001", b"data")
+    state = api.get_state()
+    assert [p["name"] for p in state["backup"]["pending"]] == ["DoneArc"]
+    assert stage_dir.exists()
+    assert fake_discord.downloads == []
 
-    stage_dir = cfg.resolved_staging_dir() / "AutoArc"
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    chunk_path = stage_dir / "AutoArc.7z.001"
-    chunk_path.write_bytes(b"data")
-    m = StagingManifest(
-        archive_name="AutoArc",
-        archive_filename="AutoArc.7z",
-        original_name="auto.txt",
-        original_size=4,
-        original_sha256="a" * 64,
-        is_directory=False,
-        chunk_size_mb=950,
-        total_chunks=1,
-        bitwarden_item_name="AutoArc.7z",
-        bitwarden_item_id="bw-auto",
-        staging_dir=str(stage_dir),
-        chunks=[StagingChunk(1, "AutoArc.7z.001", 4, "b" * 64)],
-    )
-    mp = stage_dir / "AutoArc.staging.json"
-    m.save(mp)
+
+def test_verify_and_clean_compares_content_then_removes_staging(tmp_path: Path, fake_discord: Any) -> None:
+    from disbott.bot.tracker import ArchiveTrackerStore
+
+    api, events, _ = _unlocked(tmp_path)
+    m, mp, stage_dir = _uploaded_backup(tmp_path, api)
     api._load_manifest(m, mp)
 
-    assert api._try_auto_verify_and_clean() is False
-    assert stage_dir.exists()
+    # Same name and size, other bytes: the files stay and the user is told.
+    fake_discord.add_file("555", "9001", "DoneArc.7z.001", b"junk")
+    assert api.verify_and_clean()["ok"] is True
+    _wait_for(lambda: not api._busy)
+    assert stage_dir.exists() and api._manifest is m
+    _wait_for(lambda: any("not the file staged on this PC" in str(e) for e in events))
 
-    store = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
-    store.register_staging_manifest(m, guild_id="111", channel_id="222")
-    store.record_uploaded_attachment(
-        filename="AutoArc.7z.001",
-        size=4,
-        message_id="9002",
-        channel_id="222",
-        guild_id="111",
-        attachment_url="https://cdn.discordapp.com/attachments/222/9002/AutoArc.7z.001",
-        author_id=TRUSTED_ID,
-    )
-
-    assert api._try_auto_verify_and_clean() is True
+    fake_discord.add_file("555", "9001", "DoneArc.7z.001", b"data")
+    assert api.verify_and_clean()["ok"] is True
+    _wait_for(lambda: not api._busy)
     assert not stage_dir.exists()
-    assert api._step == "source"
-    assert api._manifest is None
+    assert api._step == "source" and api._manifest is None
+    entry = ArchiveTrackerStore(api._config.resolved_bot_data_dir() / "tracker_state.json").get_archive("DoneArc")
+    assert entry is not None and entry.recorded_chunks["1"]["sha256"] == m.chunks[0].sha256
+
+
+def test_verify_can_be_cancelled_and_blocks_other_steps(tmp_path: Path, fake_discord: Any) -> None:
+    import threading
+
+    api, _events, _ = _unlocked(tmp_path)
+    m, mp, stage_dir = _uploaded_backup(tmp_path, api)
+    api._load_manifest(m, mp)
+    fake_discord.add_file("555", "9001", "DoneArc.7z.001", b"data")
+    started, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        started.set()
+        release.wait(5)
+
+    fake_discord.on_download = hold
+    assert api.verify_and_clean()["ok"] is True
+    assert started.wait(5)
+    assert api.get_state()["backup"]["verifying"] is True
+    assert api.verify_and_clean()["ok"] is False  # one at a time
+    assert api.cancel_verify()["ok"] is True
+    release.set()
+    _wait_for(lambda: not api._busy)
+    assert stage_dir.exists() and api._manifest is m
+    assert api.get_state()["backup"]["verifying"] is False
+
+
+def test_content_check_survives_the_app_lock(tmp_path: Path, fake_discord: Any) -> None:
+    """A check of a large backup outlasts the idle lock; it must still finish and save its result sealed."""
+    import threading
+
+    from disbott.bot.tracker import ArchiveTrackerStore
+
+    api, _events, _ = _unlocked(tmp_path)
+    m, mp, stage_dir = _uploaded_backup(tmp_path, api)
+    api._config.save()
+    api._load_manifest(m, mp)
+    fake_discord.add_file("555", "9001", "DoneArc.7z.001", b"data")
+    started, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        started.set()
+        release.wait(5)
+
+    fake_discord.on_download = hold
+    assert api.verify_and_clean()["ok"] is True
+    assert started.wait(5)
+    assert api.start_upload()["ok"] is False  # its files are about to be removed
+    assert api.lock()["ok"] is True
+    release.set()
+    _wait_for(lambda: not api._busy)
+    assert not stage_dir.exists()
+
+    assert api.auth_submit(PASSWORD, "", 15)["ok"] is True
+    entry = ArchiveTrackerStore(api._config.resolved_bot_data_dir() / "tracker_state.json").get_archive("DoneArc")
+    assert entry is not None and entry.recorded_chunks["1"]["sha256"] == m.chunks[0].sha256
 
 
 def test_multi_folder_selection_names_archive_from_parent_and_children(tmp_path: Path) -> None:
@@ -631,6 +676,9 @@ def test_restart_upload_and_start_over_during_upload(tmp_path: Path, monkeypatch
         def stop(self, **_kw: Any) -> bool:
             return True
 
+        def call_with_store(self, _fn: Any) -> tuple[bool, Any]:
+            return False, None
+
     api._bot = _FakeBot()  # type: ignore[assignment]
     runs = {"count": 0}
 
@@ -695,9 +743,11 @@ def test_bot_confirm_matches_discord_stripped_parens_and_ignores_restart_baselin
         channel_id="222",
         guild_id="111",
         attachment_url="https://cdn.discordapp.com/attachments/222/1001/Pentum_Test.7z.001",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     # Ingesting the manifest with parens links into the same tracker entry
-    assert store.ingest_staging_manifest(m, guild_id="111", channel_id="222") == "registered"
+    assert store.ingest_staging_manifest(m, guild_id="111", channel_id="222", author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID}) == "registered"
 
     # Restart mode (skip_uploaded=False) snapshots the old baseline so /bot-confirm waits for new uploads
     srv = LocalUploadServer(m, mp, bot_data_dir=bot_data, skip_uploaded=False)
@@ -721,6 +771,8 @@ def test_bot_confirm_matches_discord_stripped_parens_and_ignores_restart_baselin
             channel_id="333",
             guild_id="111",
             attachment_url="https://cdn.discordapp.com/attachments/333/1002/Pentum_Test.7z.001",
+            author_id=TRUSTED_ID,
+            trusted_ids={TRUSTED_ID},
         )
         r2 = requests.get(
             f"http://127.0.0.1:{port}/bot-confirm?filename=Pentum_(Test).7z.001",
@@ -776,6 +828,7 @@ def test_purge_archive_everywhere_deletes_discord_messages_thread_and_entry(tmp_
             guild_id="111",
             attachment_url=f"https://cdn.discordapp.com/attachments/{cid}/{mid}/PurgeMe.7z.00{idx}",
             author_id=author,
+            trusted_ids={author},  # the untrusted one was recorded before the allowlist existed
         )
 
     # 555 is a thread in the configured forum (222) that the trusted user started; 888 is elsewhere.
@@ -791,6 +844,12 @@ def test_purge_archive_everywhere_deletes_discord_messages_thread_and_entry(tmp_
     deleted: dict[str, Any] = {"msgs": [], "threads": []}
     monkeypatch.setattr("disbott.web_api.DiscordRestClient.verify_channel_access", lambda _s, c: channels[c])
     monkeypatch.setattr("disbott.web_api.DiscordRestClient.get_message", lambda _s, c, m: messages[(c, m)])
+    monkeypatch.setattr("disbott.web_api.DiscordRestClient.get_bot_user", lambda _s: {"id": "777", "bot": True})
+    # The bot's own status post does not count as somebody else's message.
+    thread_msgs = [messages[("555", "9001")], {"id": "1", "author": {"id": "777", "bot": True}, "attachments": []}]
+    monkeypatch.setattr(
+        "disbott.web_api.DiscordRestClient.iter_channel_messages", lambda _s, _c, **_kw: iter(thread_msgs)
+    )
     monkeypatch.setattr("disbott.web_api.DiscordRestClient.delete_message", lambda _s, c, m: deleted["msgs"].append((c, m)) or True)
     monkeypatch.setattr("disbott.web_api.DiscordRestClient.delete_channel_or_thread", lambda _s, c: deleted["threads"].append(c) or True)
 
@@ -807,6 +866,65 @@ def test_purge_archive_everywhere_deletes_discord_messages_thread_and_entry(tmp_
     # Only the trusted message inside the configured forum is deleted, plus the trusted thread.
     assert deleted["msgs"] == [("555", "9001")]
     assert deleted["threads"] == ["555"]
+
+
+def _purgeable(tmp_path: Path, api: DisbottWebApi, fake: Any, monkeypatch: Any) -> list[tuple[str, ...]]:
+    """One uploaded chunk in thread 555; returns the list that records deletions."""
+    _uploaded_backup(tmp_path, api, "PurgeMe")
+    fake.add_file("555", "9001", "PurgeMe.7z.001", b"data")
+    deleted: list[tuple[str, ...]] = []
+    client = "disbott.web_api.DiscordRestClient"
+    monkeypatch.setattr(f"{client}.get_bot_user", lambda _s: {"id": "777", "bot": True})
+    monkeypatch.setattr(
+        f"{client}.iter_channel_messages",
+        lambda _s, c, **_kw: iter([m for (cid, _mid), m in fake.messages.items() if cid == c]),
+    )
+    monkeypatch.setattr(f"{client}.delete_message", lambda _s, c, m: deleted.append((c, m)) or True)
+    monkeypatch.setattr(f"{client}.delete_channel_or_thread", lambda _s, c: deleted.append((c,)) or True)
+    return deleted
+
+
+def _confirm(api: DisbottWebApi, events: list[dict[str, Any]]) -> dict[str, Any]:
+    _wait_for(lambda: any(e.get("type") == "confirm" for e in events))
+    confirm = next(e for e in events if e.get("type") == "confirm")
+    api.answer(confirm["id"], True)
+    return confirm
+
+
+def test_purge_keeps_a_thread_that_holds_someone_elses_post(tmp_path: Path, monkeypatch: Any, fake_discord: Any) -> None:
+    api, events, _ = _unlocked(tmp_path)
+    deleted = _purgeable(tmp_path, api, fake_discord, monkeypatch)
+    fake_discord.messages[("555", "9050")] = {"id": "9050", "author": {"id": "666000000000000002"}, "attachments": []}
+    assert api.purge_archive_everywhere("PurgeMe")["ok"] is True
+    assert "forum post" not in _confirm(api, events)["message"]
+    _wait_for(lambda: not api._archives_state())
+    assert deleted == [("555", "9001")]
+
+
+def test_purge_stops_on_network_errors_and_keeps_the_tracker_entry(
+    tmp_path: Path, monkeypatch: Any, fake_discord: Any
+) -> None:
+    api, events, _ = _unlocked(tmp_path)
+    deleted = _purgeable(tmp_path, api, fake_discord, monkeypatch)
+
+    # Discord unreachable while checking: nothing is asked, nothing is deleted.
+    fake_discord.offline = True
+    assert api.purge_archive_everywhere("PurgeMe")["ok"] is True
+    _wait_for(lambda: any("Something went wrong" in str(e) for e in events))
+    assert not any(e.get("type") == "confirm" for e in events)
+    assert deleted == [] and [a["name"] for a in api._archives_state()] == ["PurgeMe"]
+
+    # A delete that fails keeps the entry, so the purge can be repeated.
+    fake_discord.offline = False
+
+    def refuse(_s: Any, _c: str, _m: str) -> bool:
+        raise RuntimeError("HTTP 500")
+
+    monkeypatch.setattr("disbott.web_api.DiscordRestClient.delete_message", refuse)
+    assert api.purge_archive_everywhere("PurgeMe")["ok"] is True
+    _confirm(api, events)
+    _wait_for(lambda: any("could not be deleted" in str(e) for e in events))
+    assert deleted == [] and [a["name"] for a in api._archives_state()] == ["PurgeMe"]
 
 
 def test_purge_archive_everywhere_refuses_without_trusted_uploaders(tmp_path: Path, monkeypatch: Any) -> None:
@@ -842,6 +960,8 @@ def test_purge_archive_everywhere_cancel_deletes_nothing(tmp_path: Path, monkeyp
         "disbott.web_api.DiscordRestClient.verify_channel_access",
         lambda _s, c: {"id": c, "parent_id": "222", "owner_id": TRUSTED_ID},
     )
+    monkeypatch.setattr("disbott.web_api.DiscordRestClient.get_bot_user", lambda _s: {"id": "777"})
+    monkeypatch.setattr("disbott.web_api.DiscordRestClient.iter_channel_messages", lambda _s, _c, **_kw: iter([]))
     called: list[Any] = []
     monkeypatch.setattr("disbott.web_api.DiscordRestClient.delete_channel_or_thread", lambda *a: called.append(a) or True)
 
@@ -905,6 +1025,8 @@ def test_start_upload_syncs_live_discord_files_and_skips_already_live_chunks(
         channel_id="777",
         guild_id="111",
         attachment_url="https://cdn.discordapp.com/attachments/777/msg-stale-2/Pentum_Sync.7z.002",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
 
     class _FakeBot:
@@ -1060,6 +1182,8 @@ def test_settings_mode_and_export_persist_across_relaunch(tmp_path: Path) -> Non
         channel_id="222",
         guild_id="111",
         attachment_url="https://cdn.discordapp.com/attachments/222/9001/Alpha.7z.001",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     res = api.export_index("Alpha")
     assert res["ok"], res

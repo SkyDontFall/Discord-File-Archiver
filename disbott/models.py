@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -12,9 +13,10 @@ import threading
 import time
 from typing import Any, Callable, TypeVar
 
-from .dpapi import create_private_file, protect_secret, unprotect_secret
-from .exceptions import ManifestError
+from .dpapi import VaultLockedError, create_private_file, is_vault_sealed, protect_secret, unprotect_secret
+from .exceptions import DisbottError, ManifestError
 
+_LOG = logging.getLogger("disbott.models")
 _T = TypeVar("_T")
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -152,7 +154,7 @@ class StagingManifest:
     archive_name: str
     archive_filename: str
     original_name: str
-    original_size: int
+    original_size: int | None  # None when read from Discord in Private Title mode (see public_bytes)
     original_sha256: str | None
     is_directory: bool
     chunk_size_mb: int
@@ -196,7 +198,7 @@ class StagingManifest:
                 archive_name=archive_name,
                 archive_filename=archive_filename,
                 original_name=original_name,
-                original_size=int(data["original_size"]),
+                original_size=_optional_non_negative_int(data.get("original_size")),
                 original_sha256=data.get("original_sha256"),
                 is_directory=bool(data.get("is_directory", False)),
                 chunk_size_mb=int(data["chunk_size_mb"]),
@@ -215,6 +217,18 @@ class StagingManifest:
                 f"Invalid staging manifest structure: {exc}",
                 code="ERR_MANIFEST_INVALID",
             ) from exc
+
+    def public_bytes(self) -> bytes:
+        """The ``.staging.json`` that is posted on Discord (audit L2/A2).
+
+        The hash of a well-known file proves what a backup contains, so it is never posted; in Private
+        Title mode neither is the exact source size. The local file and the Bitwarden notes keep both.
+        """
+        payload = self.to_dict(strip_local_paths=True)
+        payload["original_sha256"] = None
+        if self.private_title:
+            payload["original_size"] = None
+        return json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
 
     def save(self, path: Path) -> None:
         save_json_atomic(path, self.to_dict(strip_local_paths=True))
@@ -236,11 +250,20 @@ class IndexChunk:
     guild_id: str
     message_url: str
     attachment_url: str
+    # Hash of the bytes on Discord, set only after Disbott downloaded and hashed them. Index files
+    # written before ``expected_sha256`` existed carry the manifest's hash here instead.
     sha256: str | None = None
     uploaded_at: str = field(default_factory=utc_now_iso)
     duplicate_message_urls: list[str] = field(default_factory=list)
-    status: str = "VERIFIED"  # VERIFIED | SIZE_MISMATCH | MISSING
+    # VERIFIED: the size matches the manifest. UNVERIFIED: no manifest to compare with.
+    status: str = "VERIFIED"  # VERIFIED | UNVERIFIED | SIZE_MISMATCH | MISSING
     author_id: str | None = None  # Discord user who posted the chunk (None in older indexes)
+    expected_sha256: str | None = None  # what the staging manifest says the chunk should be
+
+    @property
+    def wanted_sha256(self) -> str | None:
+        """The hash a download of this chunk must have (None when no manifest gave one)."""
+        return self.expected_sha256 or self.sha256
 
 
 def _optional_non_negative_int(value: Any) -> int | None:
@@ -277,6 +300,17 @@ class IndexManifest:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def public_bytes(self) -> bytes:
+        """The index file as attached on Discord: same rule as ``StagingManifest.public_bytes``.
+
+        Restore reads the hash and size from the Bitwarden notes instead.
+        """
+        payload = self.to_dict()
+        payload["original_sha256"] = None
+        if self.bitwarden_item_name == self.archive_filename:  # how Private Title backups are recorded
+            payload["original_size"] = None
+        return json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "IndexManifest":
@@ -361,25 +395,35 @@ class RetrievalState:
             updated_at=str(data.get("updated_at", utc_now_iso())),
         )
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Path, *, vault_key: bytes | None = None) -> None:
+        """Write the journal, bound to the app password when ``vault_key`` (or the open vault) is there."""
         self.updated_at = utc_now_iso()
         inner = self.to_dict()
         if os.name == "nt":
+            sealed = protect_secret(json.dumps(inner, ensure_ascii=False), use_vault=True, vault_key=vault_key)
             payload: dict[str, Any] = {
-                "protected": "dpapi",
-                "dpapi_state": protect_secret(json.dumps(inner, ensure_ascii=False)),
+                "protected": "dpapi+k1" if is_vault_sealed(sealed) else "dpapi",
+                "dpapi_state": sealed,
             }
         else:
             payload = inner
         save_json_atomic(path, payload, private=True)
 
     @classmethod
-    def load_or_create(cls, path: Path, archive_name: str) -> "RetrievalState":
+    def load_or_create(cls, path: Path, archive_name: str, *, vault_key: bytes | None = None) -> "RetrievalState":
         if path.exists():
             raw = load_json_dict(path)
             if "dpapi_state" in raw:
-                decrypted = json.loads(unprotect_secret(str(raw["dpapi_state"]), require_dpapi_on_windows=True))
-                return cls.from_dict(decrypted)
+                try:
+                    plain = unprotect_secret(str(raw["dpapi_state"]), require_dpapi_on_windows=True, vault_key=vault_key)
+                except VaultLockedError:
+                    raise
+                except DisbottError as exc:
+                    # Sealed under an app password that was reset. Nothing is lost: the downloaded chunks
+                    # are hashed again before they are reused.
+                    _LOG.warning("Starting a new restore journal for '%s': %s", archive_name, exc)
+                    return cls(archive_name=archive_name)
+                return cls.from_dict(json.loads(plain))
             if os.name == "nt":
                 raise ManifestError(
                     "Unprotected retrieval state is not allowed on Windows.",

@@ -10,6 +10,7 @@ from __future__ import annotations
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import functools
+import io
 import json
 import logging
 import mimetypes
@@ -18,7 +19,7 @@ import re
 import secrets
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .bot.tracker import ArchiveTrackerStore, parse_chunk_filename
@@ -29,7 +30,7 @@ from .models import StagingManifest, validate_safe_filename
 
 _LOG = logging.getLogger("disbott.uploader")
 # Enough for the page script (one file stream + status posts + bot-confirm polls) with headroom.
-_MAX_CONCURRENT_CONNECTIONS = 16
+_MAX_CONCURRENT_CONNECTIONS = 8
 _STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 _MAX_STATUS_BODY_BYTES = 64 * 1024  # 64 KiB
 _ALLOWED_CORS_ORIGINS = frozenset({
@@ -218,8 +219,10 @@ class LocalUploadServer:
         self.auto_shutdown_on_done = auto_shutdown_on_done
         self.files = collect_upload_files(manifest, manifest_path)
         self._file_map: dict[str, Path] = {p.name: p for p in self.files}
+        # The manifest on disk holds the source hash and size; Discord gets a copy without them.
+        self._public_manifest = manifest.public_bytes()
         self._file_sizes: dict[str, int] = {
-            p.name: max(1, p.stat().st_size if p.is_file() else 0)
+            p.name: max(1, self._served_size(p) if p.is_file() else 0)
             for p in self.files
         }
         self._file_progress: dict[str, float] = {p.name: 0.0 for p in self.files}
@@ -254,6 +257,15 @@ class LocalUploadServer:
         if self._server is None:
             raise RuntimeError("LocalUploadServer is not started.")
         return int(self._server.server_address[1])
+
+    def _is_manifest(self, path: Path) -> bool:
+        return path.name == self.manifest_path.name
+
+    def _served_size(self, path: Path) -> int:
+        return len(self._public_manifest) if self._is_manifest(path) else path.stat().st_size
+
+    def _open_served(self, path: Path) -> BinaryIO:
+        return io.BytesIO(self._public_manifest) if self._is_manifest(path) else path.open("rb")
 
     def _emit_status(self, msg: str) -> None:
         _LOG.info(msg)
@@ -291,7 +303,7 @@ class LocalUploadServer:
             entry = store.get_archive(self.manifest.archive_name)
             if entry is None:
                 return False, set(), {}, "", ""
-            staging_registered = bool(entry.expected_chunks and entry.total_chunks)
+            staging_registered = bool(entry.expected_chunks and entry.total_chunks and entry.manifest_on_discord)
             confirmed = {
                 str(rec["filename"])
                 for rec in entry.recorded_chunks.values()
@@ -356,7 +368,8 @@ class LocalUploadServer:
             return
         new_id = self.manifest.bitwarden_item_id
         old_id = entry.bitwarden_item_id
-        if new_id and old_id and new_id != old_id:
+        other_item = bool(new_id and old_id and new_id != old_id)
+        if other_item or (entry.recorded_chunks and not ArchiveTrackerStore.is_same_backup(entry, self.manifest)):
             raise BrowserUploadError(
                 f"An earlier backup named '{self.manifest.archive_name}' was already uploaded with a different "
                 "password. Uploading this one would be skipped as a duplicate.",
@@ -414,7 +427,8 @@ class LocalUploadServer:
                 # Header only (audit M4): a token in the URL ends up in browser history, proxy logs and
                 # console error messages. ``parsed_query`` is ignored on purpose.
                 h_tok = self.headers.get("X-Disbott-Token", "")
-                if h_tok and secrets.compare_digest(h_tok, parent.token):
+                # As bytes: compare_digest raises TypeError for text with non-ASCII characters.
+                if h_tok and secrets.compare_digest(h_tok.encode("utf-8"), parent.token.encode("utf-8")):
                     parent.last_contact_at = time.monotonic()
                     parent._reset_idle_timer()
                     return True
@@ -478,7 +492,7 @@ class LocalUploadServer:
                         items.append(
                             {
                                 "name": fpath.name,
-                                "size": fpath.stat().st_size,
+                                "size": parent._served_size(fpath),
                                 "mime": mime or "application/octet-stream",
                                 "already_uploaded": is_done,
                                 "message_url": msg_urls.get(fpath.name) or norm_urls.get(fnorm, ""),
@@ -551,7 +565,7 @@ class LocalUploadServer:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"File not found: {filename}"})
                         return
 
-                    size = fpath.stat().st_size
+                    size = parent._served_size(fpath)
                     mime, _ = mimetypes.guess_type(fpath.name)
                     range_hdr = (self.headers.get("Range") or "").strip()
                     start = 0
@@ -588,7 +602,7 @@ class LocalUploadServer:
 
                     remaining = content_len
                     try:
-                        with fpath.open("rb") as fh:
+                        with parent._open_served(fpath) as fh:
                             if start > 0:
                                 fh.seek(start)
                             while remaining > 0:

@@ -13,6 +13,8 @@ from disbott.bot.tracker import ArchiveTrackerStore, parse_chunk_filename
 from disbott.config import AppConfig
 from disbott.models import IndexManifest, StagingChunk, StagingManifest
 
+TRUSTED_ID = "555000000000000001"
+
 
 def test_parse_chunk_filename() -> None:
     assert parse_chunk_filename("files.7z.001") == ("files", 1)
@@ -52,6 +54,8 @@ def test_tracker_out_of_order_gaps_duplicates_size_mismatch_and_export(tmp_path:
         channel_id="222",
         guild_id="111",
         attachment_url="https://cdn.example/003",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     store.record_uploaded_attachment(
         filename="BigArchive.7z.001",
@@ -60,6 +64,8 @@ def test_tracker_out_of_order_gaps_duplicates_size_mismatch_and_export(tmp_path:
         channel_id="222",
         guild_id="111",
         attachment_url="https://cdn.example/001",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
 
     ev_partial = store.evaluate("BigArchive")
@@ -76,6 +82,8 @@ def test_tracker_out_of_order_gaps_duplicates_size_mismatch_and_export(tmp_path:
         channel_id="222",
         guild_id="111",
         attachment_url="https://cdn.example/002_bad",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     ev_bad = store.evaluate("BigArchive")
     assert ev_bad is not None
@@ -90,6 +98,8 @@ def test_tracker_out_of_order_gaps_duplicates_size_mismatch_and_export(tmp_path:
         channel_id="222",
         guild_id="111",
         attachment_url="https://cdn.example/002_good",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     ev_done = store.evaluate("BigArchive")
     assert ev_done is not None
@@ -153,6 +163,8 @@ def test_publish_status_update_falls_back_to_plain_text_and_exports_on_403(tmp_p
         channel_id="222",
         guild_id="111",
         attachment_url="https://cdn.example/1",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
 
     class _FakeResp:
@@ -209,6 +221,8 @@ def test_tracker_merges_discord_normalized_names_and_backfills_manifest(tmp_path
         channel_id="555",
         guild_id="111",
         attachment_url="https://cdn.example/1",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     assert res is not None
     assert store.evaluate("Pentum_-_Smaller_Files_Excluding_Env").expected_total is None
@@ -231,7 +245,7 @@ def test_tracker_merges_discord_normalized_names_and_backfills_manifest(tmp_path
             StagingChunk(2, "Pentum_-_Smaller_Files_(Excluding_Env).7z.002", 50, "d" * 64),
         ],
     )
-    outcome = store.ingest_staging_manifest(staging, guild_id="111", channel_id="555")
+    outcome = store.ingest_staging_manifest(staging, guild_id="111", channel_id="555", author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID})
     assert outcome == "registered"
 
     # Both lookup variants resolve to the same unified entry with expected_total == 2
@@ -242,7 +256,7 @@ def test_tracker_merges_discord_normalized_names_and_backfills_manifest(tmp_path
     assert ev_orig.expected_total == 2
     assert ev_norm.uploaded_count == 1
     assert ev_norm.missing_indices == [2]
-    assert store.get_archive("Pentum_-_Smaller_Files_Excluding_Env").recorded_chunks["1"]["sha256"] == "c" * 64
+    assert store.get_archive("Pentum_-_Smaller_Files_Excluding_Env").recorded_chunks["1"]["expected_sha256"] == "c" * 64
 
     # Simulate pre-existing split-brain entries on disk and verify load() merges them
     store.archives["pentum_-_smaller_files_excluding_env"] = store.archives.pop("pentum_-_smaller_files_excluding_env", store.get_archive("Pentum_-_Smaller_Files_Excluding_Env"))
@@ -277,6 +291,8 @@ def test_on_raw_thread_delete_clears_chunks_and_prevents_false_duplicate(tmp_pat
         channel_id="555",
         guild_id="111",
         attachment_url="https://cdn.example/1",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
 
     # User deletes Forum thread 555
@@ -295,6 +311,8 @@ def test_on_raw_thread_delete_clears_chunks_and_prevents_false_duplicate(tmp_pat
         channel_id="666",
         guild_id="111",
         attachment_url="https://cdn.example/2",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     ev_reupload = bot.store.evaluate("MyArchive")
     assert ev_reupload is not None

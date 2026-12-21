@@ -22,6 +22,8 @@ from disbott.preflight import run_preflight_checks
 from disbott.staging import sanitize_archive_name
 from disbott.web_api import DisbottWebApi
 
+TRUSTED_ID = "555000000000000001"
+
 
 def _unlocked_web_api(tmp_path: Path) -> DisbottWebApi:
     api = DisbottWebApi(
@@ -212,6 +214,8 @@ def test_status_embed_respects_1024_char_limit_with_long_filenames(tmp_path: Pat
         channel_id="2",
         guild_id="1",
         attachment_url="https://cdn.example/001",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     ev = store.evaluate(long_name)
     assert ev is not None
@@ -231,6 +235,8 @@ def test_tracker_remove_message_chunks_invalidates_completion(tmp_path: Path) ->
         channel_id="2",
         guild_id="1",
         attachment_url="https://cdn.example/1",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     store.record_uploaded_attachment(
         filename="Clip.7z.002",
@@ -239,6 +245,8 @@ def test_tracker_remove_message_chunks_invalidates_completion(tmp_path: Path) ->
         channel_id="2",
         guild_id="1",
         attachment_url="https://cdn.example/2",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     entry = store.archives["clip"]
     entry.auto_exported = True

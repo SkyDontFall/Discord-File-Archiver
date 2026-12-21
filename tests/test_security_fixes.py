@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html as html_lib
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -28,6 +30,7 @@ from disbott.web_api import DisbottWebApi, _requires_unlock
 TRUSTED_ID = "555000000000000001"
 STRANGER_ID = "666000000000000002"
 PASSWORD = "AuditFix!2026"
+DATA_SHA = hashlib.sha256(b"data").hexdigest()  # the content of every staged test chunk
 _WINDOWS = sys.platform == "win32"
 _REPO = Path(__file__).resolve().parents[1]
 
@@ -68,7 +71,7 @@ def _staged(tmp_path: Path, name: str = "Arc") -> tuple[StagingManifest, Path, P
         bitwarden_item_name=f"{name}.7z",
         bitwarden_item_id="bw-1",
         staging_dir=str(job),
-        chunks=[StagingChunk(1, f"{name}.7z.001", 4, "b" * 64)],
+        chunks=[StagingChunk(1, f"{name}.7z.001", 4, DATA_SHA)],
     )
     m.save(job / f"{name}.staging.json")
     return m, job, staging_root
@@ -164,6 +167,8 @@ def test_scan_skips_and_removes_untrusted_messages(tmp_path: Path, monkeypatch: 
         channel_id="444",
         guild_id="111",
         attachment_url="https://cdn.discordapp.com/attachments/444/7001/Planted.7z.001",
+        author_id=STRANGER_ID,
+        trusted_ids={STRANGER_ID},  # as if recorded before the allowlist existed
     )
 
     def _att(cid: str, mid: str, name: str) -> dict[str, Any]:
@@ -215,10 +220,11 @@ def _record(store: ArchiveTrackerStore, m: StagingManifest, *, author: str | Non
         guild_id="111",
         attachment_url=f"https://cdn.discordapp.com/attachments/222/9001/{m.chunks[0].filename}",
         author_id=author,
+        trusted_ids={TRUSTED_ID},
     )
 
 
-def test_cleanup_requires_trusted_author_and_matching_local_sha(tmp_path: Path) -> None:
+def test_cleanup_requires_trusted_author_and_matching_local_sha(tmp_path: Path, fake_discord: Any) -> None:
     m, job, root = _staged(tmp_path)
     store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
     _record(store, m, author=TRUSTED_ID)
@@ -239,17 +245,185 @@ def test_cleanup_requires_trusted_author_and_matching_local_sha(tmp_path: Path) 
     ok, problems = verify_staging_against_index(index, root, trusted_ids={TRUSTED_ID})
     assert not ok and any("Scan Discord" in p for p in problems)
 
-    # Hash on Discord differs from the local .staging.json: blocked.
+    # The tracker expects other content than the local .staging.json: blocked before any download.
+    fake_discord.add_file("222", "9001", "Arc.7z.001", b"data")
     index.chunks[0].author_id = TRUSTED_ID
-    index.chunks[0].sha256 = "f" * 64
+    index.chunks[0].expected_sha256 = "f" * 64
     with pytest.raises(DisbottError):
-        cleanup_verified_staging(index, root, trusted_ids={TRUSTED_ID})
+        _clean(index, root, fake_discord)
+    assert job.exists() and fake_discord.downloads == []
+
+    # Everything matches, including the bytes on Discord: cleaned.
+    index.chunks[0].expected_sha256 = DATA_SHA
+    proven: dict[int, str] = {}
+    assert _clean(index, root, fake_discord, on_proven=proven.update) == job.resolve()
+    assert not job.exists()
+    assert proven == {1: DATA_SHA}
+
+
+def _clean(index: Any, root: Path, fake: Any, **kw: Any) -> Path:
+    return cleanup_verified_staging(
+        index, root, trusted_ids={TRUSTED_ID}, discord=fake, forum_id=fake.forum_id, **kw
+    )
+
+
+def _complete_backup(tmp_path: Path) -> tuple[Any, Path, Path]:
+    """A staged backup whose tracker record is complete, as after a normal upload."""
+    m, job, root = _staged(tmp_path)
+    store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
+    _record(store, m, author=TRUSTED_ID)
+    index = store.build_index_manifest("Arc")
+    assert index is not None and index.verified_complete
+    return index, job, root
+
+
+def test_junk_with_the_right_name_and_size_never_unlocks_cleanup(tmp_path: Path, fake_discord: Any) -> None:
+    """H1: the tracker only knows names and sizes, so the bytes themselves decide."""
+    index, job, root = _complete_backup(tmp_path)
+    assert index.chunks[0].sha256 is None  # nothing was hashed yet, and the index says so
+    assert index.chunks[0].expected_sha256 == DATA_SHA
+    fake_discord.add_file("222", "9001", "Arc.7z.001", b"junk")
+    with pytest.raises(DisbottError, match="not the file staged on this PC"):
+        _clean(index, root, fake_discord)
+    assert (job / "Arc.7z.001").read_bytes() == b"data"
+
+
+def test_cleanup_rechecks_the_live_message(tmp_path: Path, fake_discord: Any) -> None:
+    index, job, root = _complete_backup(tmp_path)
+
+    def blocked(reason: str) -> None:
+        with pytest.raises(DisbottError, match=reason) as err:
+            _clean(index, root, fake_discord)
+        assert err.value.code == "ERR_STAGING_CLEANUP_BLOCKED"
+        assert job.exists() and fake_discord.downloads == []
+
+    blocked("no longer exists")
+    fake_discord.add_file("222", "9001", "Arc.7z.001", b"data", author=STRANGER_ID)
+    blocked("not posted by a trusted uploader")
+    fake_discord.add_file("222", "9001", "Other.7z.001", b"data")
+    blocked("does not contain that file")
+    fake_discord.add_file("222", "9001", "Arc.7z.001", b"dat")
+    blocked("3 bytes on Discord")
+    fake_discord.add_file("777", "9001", "Arc.7z.001", b"data")
+    fake_discord.channels["777"]["parent_id"] = "999"
+    index.chunks[0].channel_id = "777"
+    blocked("not in the configured forum")
+
+
+def test_network_errors_and_cancel_keep_the_local_files(tmp_path: Path, fake_discord: Any) -> None:
+    import requests
+
+    from disbott.exceptions import OperationCancelledError
+
+    index, job, root = _complete_backup(tmp_path)
+    fake_discord.add_file("222", "9001", "Arc.7z.001", b"data")
+    fake_discord.offline = True
+    with pytest.raises(requests.ConnectionError):
+        _clean(index, root, fake_discord)
     assert job.exists()
 
-    # Everything matches: cleaned.
-    index.chunks[0].sha256 = "b" * 64
-    assert cleanup_verified_staging(index, root, trusted_ids={TRUSTED_ID}) == job.resolve()
+    fake_discord.offline = False
+    fake_discord.drop_after = [0] * 5  # every attempt breaks
+    with pytest.raises(DisbottError):
+        _clean(index, root, fake_discord)
+    assert job.exists()
+
+    cancel = threading.Event()
+    fake_discord.drop_after = []
+    fake_discord.on_download = cancel.set
+    with pytest.raises(OperationCancelledError):
+        _clean(index, root, fake_discord, cancel_event=cancel)
+    assert job.exists()
+
+
+def test_content_check_resumes_after_a_dropped_connection(tmp_path: Path, fake_discord: Any) -> None:
+    index, job, root = _complete_backup(tmp_path)
+    fake_discord.add_file("222", "9001", "Arc.7z.001", b"data")
+    fake_discord.drop_after = [3]
+    _clean(index, root, fake_discord)
+    assert fake_discord.downloads == ["full", "bytes=3-"]
     assert not job.exists()
+
+
+def test_tracker_store_rejects_untrusted_authors_itself(tmp_path: Path) -> None:
+    """H1: the allowlist is enforced in the store, so no ingest path can forget it."""
+    m, _job, _root = _staged(tmp_path)
+    store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
+    for author, trusted in ((STRANGER_ID, {TRUSTED_ID}), (None, {TRUSTED_ID}), (TRUSTED_ID, set())):
+        assert store.ingest_staging_manifest(m, author_id=author, trusted_ids=trusted) == "untrusted"
+        res = store.record_uploaded_attachment(
+            filename="Arc.7z.001", size=4, message_id="1", channel_id="222", guild_id="111",
+            attachment_url="u", author_id=author, trusted_ids=trusted,
+        )
+        assert res is None
+    assert store.archives == {}
+
+
+def test_local_manifest_wins_over_one_posted_on_discord(tmp_path: Path) -> None:
+    m, _job, _root = _staged(tmp_path)
+    fake = StagingManifest.from_dict(m.to_dict())
+    fake.chunks[0].sha256 = "e" * 64
+    fake.bitwarden_item_id = None  # leaving the ID out must not hide the different content
+
+    # Local first: the posted one conflicts and changes nothing.
+    store = ArchiveTrackerStore(tmp_path / "a.json")
+    assert store.register_local_manifest(m) == "registered"
+    entry = store.get_archive("Arc")
+    assert entry is not None and entry.manifest_on_discord is False  # so the uploader still posts it
+    assert store.ingest_staging_manifest(fake, author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID}) == "conflict"
+    assert store.ingest_staging_manifest(m, author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID}) == "registered"
+    assert store.ingest_staging_manifest(m, author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID}) == "duplicate"
+    entry = store.get_archive("Arc")
+    assert entry is not None and entry.manifest_on_discord is True
+    assert entry.expected_chunks["1"]["sha256"] == DATA_SHA
+
+    # Posted first, no chunks yet: the local manifest replaces it.
+    store = ArchiveTrackerStore(tmp_path / "b.json")
+    store.ingest_staging_manifest(fake, author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID}, channel_id="777")
+    assert store.register_local_manifest(m) == "registered"
+    entry = store.get_archive("Arc")
+    assert entry is not None and entry.channel_id == "" and entry.manifest_on_discord is False
+    assert entry.expected_chunks["1"]["sha256"] == DATA_SHA
+
+    # A different backup that already has chunks is never overwritten.
+    store = ArchiveTrackerStore(tmp_path / "c.json")
+    _record(store, fake, author=TRUSTED_ID)
+    assert store.register_local_manifest(m) == "conflict"
+
+
+def test_old_tracker_records_are_not_treated_as_hashed(tmp_path: Path) -> None:
+    m, _job, _root = _staged(tmp_path)
+    state = tmp_path / "tracker_state.json"
+    store = ArchiveTrackerStore(state)
+    _record(store, m, author=TRUSTED_ID)
+    raw = json.loads(state.read_text(encoding="utf-8"))
+
+    def strip(node: Any) -> None:  # back to the format written before this fix
+        if isinstance(node, dict):
+            node.pop("manifest_on_discord", None)
+            if "expected_sha256" in node:
+                node["sha256"] = node.pop("expected_sha256")
+            for v in node.values():
+                strip(v)
+        elif isinstance(node, list):
+            for v in node:
+                strip(v)
+
+    strip(raw)
+    state.write_text(json.dumps(raw), encoding="utf-8")
+    entry = ArchiveTrackerStore(state).get_archive("Arc")
+    assert entry is not None and entry.manifest_on_discord is True
+    rec = entry.recorded_chunks["1"]
+    assert rec["sha256"] is None and rec["expected_sha256"] == DATA_SHA
+
+
+def test_chunk_without_a_manifest_is_unverified(tmp_path: Path) -> None:
+    store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
+    res = store.record_uploaded_attachment(
+        filename="Loose.7z.001", size=4, message_id="1", channel_id="222", guild_id="111",
+        attachment_url="u", author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID},
+    )
+    assert res is not None and res[1].status == "UNVERIFIED"
 
 
 def test_cleanup_blocked_when_local_manifest_missing_or_other_bitwarden_item(tmp_path: Path) -> None:
@@ -507,10 +681,184 @@ def test_program_paths_need_the_app_password_and_a_trusted_folder(tmp_path: Path
     assert api._config.bw_path == ""
 
     monkeypatch.setattr("disbott.web_api.is_trusted_program_location", lambda *_a: True)
-    assert api.set_program_path("bitwardenPath", str(exe), PASSWORD)["ok"] is True
+    if _WINDOWS:  # not signed: needs an explicit approval on top
+        res = api.set_program_path("bitwardenPath", str(exe), PASSWORD)
+        assert res["ok"] is False and res["needsApproval"] is True
+        assert api._config.bw_path == ""
+    assert api.set_program_path("bitwardenPath", str(exe), PASSWORD, True)["ok"] is True
     assert AppConfig.load(tmp_path).bw_path == str(exe)
     assert api.set_program_path("bitwardenPath", "", PASSWORD)["ok"] is True
     assert AppConfig.load(tmp_path).bw_path == ""
+
+
+def _signed(monkeypatch: pytest.MonkeyPatch, status: str, publisher: str = "", admin_only: bool = False) -> None:
+    from disbott import signatures
+
+    monkeypatch.setattr(signatures, "read_signature", lambda _p, cached=False: signatures.Signature(status, publisher))
+    monkeypatch.setattr(signatures, "_is_admin_only", lambda _p: admin_only)
+
+
+def test_program_signature_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from disbott.signatures import check_program
+
+    exe = tmp_path / "bw.exe"
+    exe.write_bytes(b"MZ")
+
+    def verdict(kind: str = "bitwarden", approvals: Any = None) -> tuple[bool, bool, bool]:
+        trust = check_program(kind, exe, approvals=approvals or {})
+        return trust.allowed, trust.needs_approval, bool(trust.note)
+
+    _signed(monkeypatch, "valid", "Bitwarden Inc.")
+    assert verdict() == (True, False, False)
+    assert verdict("sevenzip") == (False, True, True)  # validly signed, but by somebody else
+    _signed(monkeypatch, "unsigned", admin_only=True)
+    assert verdict("sevenzip") == (True, False, True)  # the official 7-Zip: allowed, with a standing note
+    _signed(monkeypatch, "invalid", admin_only=True)
+    good = {"bitwarden": {"path": str(exe), "sha256": hashlib.sha256(b"MZ").hexdigest()}}
+    assert verdict(approvals=good) == (False, False, True)  # a broken signature cannot be approved away
+    _signed(monkeypatch, "unsigned")
+    assert verdict() == (False, True, True)
+    assert verdict(approvals=good) == (True, False, True)
+    exe.write_bytes(b"MX")  # swapped after the approval
+    assert verdict(approvals=good) == (False, True, True)
+
+
+@pytest.mark.skipif(not _WINDOWS, reason="Authenticode is Windows-only")
+def test_real_signature_check_detects_a_changed_file(tmp_path: Path) -> None:
+    from disbott.signatures import read_signature
+
+    python = Path(sys.executable)
+    sig = read_signature(python)
+    if sig.status != "valid":
+        pytest.skip("this Python is not signed")
+    assert sig.publisher == "Python Software Foundation"
+    data = bytearray(python.read_bytes())
+    data[5000] ^= 1
+    changed = tmp_path / "python.exe"
+    changed.write_bytes(data)
+    assert read_signature(changed).status == "invalid"
+    script = tmp_path / "bw.cmd"
+    script.write_text("@echo off", encoding="ascii")
+    assert read_signature(script).status == "unsigned"
+
+
+@pytest.mark.skipif(not _WINDOWS, reason="signature policy is Windows-only")
+def test_approvals_only_count_when_sealed_by_the_app_password(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    api, _ = _unlocked_api(tmp_path)
+    cfg = api._config
+    exe = tmp_path / "tools" / "bw.cmd"
+    exe.parent.mkdir()
+    exe.write_text("@echo off", encoding="ascii")
+    monkeypatch.setattr("disbott.config.find_bitwarden", lambda *_a, **_kw: exe)
+    assert cfg.resolve_bitwarden() is None
+    assert api.get_state()["health"]["bitwarden"] == "blocked"
+    with pytest.raises(DisbottError) as err:
+        cfg.require_bitwarden()
+    assert err.value.code == "ERR_PROGRAM_NOT_APPROVED"
+
+    # Editing config.json (DPAPI without the vault key) approves nothing.
+    forged = json.dumps({"bitwarden": {"path": str(exe), "sha256": hashlib.sha256(exe.read_bytes()).hexdigest()}})
+    cfg.approved_programs_enc = protect_secret(forged)
+    assert cfg.resolve_bitwarden() is None
+
+    # An empty path with approve covers the automatically detected program.
+    assert api.set_program_path("bitwardenPath", "", PASSWORD, True)["ok"] is True
+    assert AppConfig.load(tmp_path).require_bitwarden() == exe
+    assert "You approved exactly this file" in api.get_state()["settings"]["bitwardenNote"]
+    vault.lock()
+    assert AppConfig.load(tmp_path).resolve_bitwarden() is None  # no approvals while locked
+
+
+def test_bitwarden_client_checks_the_program_before_every_command(tmp_path: Path) -> None:
+    from disbott.bitwarden import BitwardenClient
+
+    exe = tmp_path / "bw.exe"
+    exe.write_bytes(b"MZ")
+    seen: list[Path] = []
+
+    def refuse(path: Path) -> None:
+        seen.append(path)
+        raise DisbottError("swapped", code="ERR_PROGRAM_SIGNATURE")
+
+    client = BitwardenClient(exe, verify=refuse)
+    with pytest.raises(DisbottError, match="swapped"):
+        client._run_bw(["status"])
+    assert seen == [exe]
+
+
+@pytest.mark.skipif(not _WINDOWS, reason="DPAPI is Windows-only")
+def test_private_titles_and_restore_journal_need_the_app_password(tmp_path: Path) -> None:
+    """H2 part 2: old files are bound to the password on unlock, new ones are written that way."""
+    from disbott.models import RetrievalState
+    from disbott.staging import _record_private_title_mapping
+
+    titles = tmp_path / "bot_data" / "private_titles.json"
+    titles.parent.mkdir()
+    journal = tmp_path / "restore" / "Arc" / "Arc.retrieval_state.json"
+    journal.parent.mkdir(parents=True)
+    _record_private_title_mapping(titles.parent, "vault_1", "Secret.docx")  # no password yet: DPAPI only
+    RetrievalState("Arc", extracted=True).save(journal)
+    assert "dpapi+k1" not in titles.read_text() + journal.read_text()
+    titles.rename(tmp_path / "keep")  # so that first-run setup is allowed
+    api, _ = _unlocked_api(tmp_path)
+    api.lock()
+    (tmp_path / "keep").rename(titles)
+    assert api.auth_submit(PASSWORD, "", 15)["ok"] is True
+
+    for path, field in ((titles, "dpapi_titles"), (journal, "dpapi_state")):
+        raw = json.loads(path.read_text())
+        assert raw["protected"] == "dpapi+k1" and raw[field].startswith("dpapi+k1:")
+    key = vault.current_key()
+    api.lock()
+    with pytest.raises(VaultLockedError):
+        RetrievalState.load_or_create(journal, "Arc")
+    # A job that started before the lock keeps its key, and does not downgrade the files.
+    assert RetrievalState.load_or_create(journal, "Arc", vault_key=key).extracted is True
+    _record_private_title_mapping(titles.parent, "vault_2", "Other.docx", vault_key=key)
+    raw = json.loads(titles.read_text())
+    from disbott.dpapi import unprotect_secret
+
+    assert json.loads(unprotect_secret(raw["dpapi_titles"], vault_key=key)) == {"vault_1": "Secret.docx", "vault_2": "Other.docx"}
+    # After a password reset the journal is unreadable; the restore starts a new one.
+    assert RetrievalState.load_or_create(journal, "Arc", vault_key=b"x" * 32).extracted is False
+
+
+def test_reset_covers_titles_damaged_configs_and_the_browser_session(tmp_path: Path) -> None:
+    assert stored_secrets_exist(tmp_path) is False
+    titles = tmp_path / "bot_data" / "private_titles.json"
+    titles.parent.mkdir()
+    damaged = tmp_path / "config.json.corrupt-20261222-120000"
+    broken = tmp_path / "config.json"
+    for path in (titles, damaged, broken):
+        path.write_text("{ not json", encoding="utf-8")
+        assert stored_secrets_exist(tmp_path) is True, path.name
+        path.unlink()
+    for path in (titles, damaged, broken):
+        path.write_text("{ not json", encoding="utf-8")
+    session = tmp_path / "browser_profile" / "Default" / "Cookies"
+    session.parent.mkdir(parents=True)
+    session.write_bytes(b"session")
+    removed = reset_stored_secrets(tmp_path)
+    assert "Discord browser session" in removed and damaged.name in removed
+    assert not session.exists() and not damaged.exists() and not broken.exists() and not titles.exists()
+    assert stored_secrets_exist(tmp_path) is False
+
+
+def test_upload_bridge_rejects_a_non_ascii_token_cleanly(tmp_path: Path) -> None:
+    from disbott.uploader import LocalUploadServer
+
+    m, job, _root = _staged(tmp_path)
+    server = LocalUploadServer(m, job / "Arc.staging.json")
+    port = server.start()
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(
+                f"GET /manifest HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://discord.com\r\n"
+                "X-Disbott-Token: t\u00f6ken\r\n\r\n".encode("latin-1")
+            )
+            assert b" 403 " in sock.recv(200)
+    finally:
+        server.stop()
 
 
 def test_trusted_uploader_ids_are_validated_in_settings(tmp_path: Path) -> None:
@@ -562,6 +910,72 @@ def test_private_title_mode_is_on_by_default_but_explicit_choice_is_kept(tmp_pat
     assert AppConfig.load(tmp_path).private_title_mode is True
     (tmp_path / "config.json").write_text(json.dumps({"private_title_mode": False}), encoding="utf-8")
     assert AppConfig.load(tmp_path).private_title_mode is False
+    # A config from before the setting existed is not a new install: its names stay as they were.
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    assert AppConfig.load(tmp_path).private_title_mode is False
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_nothing_posted_on_discord_carries_the_source_hash(tmp_path: Path, private: bool) -> None:
+    """L2/A2: the bridge serves a public copy of the manifest; the local file keeps the hash."""
+    import requests
+
+    from disbott.uploader import LocalUploadServer
+
+    m, job, _root = _staged(tmp_path)
+    m.private_title = private
+    m.original_size = 987654321
+    mp = job / "Arc.staging.json"
+    m.save(mp)
+    server = LocalUploadServer(m, mp)
+    server.start()
+    try:
+        base = f"http://127.0.0.1:{server.port}"
+        hdrs = {"Origin": "https://discord.com", "X-Disbott-Token": server.token}
+        listing = requests.get(f"{base}/manifest", headers=hdrs, timeout=5).json()
+        posted = requests.get(f"{base}/files/Arc.staging.json", headers=hdrs, timeout=5).content
+        tail = requests.get(f"{base}/files/Arc.staging.json", headers={**hdrs, "Range": "bytes=10-"}, timeout=5).content
+    finally:
+        server.stop()
+    assert next(f["size"] for f in listing["files"] if f["name"] == "Arc.staging.json") == len(posted)
+    assert tail == posted[10:]
+    assert m.original_sha256 is not None
+    assert m.original_sha256 not in posted.decode() + json.dumps(listing)
+    assert ("987654321" in posted.decode()) is not private
+    # Still a valid manifest for a new PC, and the file on disk is unchanged.
+    remote = StagingManifest.from_dict(json.loads(posted))
+    assert remote.original_sha256 is None and remote.original_size == (None if private else 987654321)
+    assert remote.chunks == m.chunks
+    assert StagingManifest.load(mp).original_sha256 == m.original_sha256
+
+
+def test_index_attached_on_discord_has_no_source_hash(tmp_path: Path) -> None:
+    import asyncio
+
+    from disbott.bot.discord_bot import DisbottTrackerBot
+
+    m, _job, _root = _staged(tmp_path)
+
+    async def run() -> bytes:
+        bot = DisbottTrackerBot(AppConfig(base_dir=tmp_path))
+        _record(bot.store, m, author=TRUSTED_ID)
+        return bot._public_index_file("Arc", "Arc.index.json").fp.read()
+
+    posted = asyncio.run(run())
+    assert m.original_sha256 is not None and m.original_sha256.encode() not in posted
+    assert json.loads(posted)["original_size"] is None  # its Bitwarden name is the archive name: private
+    local = ArchiveTrackerStore(tmp_path / "bot_data" / "tracker_state.json").build_index_manifest("Arc")
+    assert local is not None and local.original_sha256 == m.original_sha256
+
+
+def test_source_facts_come_from_the_bitwarden_notes() -> None:
+    from disbott.retrieval import source_facts_from_notes
+
+    sha = "Ab" * 32
+    notes = f"Source Name: x\nSource Size: 1234 bytes (1.21 KiB)\nSource SHA-256: {sha} (directory tree)\n"
+    assert source_facts_from_notes(notes) == (sha.lower(), 1234)
+    assert source_facts_from_notes(None) == (None, None)
+    assert source_facts_from_notes("[FAILED_ENCRYPTION] a.7z") == (None, None)
 
 
 def test_upload_bridge_caps_concurrent_connections(tmp_path: Path) -> None:

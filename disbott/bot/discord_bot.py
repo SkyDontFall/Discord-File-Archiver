@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 from typing import Any, Callable
@@ -250,6 +251,7 @@ class DisbottTrackerBot(discord.Client):
         if not message.attachments or not self._is_trusted_author(message.author):
             return touched
         author_id = str(message.author.id)
+        trusted = self.trusted_uploader_ids()
         guild_id = str(message.guild.id) if message.guild else "@me"
         channel_id = str(message.channel.id)
         msg_id = str(message.id)
@@ -262,6 +264,8 @@ class DisbottTrackerBot(discord.Client):
                     staging = StagingManifest.from_dict(json.loads(raw_bytes.decode("utf-8")))
                     outcome = self.store.ingest_staging_manifest(
                         staging,
+                        author_id=author_id,
+                        trusted_ids=trusted,
                         guild_id=guild_id,
                         channel_id=channel_id,
                     )
@@ -272,8 +276,8 @@ class DisbottTrackerBot(discord.Client):
                             staging.archive_name,
                         )
                         continue
-                    if outcome == "duplicate":
-                        _LOG.debug("Staging manifest for '%s' already registered.", staging.archive_name)
+                    if outcome != "registered":
+                        _LOG.debug("Staging manifest for '%s' not registered: %s.", staging.archive_name, outcome)
                         continue
                     touched.add(staging.archive_name)
                     _LOG.info("Registered staging manifest for '%s' (%d chunks)", staging.archive_name, staging.total_chunks)
@@ -291,6 +295,7 @@ class DisbottTrackerBot(discord.Client):
                     attachment_url=att.url,
                     uploaded_at=uploaded_at,
                     author_id=author_id,
+                    trusted_ids=trusted,
                 )
                 if res is not None:
                     entry, chunk = res
@@ -377,7 +382,7 @@ class DisbottTrackerBot(discord.Client):
                             f"🎉 All **{ev.expected_total}** segments for `{entry.archive_filename}` are uploaded "
                             f"and verified! Import the attached index file into Disbott to manage or restore."
                         ),
-                        file=discord.File(str(index_path), filename=index_path.name),
+                        file=self._public_index_file(archive_name, index_path.name),
                     )
                 except discord.Forbidden as exc:
                     _LOG.warning(
@@ -386,6 +391,12 @@ class DisbottTrackerBot(discord.Client):
                         index_path,
                         exc,
                     )
+
+    def _public_index_file(self, archive_name: str, filename: str) -> discord.File:
+        """The index as a Discord attachment, without the source hash (the exported file keeps it)."""
+        index = self.store.build_index_manifest(archive_name)
+        assert index is not None  # callers have just exported it
+        return discord.File(io.BytesIO(index.public_bytes()), filename=filename)
 
     def _register_commands(self) -> None:
         @self.tree.command(name="track", description="Register expected chunk count for an archive.")
@@ -429,7 +440,7 @@ class DisbottTrackerBot(discord.Client):
                             f"🎉 All **{ev.expected_total}** segments for `{entry.archive_filename}` are uploaded "
                             "and verified!"
                         ),
-                        file=discord.File(str(index_path), filename=index_path.name),
+                        file=self._public_index_file(clean_name, index_path.name),
                     )
 
         @self.tree.command(name="status", description="Check uploaded vs missing segments for an archive.")
@@ -554,7 +565,7 @@ class DisbottTrackerBot(discord.Client):
             )
             await interaction.response.send_message(
                 content=f"{note}\nImport `{out_path.name}` into Disbott.",
-                file=discord.File(str(out_path), filename=out_path.name),
+                file=self._public_index_file(clean, out_path.name),
                 ephemeral=True,
             )
 
@@ -577,6 +588,8 @@ def _join_bounded(lines: list[str], *, max_chars: int = 960, overflow_label: str
 def _build_status_embed(entry: TrackedArchive, ev: ArchiveEvaluation) -> discord.Embed:
     color = discord.Color.green() if ev.is_complete else discord.Color.orange()
     total_str = str(ev.expected_total) if ev.expected_total is not None else "?"
+    sizes_known = all(rec.get("status") != "UNVERIFIED" for rec in entry.recorded_chunks.values())
+    complete_label = "✅ Complete & Verified" if sizes_known else "✅ Complete (no manifest to check sizes against)"
     embed = discord.Embed(
         title=f"📦 Archive Tracker: {entry.archive_filename}"[:250],
         color=color,
@@ -588,7 +601,7 @@ def _build_status_embed(entry: TrackedArchive, ev: ArchiveEvaluation) -> discord
     )
     embed.add_field(
         name="Status",
-        value="✅ Complete & Verified" if ev.is_complete else "⏳ Waiting for segments",
+        value=complete_label if ev.is_complete else "⏳ Waiting for segments",
         inline=True,
     )
     if ev.missing_filenames:

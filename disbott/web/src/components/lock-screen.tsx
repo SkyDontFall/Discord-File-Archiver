@@ -70,7 +70,7 @@ export function LockScreen() {
               delete it, someone may be trying to get past the lock.
             </p>
             <p className="mt-2 text-sm text-muted-foreground">
-              To continue, wipe the stored bot token and tracker data, then set a new password. Your backups on Discord and
+              To continue, wipe the stored bot token, tracker data and Discord browser sign-in, then set a new password. Your backups on Discord and
               in Bitwarden are not touched; Scan Discord rebuilds the tracker afterwards.
             </p>
           </div>

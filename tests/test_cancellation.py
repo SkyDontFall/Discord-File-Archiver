@@ -161,7 +161,7 @@ def test_cancelled_download_keeps_part_file_and_skips_network(tmp_path: Path) ->
 class _ReadyBw:
     session_key = "sess"
 
-    def __init__(self, *_a: Any) -> None: ...
+    def __init__(self, *_a: Any, **_kw: Any) -> None: ...
 
     def status(self) -> Any:
         from disbott.bitwarden import BitwardenStatus
