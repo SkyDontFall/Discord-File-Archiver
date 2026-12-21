@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -12,9 +13,10 @@ import threading
 import time
 from typing import Any, Callable, TypeVar
 
-from .dpapi import create_private_file, protect_secret, unprotect_secret
-from .exceptions import ManifestError
+from .dpapi import VaultLockedError, create_private_file, is_vault_sealed, protect_secret, unprotect_secret
+from .exceptions import DisbottError, ManifestError
 
+_LOG = logging.getLogger("disbott.models")
 _T = TypeVar("_T")
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -393,25 +395,35 @@ class RetrievalState:
             updated_at=str(data.get("updated_at", utc_now_iso())),
         )
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Path, *, vault_key: bytes | None = None) -> None:
+        """Write the journal, bound to the app password when ``vault_key`` (or the open vault) is there."""
         self.updated_at = utc_now_iso()
         inner = self.to_dict()
         if os.name == "nt":
+            sealed = protect_secret(json.dumps(inner, ensure_ascii=False), use_vault=True, vault_key=vault_key)
             payload: dict[str, Any] = {
-                "protected": "dpapi",
-                "dpapi_state": protect_secret(json.dumps(inner, ensure_ascii=False)),
+                "protected": "dpapi+k1" if is_vault_sealed(sealed) else "dpapi",
+                "dpapi_state": sealed,
             }
         else:
             payload = inner
         save_json_atomic(path, payload, private=True)
 
     @classmethod
-    def load_or_create(cls, path: Path, archive_name: str) -> "RetrievalState":
+    def load_or_create(cls, path: Path, archive_name: str, *, vault_key: bytes | None = None) -> "RetrievalState":
         if path.exists():
             raw = load_json_dict(path)
             if "dpapi_state" in raw:
-                decrypted = json.loads(unprotect_secret(str(raw["dpapi_state"]), require_dpapi_on_windows=True))
-                return cls.from_dict(decrypted)
+                try:
+                    plain = unprotect_secret(str(raw["dpapi_state"]), require_dpapi_on_windows=True, vault_key=vault_key)
+                except VaultLockedError:
+                    raise
+                except DisbottError as exc:
+                    # Sealed under an app password that was reset. Nothing is lost: the downloaded chunks
+                    # are hashed again before they are reused.
+                    _LOG.warning("Starting a new restore journal for '%s': %s", archive_name, exc)
+                    return cls(archive_name=archive_name)
+                return cls.from_dict(json.loads(plain))
             if os.name == "nt":
                 raise ManifestError(
                     "Unprotected retrieval state is not allowed on Windows.",

@@ -43,6 +43,7 @@ function initialState(): AppState {
       resolvedSevenZip: "C:\\Program Files\\7-Zip\\7z.exe",
       resolvedBitwarden: "C:\\Users\\you\\AppData\\Roaming\\npm\\bw.exe",
       sevenZipPathTrusted: true,
+      sevenZipNote: "This 7-Zip is not signed. It is accepted because only an administrator can change that folder.",
       bitwardenPathTrusted: true,
       trustedUploaderIds: [],
       trustedUploaderFallback: ["123456789012345678"],
@@ -317,8 +318,12 @@ export function createMockBackend(): Backend {
       push("settings", "backup")
       return ok()
     },
-    set_program_path: (kind: string, path: string, pw: string) => {
+    set_program_path: (kind: string, path: string, pw: string, approve?: boolean) => {
       if (!pw) return fail("Incorrect app password.")
+      const note = `This ${kind === "sevenZipPath" ? "7-Zip" : "Bitwarden CLI"} is not signed`
+      if (path && !approve) return { ok: false, error: `${note}, so it needs your approval before it can run.`, needsApproval: true }
+      if (kind === "sevenZipPath") s.settings.sevenZipNote = path ? `${note}. You approved exactly this file.` : ""
+      else s.settings.bitwardenNote = path ? `${note}. You approved exactly this file.` : ""
       if (kind === "sevenZipPath") s.settings.sevenZipPath = path
       else s.settings.bitwardenPath = path
       push("settings")

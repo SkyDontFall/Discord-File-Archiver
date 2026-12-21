@@ -183,7 +183,7 @@ def test_start_staging_asks_for_bitwarden_when_locked(tmp_path: Path, monkeypatc
     class _FakeBw:
         session_key = None
 
-        def __init__(self, *_a: Any) -> None: ...
+        def __init__(self, *_a: Any, **_kw: Any) -> None: ...
 
         def status(self) -> BitwardenStatus:
             return BitwardenStatus(status="locked")

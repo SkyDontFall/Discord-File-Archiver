@@ -88,8 +88,9 @@ export interface TrackedArchive {
 export interface Health {
   bot: "online" | "offline" | "starting" | "stopping"
   botError: string | null
-  bitwarden: "unlocked" | "locked" | "missing"
-  sevenZip: "ok" | "missing"
+  /** "blocked": installed, but its signature is broken or it still needs approval. */
+  bitwarden: "unlocked" | "locked" | "missing" | "blocked"
+  sevenZip: "ok" | "missing" | "blocked"
   forum: string | null
   uploadPort: number | null
   uploading: boolean
@@ -119,6 +120,14 @@ export interface Settings {
   /** False when the configured path is outside the standard install folders (it is then ignored). */
   sevenZipPathTrusted?: boolean
   bitwardenPathTrusted?: boolean
+  /** Why the program is accepted without its publisher's signature, or why it is refused. */
+  sevenZipNote?: string
+  bitwardenNote?: string
+  sevenZipBlocked?: boolean
+  bitwardenBlocked?: boolean
+  /** The app password can approve exactly this file (`set_program_path(..., approve)`). */
+  sevenZipNeedsApproval?: boolean
+  bitwardenNeedsApproval?: boolean
   /** Discord user IDs whose uploads count. Empty = the bot application's owner. */
   trustedUploaderIds?: string[]
   /** The bot owner's ID(s) in use while trustedUploaderIds is empty (once looked up). */
