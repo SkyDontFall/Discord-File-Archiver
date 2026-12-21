@@ -6,6 +6,7 @@ from datetime import datetime
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import threading
 from typing import Callable
@@ -21,6 +22,17 @@ from .preflight import check_disk_space
 from .sevenzip import SevenZipClient
 
 _LOG = logging.getLogger("disbott.retrieval")
+
+
+def source_facts_from_notes(notes: str | None) -> tuple[str | None, int | None]:
+    """``(sha256, size)`` of the original source, from the notes staging wrote into Bitwarden.
+
+    Files on Discord do not carry them (audit L2/A2).
+    """
+    text = str(notes or "")
+    sha = re.search(r"^Source SHA-256: ([0-9a-fA-F]{64})\b", text, re.MULTILINE)
+    size = re.search(r"^Source Size: (\d+) bytes\b", text, re.MULTILINE)
+    return (sha.group(1).lower() if sha else None), (int(size.group(1)) if size else None)
 
 
 def validate_index_completeness(index: IndexManifest) -> None:
@@ -154,11 +166,18 @@ def retrieve_and_restore(
 
     emit_overall("links", 2.0, "Checking Bitwarden secret")
     emit(f"Bitwarden: Looking up secret for '{index.archive_filename}'...")
-    _item, password = bw.get_archive_credentials(
+    item, password = bw.get_archive_credentials(
         index.archive_filename,
         item_name=index.bitwarden_item_name,
         item_id=index.bitwarden_item_id,
     )
+    noted_sha256, noted_size = source_facts_from_notes(item.get("notes"))
+    expected_sha256 = noted_sha256 or index.original_sha256
+    if index.original_size is None and noted_size is not None:
+        emit(f"Bitwarden: The original size is {format_bytes(noted_size)}; checking disk space for it...")
+        check_disk_space(
+            extracted_dir, noted_size + (remaining_download_bytes if same_drive else 0), safety_factor=1.05
+        )
     emit_overall("links", 5.0, "Refreshing Discord links")
 
     sorted_chunks = sorted(index.chunks, key=lambda c: c.index)
@@ -247,9 +266,15 @@ def retrieve_and_restore(
         raise
     state.extracted = True
 
-    if index.original_sha256 and index.original_name:
-        restored_target = partial_dir / index.original_name
-        verify_lbl = f"Verifying {index.original_name}"
+    if expected_sha256 is None:
+        emit(
+            "Warning: neither the Bitwarden notes nor the index has the source SHA-256, so the restored files "
+            "were not compared with the original (the archive itself passed 7-Zip's integrity test)."
+        )
+    else:
+        source_label = index.original_name or index.archive_name
+        restored_target = partial_dir / source_label
+        verify_lbl = f"Verifying {source_label}"
         pct_cb = (
             (lambda done, tot: emit_overall("extract", 96.0 + (done / max(1, tot)) * 3.5, verify_lbl))
             if overall_progress_cb is not None
@@ -257,29 +282,29 @@ def retrieve_and_restore(
         )
         actual_sha: str | None = None
         if restored_target.is_file():
-            emit(f"Verifying restored file SHA-256 for {index.original_name}...")
+            emit(f"Verifying restored file SHA-256 for {source_label}...")
             emit_overall("extract", 96.0, verify_lbl)
             actual_sha = compute_sha256(restored_target, progress_cb=pct_cb, cancel_event=cancel_event)
         elif restored_target.is_dir():
-            emit(f"Verifying restored folder SHA-256 for {index.original_name}...")
+            emit(f"Verifying restored folder SHA-256 for {source_label}...")
             emit_overall("extract", 96.0, verify_lbl)
             actual_sha = compute_directory_sha256(restored_target, progress_cb=pct_cb, cancel_event=cancel_event)
         else:
             top_entries = sorted(partial_dir.iterdir(), key=lambda p: p.name)
             if top_entries:
-                emit(f"Verifying restored tree SHA-256 for {index.original_name}...")
+                emit(f"Verifying restored tree SHA-256 for {source_label}...")
                 emit_overall("extract", 96.0, verify_lbl)
                 actual_sha = compute_sources_sha256(top_entries, progress_cb=pct_cb, cancel_event=cancel_event)
         if actual_sha is not None:
-            if actual_sha.lower() != index.original_sha256.lower():
+            if actual_sha.lower() != expected_sha256.lower():
                 raise DisbottError(
-                    f"Restored output SHA-256 mismatch for '{index.original_name}'!",
+                    f"Restored output SHA-256 mismatch for '{source_label}'!",
                     code="ERR_RESTORED_HASH_MISMATCH",
                     remediation=(
                         f"The extracted files were left in {partial_dir} for inspection. "
                         "Re-run retrieval to re-verify downloaded chunks."
                     ),
-                    details={"expected": index.original_sha256, "actual": actual_sha},
+                    details={"expected": expected_sha256, "actual": actual_sha},
                 )
             state.verified_output = True
 

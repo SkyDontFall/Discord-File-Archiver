@@ -18,7 +18,8 @@ Disbott packages large files and folders into AES-256 encrypted **7-Zip** split 
   - Bot token and tracker state encrypted with **Windows DPAPI plus a key unwrapped by the app password**, so another program running as you cannot read them while Disbott is locked. Retrieval state uses plain DPAPI.
   - Private files (`config.json`, `auth.json`, `bot_data/`, the Playwright profile) get an **owner-only ACL** when they are created.
   - **Trusted uploaders**: only files posted by your own Discord account count as uploaded, so another forum member cannot fake an upload and get your only local copy deleted.
-  - **Private Title Mode** (on by default) hides source names in Forum post titles and archive filenames, plus path-stripped `.staging.json` manifests.
+  - **Private Title Mode** (on by default for new installs) hides source names in Forum post titles and archive filenames, and the exact source size.
+  - The **source SHA-256 is never posted on Discord**: a hash of a well-known file would prove what the backup contains. It stays in the Bitwarden notes and in the local `.staging.json`, and a restore reads it from Bitwarden. Posts made by older versions still contain it, so delete and re-upload those backups if that matters to you. Do not post files from the staging folder by hand: the `.staging.json` there is the private copy.
   - Secrets passed strictly via `stdin` or transient subprocess `env` (never CLI arguments) and scrubbed from `logs/`.
   - The desktop window runs under a strict Content Security Policy and cannot navigate away from the local UI.
 

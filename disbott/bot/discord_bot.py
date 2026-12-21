@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 from typing import Any, Callable
@@ -381,7 +382,7 @@ class DisbottTrackerBot(discord.Client):
                             f"🎉 All **{ev.expected_total}** segments for `{entry.archive_filename}` are uploaded "
                             f"and verified! Import the attached index file into Disbott to manage or restore."
                         ),
-                        file=discord.File(str(index_path), filename=index_path.name),
+                        file=self._public_index_file(archive_name, index_path.name),
                     )
                 except discord.Forbidden as exc:
                     _LOG.warning(
@@ -390,6 +391,12 @@ class DisbottTrackerBot(discord.Client):
                         index_path,
                         exc,
                     )
+
+    def _public_index_file(self, archive_name: str, filename: str) -> discord.File:
+        """The index as a Discord attachment, without the source hash (the exported file keeps it)."""
+        index = self.store.build_index_manifest(archive_name)
+        assert index is not None  # callers have just exported it
+        return discord.File(io.BytesIO(index.public_bytes()), filename=filename)
 
     def _register_commands(self) -> None:
         @self.tree.command(name="track", description="Register expected chunk count for an archive.")
@@ -433,7 +440,7 @@ class DisbottTrackerBot(discord.Client):
                             f"🎉 All **{ev.expected_total}** segments for `{entry.archive_filename}` are uploaded "
                             "and verified!"
                         ),
-                        file=discord.File(str(index_path), filename=index_path.name),
+                        file=self._public_index_file(clean_name, index_path.name),
                     )
 
         @self.tree.command(name="status", description="Check uploaded vs missing segments for an archive.")
@@ -558,7 +565,7 @@ class DisbottTrackerBot(discord.Client):
             )
             await interaction.response.send_message(
                 content=f"{note}\nImport `{out_path.name}` into Disbott.",
-                file=discord.File(str(out_path), filename=out_path.name),
+                file=self._public_index_file(clean, out_path.name),
                 ephemeral=True,
             )
 

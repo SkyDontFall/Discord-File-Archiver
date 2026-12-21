@@ -736,6 +736,72 @@ def test_private_title_mode_is_on_by_default_but_explicit_choice_is_kept(tmp_pat
     assert AppConfig.load(tmp_path).private_title_mode is True
     (tmp_path / "config.json").write_text(json.dumps({"private_title_mode": False}), encoding="utf-8")
     assert AppConfig.load(tmp_path).private_title_mode is False
+    # A config from before the setting existed is not a new install: its names stay as they were.
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    assert AppConfig.load(tmp_path).private_title_mode is False
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_nothing_posted_on_discord_carries_the_source_hash(tmp_path: Path, private: bool) -> None:
+    """L2/A2: the bridge serves a public copy of the manifest; the local file keeps the hash."""
+    import requests
+
+    from disbott.uploader import LocalUploadServer
+
+    m, job, _root = _staged(tmp_path)
+    m.private_title = private
+    m.original_size = 987654321
+    mp = job / "Arc.staging.json"
+    m.save(mp)
+    server = LocalUploadServer(m, mp)
+    server.start()
+    try:
+        base = f"http://127.0.0.1:{server.port}"
+        hdrs = {"Origin": "https://discord.com", "X-Disbott-Token": server.token}
+        listing = requests.get(f"{base}/manifest", headers=hdrs, timeout=5).json()
+        posted = requests.get(f"{base}/files/Arc.staging.json", headers=hdrs, timeout=5).content
+        tail = requests.get(f"{base}/files/Arc.staging.json", headers={**hdrs, "Range": "bytes=10-"}, timeout=5).content
+    finally:
+        server.stop()
+    assert next(f["size"] for f in listing["files"] if f["name"] == "Arc.staging.json") == len(posted)
+    assert tail == posted[10:]
+    assert m.original_sha256 is not None
+    assert m.original_sha256 not in posted.decode() + json.dumps(listing)
+    assert ("987654321" in posted.decode()) is not private
+    # Still a valid manifest for a new PC, and the file on disk is unchanged.
+    remote = StagingManifest.from_dict(json.loads(posted))
+    assert remote.original_sha256 is None and remote.original_size == (None if private else 987654321)
+    assert remote.chunks == m.chunks
+    assert StagingManifest.load(mp).original_sha256 == m.original_sha256
+
+
+def test_index_attached_on_discord_has_no_source_hash(tmp_path: Path) -> None:
+    import asyncio
+
+    from disbott.bot.discord_bot import DisbottTrackerBot
+
+    m, _job, _root = _staged(tmp_path)
+
+    async def run() -> bytes:
+        bot = DisbottTrackerBot(AppConfig(base_dir=tmp_path))
+        _record(bot.store, m, author=TRUSTED_ID)
+        return bot._public_index_file("Arc", "Arc.index.json").fp.read()
+
+    posted = asyncio.run(run())
+    assert m.original_sha256 is not None and m.original_sha256.encode() not in posted
+    assert json.loads(posted)["original_size"] is None  # its Bitwarden name is the archive name: private
+    local = ArchiveTrackerStore(tmp_path / "bot_data" / "tracker_state.json").build_index_manifest("Arc")
+    assert local is not None and local.original_sha256 == m.original_sha256
+
+
+def test_source_facts_come_from_the_bitwarden_notes() -> None:
+    from disbott.retrieval import source_facts_from_notes
+
+    sha = "Ab" * 32
+    notes = f"Source Name: x\nSource Size: 1234 bytes (1.21 KiB)\nSource SHA-256: {sha} (directory tree)\n"
+    assert source_facts_from_notes(notes) == (sha.lower(), 1234)
+    assert source_facts_from_notes(None) == (None, None)
+    assert source_facts_from_notes("[FAILED_ENCRYPTION] a.7z") == (None, None)
 
 
 def test_upload_bridge_caps_concurrent_connections(tmp_path: Path) -> None:
