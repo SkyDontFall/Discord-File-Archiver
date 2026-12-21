@@ -466,12 +466,17 @@ def test_private_files_get_an_owner_only_acl(tmp_path: Path) -> None:
         assert len(aces) == 1, out
         assert "Everyone" not in out and "BUILTIN\\Users" not in out and "Authenticated Users" not in out
     # .NET instead of Get-Acl: started from PowerShell 7 (as in CI), Windows PowerShell finds the newer
-    # version of the module Get-Acl lives in and cannot load it.
-    sddl = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", f"[System.IO.File]::GetAccessControl('{target}').Sddl"],
-        capture_output=True, text=True, check=True,
+    # version of the module Get-Acl lives in and cannot load it. Rules are read as SIDs because SDDL text
+    # abbreviates well-known accounts (the built-in Administrator is "LA").
+    script = (
+        f"$acl = [System.IO.File]::GetAccessControl('{target}'); $acl.AreAccessRulesProtected; "
+        "$acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | "
+        "ForEach-Object { '{0} {1} {2}' -f $_.IdentityReference, $_.AccessControlType, $_.FileSystemRights }"
+    )
+    acl = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True, check=True
     ).stdout
-    assert "D:P" in sddl and sid in sddl
+    assert acl.splitlines() == ["True", f"{sid} Allow FullControl"]
 
 
 def test_explicit_program_paths_outside_install_folders_are_ignored(tmp_path: Path) -> None:
