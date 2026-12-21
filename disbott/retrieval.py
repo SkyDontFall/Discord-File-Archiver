@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import logging
 import os
 from pathlib import Path
+import shutil
 import threading
 from typing import Callable
 
@@ -65,7 +67,11 @@ def retrieve_and_restore(
 
     Setting ``cancel_event`` stops at the next checkpoint (7-Zip is killed immediately) and raises
     OperationCancelledError. Verified chunks and the current ``.part`` download are kept so the
-    next run resumes; a cancelled extraction may leave partial files in the output folder.
+    next run resumes.
+
+    Extraction goes into a fresh hidden ``.<name>.partial-<time>`` folder next to the output folder
+    and is moved into place only after the SHA-256 check, so existing files are never overwritten
+    (audit L4). A name that already exists in the output folder stops the restore instead.
     """
     def emit(msg: str) -> None:
         _LOG.info(msg)
@@ -117,6 +123,12 @@ def retrieve_and_restore(
 
     restore_root.mkdir(parents=True, exist_ok=True)
     extracted_dir.mkdir(parents=True, exist_ok=True)
+    if index.original_name and (extracted_dir / index.original_name).exists():
+        raise DisbottError(
+            f"'{index.original_name}' already exists in {extracted_dir}.",
+            code="ERR_RESTORE_TARGET_EXISTS",
+            remediation="Choose an empty restore folder, or move the existing copy away first.",
+        )
     same_drive = os.stat(restore_root).st_dev == os.stat(extracted_dir).st_dev
     if same_drive:
         emit(f"Pre-flight: Checking disk space (~{format_bytes(needed_disk_bytes)} needed for remaining chunks + extraction)...")
@@ -215,7 +227,8 @@ def retrieve_and_restore(
         cancel_event=cancel_event,
     )
 
-    emit(f"7-Zip: Extracting decrypted archive into {extracted_dir}...")
+    partial_dir = extracted_dir.parent / f".{extracted_dir.name}.partial-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    emit(f"7-Zip: Extracting decrypted archive into {extracted_dir} (via a temporary folder)...")
     emit_overall("extract", 76.0, "Decrypting and extracting")
 
     def _on_extract(pct: int) -> None:
@@ -225,15 +238,17 @@ def retrieve_and_restore(
 
     try:
         sz.extract_archive(
-            first_volume, extracted_dir, password, progress_cb=_on_extract, cancel_event=cancel_event
+            first_volume, partial_dir, password, progress_cb=_on_extract, cancel_event=cancel_event
         )
-    except OperationCancelledError:
-        emit(f"Restore cancelled during extraction; partial files may remain in {extracted_dir}.")
+    except BaseException as exc:
+        shutil.rmtree(partial_dir, ignore_errors=True)
+        if isinstance(exc, OperationCancelledError):
+            emit("Restore cancelled during extraction; the partly extracted files were removed.")
         raise
     state.extracted = True
 
     if index.original_sha256 and index.original_name:
-        restored_target = extracted_dir / index.original_name
+        restored_target = partial_dir / index.original_name
         verify_lbl = f"Verifying {index.original_name}"
         pct_cb = (
             (lambda done, tot: emit_overall("extract", 96.0 + (done / max(1, tot)) * 3.5, verify_lbl))
@@ -250,7 +265,7 @@ def retrieve_and_restore(
             emit_overall("extract", 96.0, verify_lbl)
             actual_sha = compute_directory_sha256(restored_target, progress_cb=pct_cb, cancel_event=cancel_event)
         else:
-            top_entries = sorted(extracted_dir.iterdir(), key=lambda p: p.name)
+            top_entries = sorted(partial_dir.iterdir(), key=lambda p: p.name)
             if top_entries:
                 emit(f"Verifying restored tree SHA-256 for {index.original_name}...")
                 emit_overall("extract", 96.0, verify_lbl)
@@ -260,15 +275,35 @@ def retrieve_and_restore(
                 raise DisbottError(
                     f"Restored output SHA-256 mismatch for '{index.original_name}'!",
                     code="ERR_RESTORED_HASH_MISMATCH",
-                    remediation="Re-run retrieval to re-verify downloaded chunks.",
+                    remediation=(
+                        f"The extracted files were left in {partial_dir} for inspection. "
+                        "Re-run retrieval to re-verify downloaded chunks."
+                    ),
                     details={"expected": index.original_sha256, "actual": actual_sha},
                 )
             state.verified_output = True
 
+    _move_into_place(partial_dir, extracted_dir)
     state.save(state_path)
     emit_overall("done", 100.0, "Done")
     emit(f"Restoration complete! Files extracted to {extracted_dir}")
     return extracted_dir
+
+
+def _move_into_place(partial_dir: Path, final_dir: Path) -> None:
+    """Move every extracted top-level entry into ``final_dir``, refusing to replace anything."""
+    entries = sorted(partial_dir.iterdir(), key=lambda p: p.name)
+    clashes = [e.name for e in entries if (final_dir / e.name).exists() or (final_dir / e.name).is_symlink()]
+    if clashes:
+        raise DisbottError(
+            f"Not overwriting existing item(s) in {final_dir}: {', '.join(clashes[:5])}",
+            code="ERR_RESTORE_TARGET_EXISTS",
+            remediation=f"The restored files are in {partial_dir}. Move them yourself, or restore into an empty folder.",
+        )
+    final_dir.mkdir(parents=True, exist_ok=True)
+    for entry in entries:
+        os.replace(entry, final_dir / entry.name)
+    shutil.rmtree(partial_dir, ignore_errors=True)
 
 
 def _build_url_provider(chunk: IndexChunk, dc: DiscordRestClient | None) -> Callable[[], str]:

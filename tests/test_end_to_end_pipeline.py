@@ -24,6 +24,8 @@ from disbott.sevenzip import SevenZipClient
 from disbott.staging import cleanup_verified_staging, prepare_and_stage, verify_staging_against_index
 from disbott.web_api import DisbottWebApi
 
+TRUSTED_ID = "555000000000000001"
+
 _SEVENZIP = find_sevenzip()
 
 
@@ -168,7 +170,7 @@ def test_full_staging_bot_tracking_and_retrieval_roundtrip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("disbott.downloader._ALLOW_INSECURE_LOCALHOST_FOR_TESTS", True)
-    cfg = AppConfig(base_dir=tmp_path, chunk_size_mb=990)
+    cfg = AppConfig(base_dir=tmp_path, chunk_size_mb=990, private_title_mode=False)
     bw = FakeBitwarden()
     sz = SevenZipClient(_SEVENZIP)
 
@@ -211,6 +213,7 @@ def test_full_staging_bot_tracking_and_retrieval_roundtrip(
             channel_id="222",
             guild_id="111",
             attachment_url="https://expired.cdn.invalid/old",  # Intentionally stale!
+            author_id=TRUSTED_ID,
         )
 
     index_path = store.export_index_file("ImportantBackup", cfg.resolved_bot_data_dir() / "indexes")
@@ -218,7 +221,7 @@ def test_full_staging_bot_tracking_and_retrieval_roundtrip(
 
     # Verify staging matches index before cleanup
     loaded_idx = IndexManifest.load(index_path)
-    ok, probs = verify_staging_against_index(loaded_idx, cfg.resolved_staging_dir())
+    ok, probs = verify_staging_against_index(loaded_idx, cfg.resolved_staging_dir(), trusted_ids={TRUSTED_ID})
     assert ok and not probs
 
     # Spin up local HTTP mock simulating Discord REST API + Range CDN
@@ -258,9 +261,9 @@ def test_full_staging_bot_tracking_and_retrieval_roundtrip(
         bad_idx = IndexManifest.load(index_path)
         bad_idx.verified_complete = False
         with pytest.raises(DisbottError):
-            cleanup_verified_staging(bad_idx, cfg.resolved_staging_dir())
+            cleanup_verified_staging(bad_idx, cfg.resolved_staging_dir(), trusted_ids={TRUSTED_ID})
 
-        removed = cleanup_verified_staging(loaded_idx, cfg.resolved_staging_dir())
+        removed = cleanup_verified_staging(loaded_idx, cfg.resolved_staging_dir(), trusted_ids={TRUSTED_ID})
         assert not removed.exists()
     finally:
         server.shutdown()
@@ -393,7 +396,6 @@ def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: 
     c2 = job_dir / f"{archive_filename}.002"
     c1.write_bytes(b"chunk-1-data")
     c2.write_bytes(b"chunk-2")
-    (job_dir / f"{archive_name}.staging.json").write_text("{}", encoding="utf-8")
 
     store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
     manifest = StagingManifest(
@@ -413,6 +415,8 @@ def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: 
             StagingChunk(2, c2.name, len(b"chunk-2"), "2" * 64),
         ],
     )
+    # Written directly: the atomic-save temp name would push this deliberately long path past MAX_PATH.
+    (job_dir / f"{archive_name}.staging.json").write_text(json.dumps(manifest.to_dict()), encoding="utf-8")
     store.register_staging_manifest(manifest, guild_id="111", channel_id="555")
     # Discord CDN strips '(' and ')' from uploaded attachment filenames
     discord_base = "Pentum_-_Smaller_FIles_Excluding_EnvAssets_and_faction_folders.7z"
@@ -423,6 +427,7 @@ def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: 
         channel_id="555",
         guild_id="111",
         attachment_url="https://cdn.example/001",
+        author_id=TRUSTED_ID,
     )
     store.record_uploaded_attachment(
         filename=f"{discord_base}.002",
@@ -431,18 +436,19 @@ def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: 
         channel_id="555",
         guild_id="111",
         attachment_url="https://cdn.example/002",
+        author_id=TRUSTED_ID,
     )
 
     index = store.build_index_manifest(archive_name)
     assert index is not None and index.verified_complete is True
 
-    ok, problems = verify_staging_against_index(index, staging_root)
+    ok, problems = verify_staging_against_index(index, staging_root, trusted_ids={TRUSTED_ID})
     assert ok and not problems
 
     # Extra unrecognized chunk on disk or size mismatch must still fail verification
     extra = job_dir / f"{archive_filename}.003"
     extra.write_bytes(b"stray")
-    ok_extra, probs_extra = verify_staging_against_index(index, staging_root)
+    ok_extra, probs_extra = verify_staging_against_index(index, staging_root, trusted_ids={TRUSTED_ID})
     assert not ok_extra
     assert any("003" in p for p in probs_extra)
     extra.unlink()
@@ -457,14 +463,14 @@ def test_verify_and_cleanup_staging_with_discord_normalized_filenames(tmp_path: 
         guild_id="111",
         channel_id="555",
         chunks=[
-            IndexChunk(1, f"{discord_base}.001", len(b"chunk-1-data"), "9001", "555", "111", "u1", "a1"),
-            IndexChunk(2, f"{discord_base}.002", len(b"chunk-2"), "9002", "555", "111", "u2", "a2"),
+            IndexChunk(1, f"{discord_base}.001", len(b"chunk-1-data"), "9001", "555", "111", "u1", "a1", "1" * 64, author_id=TRUSTED_ID),
+            IndexChunk(2, f"{discord_base}.002", len(b"chunk-2"), "9002", "555", "111", "u2", "a2", "2" * 64, author_id=TRUSTED_ID),
         ],
     )
-    ok_norm, probs_norm = verify_staging_against_index(norm_only_idx, staging_root)
+    ok_norm, probs_norm = verify_staging_against_index(norm_only_idx, staging_root, trusted_ids={TRUSTED_ID})
     assert ok_norm and not probs_norm
 
-    removed = cleanup_verified_staging(index, staging_root)
+    removed = cleanup_verified_staging(index, staging_root, trusted_ids={TRUSTED_ID})
     assert removed == job_dir.resolve()
     assert not job_dir.exists()
 

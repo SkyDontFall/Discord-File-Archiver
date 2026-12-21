@@ -10,6 +10,8 @@ import {
   RotateCcwIcon,
   ShieldCheckIcon,
   StethoscopeIcon,
+  TriangleAlertIcon,
+  UserCheckIcon,
 } from "lucide-react"
 import { useEffect, useState, type ReactNode } from "react"
 import { toast } from "sonner"
@@ -29,7 +31,7 @@ import { cn } from "@/lib/utils"
 
 const DEFAULT_BW_FORMAT = "DissBot - {datetime} - {original_name} - {encrypted_name}"
 
-type Dlg = null | "token" | "channels" | "guide" | "password" | "preflight"
+type Dlg = null | "token" | "channels" | "guide" | "password" | "preflight" | "sevenZipPath" | "bitwardenPath"
 
 export function SettingsPage() {
   const { state, run, applyState } = useDisbott()
@@ -70,6 +72,38 @@ export function SettingsPage() {
               {s.botTokenSet ? <Badge variant="secondary">Saved</Badge> : <Badge variant="outline">Not set</Badge>}
               <Button variant="outline" onClick={() => setDialog("token")}>
                 <KeyRoundIcon /> {s.botTokenSet ? "Replace…" : "Add token…"}
+              </Button>
+            </div>
+          </Row>
+          <Row
+            label="Trusted uploader IDs"
+            hint={
+              "Only backup files posted by these Discord accounts count as uploaded, and only their posts can be deleted. " +
+              ((s.trustedUploaderIds ?? []).length
+                ? "Separate several IDs with commas."
+                : (s.trustedUploaderFallback ?? []).length
+                  ? `Empty: the bot's owner (${(s.trustedUploaderFallback ?? []).join(", ")}) is trusted.`
+                  : "Empty: the bot's owner is trusted.")
+            }
+          >
+            <div className="flex gap-2">
+              <CommitInput
+                value={(s.trustedUploaderIds ?? []).join(", ")}
+                placeholder="Your Discord user ID"
+                onCommit={(v) => save({ trustedUploaderIds: v.split(/[\s,;]+/).filter(Boolean) })}
+                className="font-mono text-xs"
+              />
+              <Button
+                variant="outline"
+                disabled={!s.botTokenSet}
+                title="Look up the Discord account that owns your bot"
+                onClick={async () => {
+                  const res = await run("detect_trusted_uploader")
+                  const ids = (res.ids as string[] | undefined) ?? []
+                  if (res.ok && ids.length) void save({ trustedUploaderIds: ids })
+                }}
+              >
+                <UserCheckIcon /> Use bot owner
               </Button>
             </div>
           </Row>
@@ -141,10 +175,10 @@ export function SettingsPage() {
         {advanced && (
           <Section title="Tools" description="Where Disbott finds its helper programs, and upload timing.">
             <Row label="7-Zip" hint={s.resolvedSevenZip ? `Using ${s.resolvedSevenZip}` : "Not found. Install 7-Zip or point to 7z.exe."}>
-              <PathInput value={s.sevenZipPath} placeholder="Auto-detect" settingKey="sevenZipPath" onCommit={(v) => save({ sevenZipPath: v })} />
+              <ProgramPath value={s.sevenZipPath} trusted={s.sevenZipPathTrusted !== false} onChange={() => setDialog("sevenZipPath")} />
             </Row>
             <Row label="Bitwarden CLI" hint={s.resolvedBitwarden ? `Using ${s.resolvedBitwarden}` : "Not found. Install with winget install Bitwarden.CLI."}>
-              <PathInput value={s.bitwardenPath} placeholder="Auto-detect" settingKey="bitwardenPath" onCommit={(v) => save({ bitwardenPath: v })} />
+              <ProgramPath value={s.bitwardenPath} trusted={s.bitwardenPathTrusted !== false} onChange={() => setDialog("bitwardenPath")} />
             </Row>
             <Row label="Paste delay" hint="Pause between chunk uploads in Discord Web (this session only).">
               <div className="flex items-center gap-2">
@@ -161,6 +195,11 @@ export function SettingsPage() {
       <GuideDialog open={dialog === "guide"} onClose={() => setDialog(null)} />
       <PasswordDialog open={dialog === "password"} onClose={() => setDialog(null)} />
       <PreflightDialog open={dialog === "preflight"} onClose={() => setDialog(null)} />
+      <ProgramPathDialog
+        kind={dialog === "sevenZipPath" || dialog === "bitwardenPath" ? dialog : null}
+        current={dialog === "bitwardenPath" ? s.bitwardenPath : s.sevenZipPath}
+        onClose={() => setDialog(null)}
+      />
     </>
   )
 }
@@ -219,6 +258,88 @@ function PathInput({ value, settingKey, onCommit, placeholder }: { value: string
         Browse…
       </Button>
     </div>
+  )
+}
+
+/** Read-only program path with a Change button: changing it needs the app password (audit M2). */
+function ProgramPath({ value, trusted, onChange }: { value: string; trusted: boolean; onChange: () => void }) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="flex gap-2">
+        <Input readOnly value={value} placeholder="Auto-detect" className="font-mono text-xs" />
+        <Button variant="outline" onClick={onChange}>
+          Change…
+        </Button>
+      </div>
+      {!trusted && (
+        <p className="flex items-center gap-1.5 text-xs text-destructive">
+          <TriangleAlertIcon className="size-3.5" /> This path is outside the standard install folders, so it is ignored.
+        </p>
+      )}
+    </div>
+  )
+}
+
+function ProgramPathDialog({ kind, current, onClose }: { kind: "sevenZipPath" | "bitwardenPath" | null; current: string; onClose: () => void }) {
+  const { query } = useDisbott()
+  const [path, setPath] = useState(current)
+  const [password, setPassword] = useState("")
+  const [error, setError] = useState("")
+  useEffect(() => {
+    if (kind) setPath(current)
+  }, [kind, current])
+  const close = () => {
+    setPassword("")
+    setError("")
+    onClose()
+  }
+  const label = kind === "bitwardenPath" ? "Bitwarden CLI" : "7-Zip"
+  return (
+    <Dialog open={kind !== null} onOpenChange={(o) => !o && close()}>
+      <DialogContent className="sm:max-w-md">
+        <form
+          className="contents"
+          onSubmit={async (e) => {
+            e.preventDefault()
+            const res = await query<Result>("set_program_path", kind, path, password)
+            setPassword("")
+            if (res.ok) {
+              toast.success(`${label} path saved`)
+              close()
+            } else setError(res.error ?? "Could not save the path.")
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>Change the {label} program</DialogTitle>
+            <DialogDescription>
+              This program receives your archive passwords{kind === "bitwardenPath" ? " and Bitwarden session" : ""}, so changing it needs your app
+              password. Only programs in standard install folders (Program Files, %LOCALAPPDATA%\Programs, WinGet, npm, or Disbott's tools folder)
+              are accepted. Leave the path empty to detect it automatically.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex gap-2">
+            <Input value={path} placeholder="Auto-detect" onChange={(e) => setPath(e.target.value)} className="font-mono text-xs" />
+            <Button
+              type="button"
+              variant="outline"
+              onClick={async () => {
+                const res = await query<Result>("browse", kind)
+                if (res.ok && typeof res.path === "string") setPath(res.path)
+              }}
+            >
+              Browse…
+            </Button>
+          </div>
+          <Input type="password" placeholder="App password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          {error && <p className="text-sm text-destructive">{error}</p>}
+          <DialogFooter>
+            <Button type="submit" disabled={!password}>
+              Save
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   )
 }
 

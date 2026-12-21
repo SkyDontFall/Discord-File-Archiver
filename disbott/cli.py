@@ -15,7 +15,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from .auth import verify_cli_auth_if_configured
+from .auth import AppAuthManager, verify_cli_auth_if_configured
 from .bitwarden import BitwardenClient
 from .bot.discord_bot import run_bot
 from .browser_runner import BrowserUploadRunner
@@ -35,6 +35,7 @@ from .preflight import run_preflight_checks
 from .retrieval import retrieve_and_restore
 from .scan import sync_archive_with_discord
 from .staging import cleanup_verified_staging, prepare_and_stage, verify_staging_against_index
+from .trust import parse_user_ids, trusted_ids_for_config
 from .uploader import LocalUploadServer, resolve_staging_manifest
 
 _CONSOLE = Console()
@@ -89,13 +90,39 @@ def _cmd_preflight(config: AppConfig, args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
+def _read_token_from_stdin() -> str:
+    """Read a secret from stdin (one line), so it never appears in argv or shell history (audit N3)."""
+    if sys.stdin is None:
+        return ""
+    if sys.stdin.isatty():
+        return getpass("Discord Bot Token (hidden): ").strip()
+    return sys.stdin.readline().strip()
+
+
+def _ensure_app_password_for_secrets(config: AppConfig) -> None:
+    """Storing a secret needs an app password, otherwise it could not be bound to one (audit H2)."""
+    mgr = AppAuthManager(config.base_dir)
+    if mgr.is_configured():
+        return
+    _CONSOLE.print("[yellow]Set a Disbott app password first; it protects the stored bot token.[/yellow]")
+    first = getpass("New Disbott app password: ")
+    second = getpass("Repeat the app password: ")
+    if first != second:
+        raise DisbottError("The passwords do not match.", code="ERR_AUTH_MISMATCH")
+    mgr.setup_password(first)
+
+
 def _cmd_config(config: AppConfig, args: argparse.Namespace) -> int:
-    if args.bot_token is not None:
-        _CONSOLE.print(
-            "[yellow]Warning: Passing --bot-token on the command line exposes secrets in shell history; "
-            "prefer 'disbott config --interactive'.[/yellow]"
-        )
-        config.discord_bot_token = args.bot_token
+    if getattr(args, "bot_token_stdin", False):
+        tok = _read_token_from_stdin()
+        if not tok:
+            raise DisbottError("No bot token was provided on stdin.", code="ERR_CONFIG")
+        config.discord_bot_token = tok
+    if getattr(args, "trusted_uploader", None) is not None:
+        try:
+            config.trusted_uploader_ids = parse_user_ids(args.trusted_uploader)
+        except ValueError as exc:
+            raise DisbottError(str(exc), code="ERR_CONFIG") from exc
     if getattr(args, "channel_url", None):
         details = parse_discord_url_details(args.channel_url)
         if details is None:
@@ -141,6 +168,8 @@ def _cmd_config(config: AppConfig, args: argparse.Namespace) -> int:
         if mb.isdigit():
             config.chunk_size_mb = int(mb)
 
+    if config.discord_bot_token:
+        _ensure_app_password_for_secrets(config)
     saved = config.save()
     _CONSOLE.print(f"[green]✔ Configuration saved to {saved} (Bot token DPAPI-encrypted on Windows).[/green]")
     return 0
@@ -266,6 +295,7 @@ def _run_paste_upload(
                     guild_id=config.discord_guild_id,
                     state_file=resolved_bot_data / "tracker_state.json",
                     status_cb=lambda msg: _CONSOLE.print(f"[cyan]•[/cyan] {msg}"),
+                    trusted_ids=trusted_ids_for_config(config),
                 )
                 server.staging_live_override = sync_res.staging_live
                 _CONSOLE.print(
@@ -300,6 +330,10 @@ def _run_paste_upload(
                 return 1
             return 0
 
+        _CONSOLE.print(
+            "[bold yellow]Only paste scripts that this app printed on this PC. Never paste console code "
+            "from anyone else: that is how Discord accounts get stolen.[/bold yellow]"
+        )
         script = server.build_paste_script(delay_ms=delay_ms)
         copied = _try_copy_clipboard(script)
         _CONSOLE.print(
@@ -359,11 +393,12 @@ def _cmd_inspect(config: AppConfig, args: argparse.Namespace) -> int:
         )
 
     _CONSOLE.print(table)
-    ok, problems = verify_staging_against_index(index, config.resolved_staging_dir())
+    trusted = trusted_ids_for_config(config)
+    ok, problems = verify_staging_against_index(index, config.resolved_staging_dir(), trusted_ids=trusted)
     if ok:
         _CONSOLE.print("[green]✔ Index is 100% complete and matches local staging.[/green]")
         if args.clean_staging:
-            removed = cleanup_verified_staging(index, config.resolved_staging_dir())
+            removed = cleanup_verified_staging(index, config.resolved_staging_dir(), trusted_ids=trusted)
             _CONSOLE.print(f"[green]✔ Safely removed local staging folder: {removed}[/green]")
     else:
         _CONSOLE.print("[yellow]⚠️ Verification issues detected:[/yellow]")
@@ -397,11 +432,7 @@ def _cmd_bot(config: AppConfig, _args: argparse.Namespace) -> int:
 
 
 def _cmd_discover(config: AppConfig, args: argparse.Namespace) -> int:
-    if args.bot_token:
-        _CONSOLE.print(
-            "[yellow]Warning: Passing --bot-token on the command line exposes secrets in shell history.[/yellow]"
-        )
-    token = args.bot_token or config.discord_bot_token
+    token = _read_token_from_stdin() if getattr(args, "bot_token_stdin", False) else config.discord_bot_token
     dc = DiscordRestClient(token)
     info = dc.discover_servers_and_channels(forum_only=True)
 
@@ -459,7 +490,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cfg = sub.add_parser("config", help="Configure Discord Bot Token, Channel ID, and paths.")
     p_cfg.add_argument("--interactive", "-i", action="store_true", help="Prompt interactively.")
-    p_cfg.add_argument("--bot-token", help="Discord Bot Token (stored DPAPI-encrypted on Windows).")
+    p_cfg.add_argument(
+        "--bot-token-stdin",
+        action="store_true",
+        help="Read the Discord Bot Token from stdin (or a hidden prompt); it is never taken as an argument.",
+    )
+    p_cfg.add_argument(
+        "--trusted-uploader",
+        help="Comma-separated Discord user ID(s) whose uploads count (default: the bot application's owner).",
+    )
     p_cfg.add_argument("--channel-id", help="Target Discord Channel ID.")
     p_cfg.add_argument("--guild-id", help="Target Discord Guild/Server ID.")
     p_cfg.add_argument("--channel-url", help="Discord channel/forum/thread URL to extract Guild ID and Channel ID.")
@@ -492,7 +531,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("bot", help="Run the Discord Archive Tracker Bot.")
 
     p_dis = sub.add_parser("discover", help="Verify Bot Token, print OAuth2 Invite URL, and list Guild/Channel IDs.")
-    p_dis.add_argument("--bot-token", help="Discord Bot Token (defaults to saved config).")
+    p_dis.add_argument(
+        "--bot-token-stdin",
+        action="store_true",
+        help="Read a Discord Bot Token from stdin instead of using the saved one.",
+    )
     p_dis.add_argument("--open-invite", action="store_true", help="Open the Bot Invite URL in your default browser.")
 
     sub.add_parser("guide", help="Show step-by-step setup guide for Bot Token, IDs, Bitwarden, and Console Paste.")
@@ -503,8 +546,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     app_home = resolve_app_home()
-    config = AppConfig.load(app_home)
-    configure_logging(config.resolved_logs_dir())
 
     handlers = {
         "preflight": _cmd_preflight,
@@ -520,7 +561,12 @@ def main(argv: list[str] | None = None) -> int:
     _PROTECTED_COMMANDS = {"stage", "upload", "bot", "restore", "inspect", "config", "discover"}
     try:
         if args.command in _PROTECTED_COMMANDS:
+            # Gate first: the stored token is bound to the app password and only decrypts afterwards.
             verify_cli_auth_if_configured(app_home)
+        config = AppConfig.load(app_home, on_warning=lambda w: _CONSOLE.print(f"[yellow]{w}[/yellow]"))
+        configure_logging(config.resolved_logs_dir())
+        if config.needs_resave and config.discord_bot_token and args.command in _PROTECTED_COMMANDS:
+            config.save()
         return handlers[args.command](config, args)
     except OperationCancelledError as exc:
         _CONSOLE.print(f"[yellow]{exc.message}[/yellow]")

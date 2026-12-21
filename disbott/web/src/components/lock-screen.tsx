@@ -1,4 +1,4 @@
-import { LockKeyholeIcon, ShieldPlusIcon } from "lucide-react"
+import { LockKeyholeIcon, ShieldAlertIcon, ShieldPlusIcon } from "lucide-react"
 import { useState } from "react"
 
 import { Button } from "@/components/ui/button"
@@ -10,9 +10,13 @@ import type { AppState } from "@/lib/types"
 export function LockScreen() {
   const { state, query, applyState } = useDisbott()
   const setup = !state.auth.configured
+  // auth.json is gone but secrets are still stored: someone may have deleted it to get past the
+  // lock. Setup is refused until the stored secrets are wiped (security audit H2).
+  const needsReset = setup && !!state.auth.secretsWithoutPassword
   const [pw, setPw] = useState("")
   const [pw2, setPw2] = useState("")
   const [idle, setIdle] = useState("15")
+  const [resetText, setResetText] = useState("")
   const [error, setError] = useState("")
   const [busy, setBusy] = useState(false)
   const notice = error || state.auth.notice
@@ -34,6 +38,60 @@ export function LockScreen() {
       setPw2("")
       setBusy(false)
     }
+  }
+
+  async function reset(e: React.FormEvent) {
+    e.preventDefault()
+    setBusy(true)
+    try {
+      const res = await query<{ ok: boolean; error?: string; state?: AppState }>("reset_stored_secrets", resetText)
+      if (res.ok && res.state) {
+        setError("")
+        applyState(res.state)
+      } else setError(res.error ?? "Could not reset.")
+    } finally {
+      setResetText("")
+      setBusy(false)
+    }
+  }
+
+  if (needsReset) {
+    return (
+      <div className="relative flex h-full items-center justify-center overflow-hidden bg-background">
+        <div className="pointer-events-none absolute top-1/2 left-1/2 size-[640px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-destructive/10 blur-[120px]" />
+        <form onSubmit={reset} className="relative flex w-[380px] flex-col items-center gap-5 rounded-2xl border border-border bg-card/80 p-8 shadow-2xl backdrop-blur">
+          <div className="flex size-12 items-center justify-center rounded-xl bg-destructive/15 text-destructive">
+            <ShieldAlertIcon className="size-6" />
+          </div>
+          <div className="text-center">
+            <h1 className="text-lg font-semibold tracking-tight">App password file is missing</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Disbott's password file (auth.json) is gone, but a bot token or tracker data is still stored. If you did not
+              delete it, someone may be trying to get past the lock.
+            </p>
+            <p className="mt-2 text-sm text-muted-foreground">
+              To continue, wipe the stored bot token and tracker data, then set a new password. Your backups on Discord and
+              in Bitwarden are not touched; Scan Discord rebuilds the tracker afterwards.
+            </p>
+          </div>
+          <Input
+            autoFocus
+            placeholder="Type RESET to confirm"
+            value={resetText}
+            aria-invalid={!!error || undefined}
+            onChange={(e) => {
+              setResetText(e.target.value)
+              setError("")
+            }}
+            className="h-10"
+          />
+          {notice && <p className={error ? "-my-1 w-full text-sm text-destructive" : "-my-1 w-full text-sm text-muted-foreground"}>{notice}</p>}
+          <Button type="submit" variant="destructive" className="h-10 w-full" disabled={busy || resetText.trim().toUpperCase() !== "RESET"}>
+            Wipe stored secrets
+          </Button>
+        </form>
+      </div>
+    )
   }
 
   return (

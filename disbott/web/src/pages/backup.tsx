@@ -335,7 +335,7 @@ function SourceCard() {
             </Button>
           )}
           {advanced && backup.step === "upload" && backup.busy && (
-            <Button size="lg" variant="ghost" onClick={() => void run("copy_paste_script")} title="Fallback if automation can't drive Discord: paste into the DevTools console">
+            <Button size="lg" variant="ghost" onClick={() => void run("copy_paste_script")} title="Fallback if automation can't drive Discord. Only paste scripts Disbott made on this PC; never paste console code from anyone else.">
               <ClipboardCopyIcon /> Copy console script
             </Button>
           )}

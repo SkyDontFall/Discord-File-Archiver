@@ -14,10 +14,13 @@ Disbott packages large files and folders into AES-256 encrypted **7-Zip** split 
 - **Passive Official Tracker Bot**: Listens to channel and thread messages using an official Bot Token (`Message Content Intent`), detects missing/duplicate/deleted chunks, and exports `<archive>.index.json`.
 - **Resumable Retrieval & Decryption**: Refreshes expired Discord CDN links via the Bot API, resumes interrupted downloads with HTTP `Range`, verifies SHA-256 checksums, retrieves the Bitwarden password, and extracts with `7z x`.
 - **Windows Security Hardening**:
-  - Bot token, tracker state, and retrieval state encrypted at rest via **Windows DPAPI**.
-  - Optional **Argon2id** (or `scrypt` fallback) app lock with brute-force lockout and idle/minimize auto-lock.
-  - **Private Title Mode** to obfuscate Forum post titles and archive filenames, plus path-stripped `.staging.json` manifests.
+  - **Argon2id** (or `scrypt` fallback) app password with brute-force lockout and idle/minimize auto-lock.
+  - Bot token and tracker state encrypted with **Windows DPAPI plus a key unwrapped by the app password**, so another program running as you cannot read them while Disbott is locked. Retrieval state uses plain DPAPI.
+  - Private files (`config.json`, `auth.json`, `bot_data/`, the Playwright profile) get an **owner-only ACL** when they are created.
+  - **Trusted uploaders**: only files posted by your own Discord account count as uploaded, so another forum member cannot fake an upload and get your only local copy deleted.
+  - **Private Title Mode** (on by default) hides source names in Forum post titles and archive filenames, plus path-stripped `.staging.json` manifests.
   - Secrets passed strictly via `stdin` or transient subprocess `env` (never CLI arguments) and scrubbed from `logs/`.
+  - The desktop window runs under a strict Content Security Policy and cannot navigate away from the local UI.
 
 ---
 
@@ -39,6 +42,11 @@ flowchart LR
 | **Local App (`disbott`)** | Staging, Bitwarden vault, `LocalUploadServer`, retrieval & extraction | Windows DPAPI, `bw.exe`, `7z.exe` |
 | **Browser Uploader (`uploader.py` / `browser_runner.py`)** | Pastes staged files into Discord Web Forum posts | Your own browser session + token-authenticated `127.0.0.1` bridge |
 | **Tracker Bot (`disbott/bot/`)** | Passively records message permalinks, flags gaps/duplicates, exports `.index.json` | Official Discord Bot Token (`Message Content Intent`) |
+
+> **Discord Terms of Service.** The upload step drives *your own* Discord account in a browser
+> (Playwright, or a script pasted into the DevTools console). Discord's Terms of Service do not allow
+> automating user accounts, so using it may get your account limited or banned. The tracker bot is a
+> normal bot account and is not affected. Use Disbott at your own risk, and keep backups elsewhere too.
 
 ---
 
@@ -67,9 +75,12 @@ Or install manually:
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.lock
+.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.lock
 .\.venv\Scripts\playwright.exe install chromium
 ```
+
+`requirements.lock` pins every package to an exact version and file hash; `--require-hashes` makes
+pip refuse anything that does not match.
 
 ---
 
@@ -92,6 +103,24 @@ The app opens in a native window (pywebview + Edge WebView2, built into Windows 
 The sidebar shows the tracker bot, Bitwarden and 7-Zip status (click to start the bot or unlock Bitwarden).
 If pywebview or the built UI (`disbott/web/dist`) is missing, `run_gui.py` shows an error explaining how to fix it.
 
+#### Security settings
+
+- **App password.** Set on first start. It unlocks the stored bot token and tracker state. If `auth.json`
+  is deleted while a token or tracker state is still stored, the lock screen will not let you set a new
+  password until you choose **Reset stored secrets**: this wipes the token and tracker state (run **Scan
+  Discord** afterwards to rebuild the tracker, and enter the token again).
+- **Trusted uploader IDs** (Settings → Discord). Discord user IDs whose uploads count. If empty, the owner
+  of the bot application is trusted (**Use bot owner** shows who that is). Uploads from anyone else are
+  ignored and never allow local staging files to be deleted. To find your ID: Discord → User Settings →
+  Advanced → Developer Mode, then right-click your name → Copy User ID. Backups tracked before this
+  setting existed need one **Scan Discord** so the uploader of each chunk is known.
+- **7-Zip / Bitwarden CLI paths** (Settings → Tools, Advanced mode). Changing them asks for the app
+  password, and the program must be in a standard install folder (Program Files,
+  `%LOCALAPPDATA%\Programs`, WinGet, npm, Chocolatey, Scoop) or in Disbott's own `tools\` folder. A path
+  outside those folders in `config.json` is ignored.
+- **Developer tools** in the window are off. They only turn on with `run_gui.py --debug` **and** the
+  environment variable `DISBOTT_WEB_DEBUG=1`, because DevTools can call every bridge function.
+
 #### Changing the UI
 
 The UI is a React + shadcn/ui (Base UI) + Tailwind app in `disbott/web/`. The built files in
@@ -110,9 +139,12 @@ npm run build   # rebuild disbott/web/dist for the desktop app
 # 1. View the built-in setup guide
 .\.venv\Scripts\python.exe -m disbott guide
 
-# 2. Save Bot Token (DPAPI-encrypted) and target Forum channel
-.\.venv\Scripts\python.exe -m disbott config --bot-token "YOUR_BOT_TOKEN"
+# 2. Save Bot Token (asked for at a hidden prompt, or piped on stdin; never a command-line argument)
+#    and the target Forum channel. Saving a token needs an app password: you are asked to create one.
+.\.venv\Scripts\python.exe -m disbott config --bot-token-stdin
 .\.venv\Scripts\python.exe -m disbott config --channel-url "https://discord.com/channels/GUILD_ID/CHANNEL_ID"
+#    Optional: whose uploads count (default: the bot application's owner)
+.\.venv\Scripts\python.exe -m disbott config --trusted-uploader 123456789012345678
 
 # Or auto-discover servers/channels and generate a bot invite link
 .\.venv\Scripts\python.exe -m disbott discover --open-invite
@@ -143,8 +175,8 @@ npm run build   # rebuild disbott/web/dist for the desktop app
 | Command | Description |
 |---|---|
 | `preflight` | Check 7-Zip, Bitwarden CLI, disk space, and Discord bot connectivity |
-| `config` | Set Bot Token, Guild/Channel ID or URL, chunk size (`--chunk-mb`), `--private-title`, and paths |
-| `discover` | Verify Bot Token, print OAuth2 invite URL, and list accessible Guilds/Forum channels |
+| `config` | Set Bot Token (`--bot-token-stdin`), Guild/Channel ID or URL, `--trusted-uploader`, chunk size (`--chunk-mb`), `--private-title`/`--no-private-title`, and folders |
+| `discover` | Verify Bot Token, print OAuth2 invite URL, and list accessible Guilds/Forum channels (`--bot-token-stdin` to test another token) |
 | `stage <source>` | Encrypt and split a file/folder with Bitwarden + 7-Zip (`--upload`, `--manual-console`, `--private-title`) |
 | `upload <target>` | Upload an existing `<archive>.staging.json` or job folder to Discord Web |
 | `inspect <index>` | Inspect an exported `.index.json` and optionally `--clean-staging` |
@@ -155,6 +187,8 @@ npm run build   # rebuild disbott/web/dist for the desktop app
 </details>
 
 ### Discord Bot Slash Commands
+
+Slash commands work for trusted uploaders and for members with **Manage Server** in the configured channel.
 
 - `/track <archive_name> <total_chunks>` — Manually register an expected chunk count if `.staging.json` was not uploaded.
 - `/status [archive_name]` — Show uploaded count, missing segments, duplicates, and message links.
@@ -169,14 +203,16 @@ npm run build   # rebuild disbott/web/dist for the desktop app
 Disbott/
 ├── disbott/
 │   ├── bot/              # Passive Tracker Bot, state persistence, in-process BotRunner
-│   ├── auth.py           # Argon2id/scrypt app lock & DPAPI auth store
+│   ├── auth.py           # Argon2id/scrypt app lock, vault key wrapping, reset of stored secrets
 │   ├── bitwarden.py      # Bitwarden CLI wrapper (stdin/env secret passing)
 │   ├── browser_runner.py # Playwright Discord Web upload automation
 │   ├── cli.py            # Rich CLI entrypoints
 │   ├── config.py         # Config & executable discovery
 │   ├── discord_api.py    # Guild/Forum/Thread discovery & CDN URL refresh
 │   ├── downloader.py     # Resumable HTTP Range chunk downloader
-│   ├── dpapi.py          # Windows DPAPI encryption helpers
+│   ├── dpapi.py          # Windows DPAPI encryption + owner-only ACL helpers
+│   ├── trust.py          # Trusted uploader IDs (who may register chunks)
+│   ├── vault.py          # In-memory vault key, held only while the app is unlocked
 │   ├── web/              # React + shadcn/ui desktop UI (built into web/dist)
 │   ├── web_api.py        # Python bridge the web UI calls (pywebview js_api)
 │   ├── web_gui.py        # Native pywebview window + event pump
@@ -185,6 +221,7 @@ Disbott/
 │   ├── staging.py        # Bitwarden + 7-Zip staging pipeline & rollback
 │   └── uploader.py       # Hardened LocalUploadServer & DevTools Console JS generator
 ├── docs/WIKI.md          # Developer architecture & platform invariants
+├── .github/workflows/    # CI: tests, web build check, pip-audit, bandit, npm audit, gitleaks
 ├── tests/                # pytest suite + Node.js JS DOM tests
 ├── Launch_Disbott.bat    # Windows GUI launcher
 ├── setup_tools.ps1       # Windows environment & dependency setup
@@ -201,6 +238,8 @@ Disbott/
 ```
 
 The test suite includes unit, security, Playwright runner, and Node.js DevTools JS DOM tests (`tests/test_uploader_js_dom.mjs`).
+CI (`.github/workflows/ci.yml`) runs it on Windows, checks that `disbott/web/dist` matches a fresh build,
+and runs `pip-audit`, `bandit`, `npm audit` and `gitleaks`.
 
 ## Where your secrets live
 

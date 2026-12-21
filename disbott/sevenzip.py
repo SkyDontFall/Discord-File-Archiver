@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import stat
 import subprocess
 import threading
 from typing import Callable, Sequence
@@ -94,6 +95,42 @@ def find_split_volumes(archive_base_path: Path) -> list[Path]:
                 volumes.append((int(suffix), entry))
     volumes.sort(key=lambda item: item[0])
     return [item[1] for item in volumes]
+
+
+def _is_link_or_reparse_point(path: Path) -> bool:
+    """True for symlinks and, on Windows, any reparse point (junctions, mount points, symlinks)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _reject_links_and_reparse_points(root: Path) -> None:
+    """Post-extraction guard (audit L4): no symlink, junction or other reparse point may survive.
+
+    ``is_symlink()`` alone misses NTFS junctions, which can point anywhere on disk. The walk never
+    follows links, so nothing outside ``root`` is touched.
+    """
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in list(dirnames) + list(filenames):
+            entry = Path(dirpath) / name
+            if _is_link_or_reparse_point(entry):
+                try:
+                    if entry.is_dir() and not entry.is_symlink():
+                        os.rmdir(entry)  # removes the junction itself, never its target
+                    else:
+                        entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise SevenZipError(
+                    f"Blocked a link or junction in the extracted files: {entry.name}",
+                    code="ERR_UNSAFE_SYMLINK",
+                    remediation="Inspect the archive contents manually in 7-Zip before extracting.",
+                )
 
 
 class SevenZipClient:
@@ -352,15 +389,7 @@ class SevenZipClient:
         if code != 0:
             raise self._map_exit_error("Archive extraction", code, stderr)
 
-        # Post-extraction symlink escape guard
-        for extracted in resolved_out.rglob("*"):
-            if extracted.is_symlink() and not extracted.resolve().is_relative_to(resolved_out):
-                extracted.unlink(missing_ok=True)
-                raise SevenZipError(
-                    f"Blocked unsafe symlink pointing outside extraction directory: {extracted.name}",
-                    code="ERR_UNSAFE_SYMLINK",
-                    remediation="Inspect the archive contents manually in 7-Zip before extracting.",
-                )
+        _reject_links_and_reparse_points(resolved_out)
 
     def _run_with_stdin_password(
         self,

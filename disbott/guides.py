@@ -42,6 +42,11 @@ BOT_SETUP_GUIDE = """=== How to Set Up the Disbott Tracker Bot & Find Your IDs =
 
 CONSOLE_PASTE_GUIDE = """=== How to Run the Auto-Upload Script in Discord Web ===
 
+WARNING: Only paste scripts that Disbott produced on this PC, for an upload you just started.
+Never paste console code from anyone else (a website, a message, a "support" person): pasting code
+into the Discord console is how Discord accounts get stolen. The automated browser upload is the
+normal path; this script is an Advanced-mode fallback.
+
 Role Reminder:
 • Your logged-in browser session performs the file paste & upload (using your Nitro perk).
 • The Discord Bot ONLY watches passively on the server to log locations and detect missing parts.

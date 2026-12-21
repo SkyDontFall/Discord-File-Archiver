@@ -127,6 +127,15 @@ def test_cli_config_channel_url_and_guide(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 def test_web_ux_helpers_forum_link_and_index_loaders(tmp_path: Path) -> None:
+    api = DisbottWebApi(
+        tmp_path,
+        emit=lambda _e: None,
+        dialogs=None,  # type: ignore[arg-type]
+        open_path=lambda _p: None,
+        start_security_thread=False,
+    )
+    assert api.auth_submit("TestPass!2026", "TestPass!2026", 15)["ok"] is True
+
     # Seed both an exported .index.json and live tracker_state.json
     bot_data = tmp_path / "bot_data"
     store = ArchiveTrackerStore(bot_data / "tracker_state.json")
@@ -141,15 +150,6 @@ def test_web_ux_helpers_forum_link_and_index_loaders(tmp_path: Path) -> None:
     )
     idx_path = store.export_index_file("Film", bot_data / "indexes")
     assert idx_path is not None
-
-    api = DisbottWebApi(
-        tmp_path,
-        emit=lambda _e: None,
-        dialogs=None,  # type: ignore[arg-type]
-        open_path=lambda _p: None,
-        start_security_thread=False,
-    )
-    assert api.auth_submit("TestPass!2026", "TestPass!2026", 15)["ok"] is True
 
     # Pasting a channel link fills in Guild + Channel IDs
     assert api.update_settings({"forumLink": "https://discord.com/channels/555666777/999888777"})["ok"] is True

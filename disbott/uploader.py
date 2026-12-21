@@ -28,6 +28,8 @@ from .logging_utils import register_secret, scrub_text
 from .models import StagingManifest, validate_safe_filename
 
 _LOG = logging.getLogger("disbott.uploader")
+# Enough for the page script (one file stream + status posts + bot-confirm polls) with headroom.
+_MAX_CONCURRENT_CONNECTIONS = 16
 _STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 _MAX_STATUS_BODY_BYTES = 64 * 1024  # 64 KiB
 _ALLOWED_CORS_ORIGINS = frozenset({
@@ -171,9 +173,8 @@ def build_forum_post_body(manifest: StagingManifest) -> str:
             f"Compressed Size: {total_compressed} bytes ({format_bytes(total_compressed)})\n"
             f"Created: {manifest.created_at}"
         )
-    sha_label = manifest.original_sha256 or "N/A"
-    if manifest.original_sha256 and manifest.is_directory:
-        sha_label = f"{manifest.original_sha256} (directory tree)"
+    # The source SHA-256 stays in Bitwarden only: a hash of a well-known file proves what the backup
+    # contains (audit L2).
     size_line = (
         f"Source Size: {manifest.original_size} bytes ({format_bytes(manifest.original_size)})\n"
         if manifest.original_size is not None
@@ -185,7 +186,6 @@ def build_forum_post_body(manifest: StagingManifest) -> str:
         f"Source Name: {manifest.original_name or manifest.archive_name}\n"
         f"Source Type: {source_kind}\n"
         f"{size_line}"
-        f"Source SHA-256: {sha_label}\n"
         f"Total Chunks: {manifest.total_chunks} ({manifest.chunk_size_mb} MB split)\n"
         f"Created: {manifest.created_at}"
     )
@@ -411,9 +411,10 @@ class LocalUploadServer:
             def _check_auth(self, parsed_query: dict[str, list[str]]) -> bool:
                 if not self._check_host_and_origin():
                     return False
-                q_tok = parsed_query.get("token", [""])[0]
+                # Header only (audit M4): a token in the URL ends up in browser history, proxy logs and
+                # console error messages. ``parsed_query`` is ignored on purpose.
                 h_tok = self.headers.get("X-Disbott-Token", "")
-                if secrets.compare_digest(q_tok, parent.token) or secrets.compare_digest(h_tok, parent.token):
+                if h_tok and secrets.compare_digest(h_tok, parent.token):
                     parent.last_contact_at = time.monotonic()
                     parent._reset_idle_timer()
                     return True
@@ -715,7 +716,30 @@ class LocalUploadServer:
                 self._send_json(HTTPStatus.OK, {"ok": True})
 
         class _UploadThreadingHTTPServer(ThreadingHTTPServer):
+            """Caps concurrent connections so a local process cannot exhaust threads (audit M4)."""
+
             daemon_threads = True
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                self._slots = threading.BoundedSemaphore(_MAX_CONCURRENT_CONNECTIONS)
+                super().__init__(*args, **kwargs)
+
+            def process_request(self, request: Any, client_address: Any) -> None:
+                if not self._slots.acquire(blocking=False):
+                    _LOG.warning("Upload bridge busy (%d connections); dropping a new one.", _MAX_CONCURRENT_CONNECTIONS)
+                    self.shutdown_request(request)
+                    return
+                try:
+                    super().process_request(request, client_address)
+                except BaseException:
+                    self._slots.release()
+                    raise
+
+            def process_request_thread(self, request: Any, client_address: Any) -> None:
+                try:
+                    super().process_request_thread(request, client_address)
+                finally:
+                    self._slots.release()
 
         self._server = _UploadThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)

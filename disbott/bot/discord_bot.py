@@ -11,9 +11,11 @@ import discord
 from discord import app_commands
 
 from ..config import AppConfig
+from ..dpapi import ensure_private_dir
 from ..exceptions import DiscordAuthError, ManifestError
 from ..logging_utils import configure_logging
 from ..models import StagingManifest, validate_safe_filename
+from ..trust import NO_TRUSTED_UPLOADERS_HINT, owner_ids_from_application
 from .tracker import ArchiveEvaluation, ArchiveTrackerStore, TrackedArchive, parse_chunk_filename
 
 _LOG = logging.getLogger("disbott.bot")
@@ -37,12 +39,67 @@ class DisbottTrackerBot(discord.Client):
         self.on_ready_cb = on_ready_cb
         self.bot_data_dir = config.resolved_bot_data_dir()
         self.indexes_dir = self.bot_data_dir / "indexes"
+        ensure_private_dir(self.bot_data_dir)
         self.store = ArchiveTrackerStore(self.bot_data_dir / "tracker_state.json")
         self.tree = app_commands.CommandTree(self)
         self._lock = asyncio.Lock()
+        # Bot application owner/team IDs, used as trusted uploaders when none are configured.
+        self._owner_ids: set[str] = set()
+        self._warned_untrusted: set[str] = set()
+        self._warned_no_trusted = False
         self._register_commands()
 
+    def trusted_uploader_ids(self) -> set[str]:
+        """Configured trusted uploader IDs, or the bot application's owner(s) when none are set."""
+        configured = {str(i) for i in (self.config.trusted_uploader_ids or [])}
+        return configured or set(self._owner_ids)
+
+    def _is_trusted_author(self, author: Any) -> bool:
+        if author is None or getattr(author, "bot", False):
+            return False
+        trusted = self.trusted_uploader_ids()
+        if not trusted:
+            if not self._warned_no_trusted:
+                self._warned_no_trusted = True
+                _LOG.warning(NO_TRUSTED_UPLOADERS_HINT)
+            return False
+        uid = str(getattr(author, "id", "") or "")
+        if uid in trusted:
+            return True
+        if uid not in self._warned_untrusted:
+            self._warned_untrusted.add(uid)
+            _LOG.warning(
+                "Ignoring backup files posted by Discord user %s: not a trusted uploader. "
+                "Add the ID under Settings -> Trusted uploader IDs if this is you.",
+                uid or "?",
+            )
+        return False
+
+    async def _load_owner_ids(self) -> None:
+        try:
+            app = await self.application_info()
+        except Exception as exc:
+            _LOG.warning("Could not read the bot application's owner (%s).", exc)
+            return
+        data: dict[str, Any] = {}
+        owner = getattr(app, "owner", None)
+        if owner is not None:
+            data["owner"] = {"id": str(getattr(owner, "id", ""))}
+        team = getattr(app, "team", None)
+        if team is not None:
+            data["team"] = {
+                "members": [
+                    {
+                        "user": {"id": str(getattr(m, "id", ""))},
+                        "membership_state": int(getattr(getattr(m, "membership_state", None), "value", 2) or 2),
+                    }
+                    for m in getattr(team, "members", []) or []
+                ]
+            }
+        self._owner_ids = owner_ids_from_application(data)
+
     async def setup_hook(self) -> None:
+        await self._load_owner_ids()
         if self.config.discord_guild_id:
             try:
                 guild = discord.Object(id=int(self.config.discord_guild_id))
@@ -122,8 +179,11 @@ class DisbottTrackerBot(discord.Client):
         if channel_id is None or not self._channel_matches(channel_id, guild_id, parent_id=parent_id):
             return "This command is only enabled in the configured Disbott backup channel/forum."
         user = interaction.user
+        if str(getattr(user, "id", "")) in self.trusted_uploader_ids():
+            return None
         perms = getattr(user, "guild_permissions", None)
-        if perms is not None and not (perms.manage_guild or perms.administrator):
+        # Fail closed: no readable guild permissions (DM, partial User object) means no access.
+        if perms is None or not (getattr(perms, "manage_guild", False) or getattr(perms, "administrator", False)):
             return "You need the Manage Server permission to run Disbott commands."
         return None
 
@@ -187,6 +247,9 @@ class DisbottTrackerBot(discord.Client):
 
     async def _ingest_message_attachments(self, message: discord.Message) -> set[str]:
         touched: set[str] = set()
+        if not message.attachments or not self._is_trusted_author(message.author):
+            return touched
+        author_id = str(message.author.id)
         guild_id = str(message.guild.id) if message.guild else "@me"
         channel_id = str(message.channel.id)
         msg_id = str(message.id)
@@ -227,6 +290,7 @@ class DisbottTrackerBot(discord.Client):
                     guild_id=guild_id,
                     attachment_url=att.url,
                     uploaded_at=uploaded_at,
+                    author_id=author_id,
                 )
                 if res is not None:
                     entry, chunk = res

@@ -42,6 +42,10 @@ function initialState(): AppState {
       bitwardenPath: "",
       resolvedSevenZip: "C:\\Program Files\\7-Zip\\7z.exe",
       resolvedBitwarden: "C:\\Users\\you\\AppData\\Roaming\\npm\\bw.exe",
+      sevenZipPathTrusted: true,
+      bitwardenPathTrusted: true,
+      trustedUploaderIds: [],
+      trustedUploaderFallback: ["123456789012345678"],
     },
     backup: {
       sourcePath: null, sourceKind: null, sourceSizeBytes: 0, archiveName: "", privateTitle: true, autoUpload: false, step: "source", busy: false,
@@ -291,6 +295,19 @@ export function createMockBackend(): Backend {
       if ("chunkSizeMb" in patch) b.chunkSizeMb = s.settings.chunkSizeMb
       push("settings", "backup")
       return ok()
+    },
+    set_program_path: (kind: string, path: string, pw: string) => {
+      if (!pw) return fail("Incorrect app password.")
+      if (kind === "sevenZipPath") s.settings.sevenZipPath = path
+      else s.settings.bitwardenPath = path
+      push("settings")
+      return ok()
+    },
+    detect_trusted_uploader: () => ok({ ids: ["123456789012345678"] }),
+    reset_stored_secrets: (text: string) => {
+      if (String(text).trim().toUpperCase() !== "RESET") return fail("Type RESET to confirm.")
+      s.auth = { configured: false, notice: "Stored secrets were wiped. Set a new app password.", lockoutSeconds: 0 }
+      return ok({ state: { locked: true, auth: structuredClone(s.auth) } })
     },
     set_bot_token: (t: string) => (t ? ((s.settings.botTokenSet = true), push("settings"), ok()) : fail("Paste a bot token first.")),
     verify_forum: () => (setTimeout(() => (log("[PASS] Verified forum #backups.", "success"), toast("success", "Forum verified", "#backups")), 500), ok()),

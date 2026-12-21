@@ -30,14 +30,18 @@ if __name__ == "__main__":
     _ensure_venv()
     from disbott.auth import verify_cli_auth_if_configured
     from disbott.bot.discord_bot import run_bot
-    from disbott.config import AppConfig
+    from disbott.config import AppConfig, resolve_app_home
     from disbott.exceptions import DisbottError
     from disbott.logging_utils import configure_logging
 
-    cfg = AppConfig.load(_ROOT)
-    configure_logging(cfg.resolved_logs_dir())
     try:
-        verify_cli_auth_if_configured(_ROOT)
+        # Password first: the stored bot token is bound to it and cannot be decrypted before.
+        # State lives in the per-user data folder, not the checkout (fix plan A1): with the repo folder
+        # here, auth.json would not be found and the password gate would be skipped.
+        app_home = resolve_app_home(_ROOT)
+        verify_cli_auth_if_configured(app_home)
+        cfg = AppConfig.load(app_home)
+        configure_logging(cfg.resolved_logs_dir())
         run_bot(cfg)
     except DisbottError as exc:
         print(exc.format_report(), file=sys.stderr)

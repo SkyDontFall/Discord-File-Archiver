@@ -11,7 +11,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .discord_api import validate_discord_channel_url
-from .dpapi import apply_restrictive_permissions
+from .dpapi import ensure_private_dir
 from .exceptions import BrowserUploadError, MissingDependencyError
 from .logging_utils import scrub_text
 from .uploader import LocalUploadServer
@@ -124,8 +124,7 @@ class BrowserUploadRunner:
             ) from exc
 
     def _launch_hardened_context(self, pw: Any, *, upload_port: int | None = None) -> tuple[Any, Any]:
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        apply_restrictive_permissions(self.profile_dir, is_dir=True)
+        ensure_private_dir(self.profile_dir)
         child_env = os.environ.copy()
         for key in ("BW_SESSION", "BW_MASTER_PASS", "BW_PASSWORD", "DISBOTT_BOT_TOKEN"):
             child_env.pop(key, None)
@@ -137,6 +136,11 @@ class BrowserUploadRunner:
             "--no-default-browser-check",
         ]
         if upload_port is not None and int(upload_port) > 0:
+            # Kept deliberately (audit M4 reviewed it): on Chromium 159 the local-network-access grant
+            # alone still fails long /files/ streams and /bot-confirm polls with a "loopback address
+            # space" error (see docs/WIKI.md, 2026-12-04 and 2026-12-07). The flag lives only for this
+            # browser process, covers only this upload's random port, and every bridge route still
+            # requires the per-upload 128-bit token in the X-Disbott-Token header.
             args.append(f"--ip-address-space-overrides=127.0.0.1:{int(upload_port)}=public")
         context = pw.chromium.launch_persistent_context(
             user_data_dir=str(self.profile_dir),

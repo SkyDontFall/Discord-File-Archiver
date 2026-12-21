@@ -10,17 +10,19 @@ from __future__ import annotations
 
 import ctypes
 import json
-import os
+import logging
 from pathlib import Path
 import queue
 import sys
 import threading
 from typing import Any
+from urllib.parse import urlsplit
 
 from .config import resolve_app_home
 from .web_api import DisbottWebApi, Event
 
 WEB_DIST = Path(__file__).resolve().parent / "web" / "dist"
+_LOG = logging.getLogger("disbott.web_gui")
 _FLUSH_INTERVAL_S = 0.05
 _BG = "#1b1c22"
 
@@ -114,8 +116,50 @@ def _apply_dark_titlebar(window: Any) -> None:
         pass
 
 
-def launch_web_gui(base_dir: Path | None = None) -> None:
+def _same_origin(url: str, allowed: str) -> bool:
+    try:
+        a, b = urlsplit(str(url)), urlsplit(str(allowed))
+    except ValueError:
+        return False
+    return (a.scheme, a.hostname, a.port) == (b.scheme, b.hostname, b.port) and a.scheme in ("http", "https")
+
+
+def _pin_navigation(window: Any) -> None:
+    """Cancel any top-level navigation away from the local UI server (audit N1).
+
+    pywebview injects ``window.pywebview.api`` (the whole privileged bridge) into whatever page the
+    window shows, so the window must never leave the app's own origin. New windows already open in
+    the system browser (pywebview's OPEN_EXTERNAL_LINKS_IN_BROWSER).
+    """
+    try:
+        control = window.native.webview
+    except Exception as exc:
+        _LOG.warning("Could not install the navigation guard: %s", exc)
+        return
+
+    def on_navigation_starting(_sender: Any, args: Any) -> None:
+        try:
+            uri = str(args.Uri)
+            home = str(getattr(window, "real_url", "") or "")
+            if uri == "about:blank" or (home and _same_origin(uri, home)):
+                return
+            args.Cancel = True
+            _LOG.warning("Blocked navigation of the Disbott window to %s", uri[:200])
+        except Exception:
+            args.Cancel = True
+
+    control.NavigationStarting += on_navigation_starting
+
+
+def launch_web_gui(base_dir: Path | None = None, *, debug: bool = False) -> None:
+    """Open the Disbott window. ``debug`` (run_gui.py --debug) turns on WebView DevTools."""
     import webview
+
+    index_html = (WEB_DIST / "index.html").read_text(encoding="utf-8") if (WEB_DIST / "index.html").is_file() else ""
+    if "Content-Security-Policy" not in index_html:
+        _LOG.warning("disbott/web/dist/index.html has no Content-Security-Policy; rebuild the UI (npm run build).")
+    webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
+    webview.settings["ALLOW_DOWNLOADS"] = False
 
     index = WEB_DIST / "index.html"
     if not index.is_file():
@@ -146,12 +190,15 @@ def launch_web_gui(base_dir: Path | None = None) -> None:
 
     window.events.loaded += pump.start
     window.events.shown += lambda: _apply_dark_titlebar(window)
+    window.events.shown += lambda: _pin_navigation(window)
     window.events.minimized += api._on_minimized
     window.events.closing += on_closing
 
+    if debug:
+        _LOG.warning("Disbott window DevTools are ON (--debug). Anyone at this PC can inspect the unlocked app.")
     webview.start(
         gui="edgechromium",
         http_server=True,
         private_mode=True,
-        debug=os.environ.get("DISBOTT_WEB_DEBUG") == "1",
+        debug=bool(debug),
     )

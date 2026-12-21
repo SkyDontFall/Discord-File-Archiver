@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      # The committed disbott/web/dist is built on Windows with core.autocrlf=true; check out the
+      # same way so a fresh build can be compared byte for byte.
+      - name: Match the line-ending setup used to build disbott/web/dist
+        run: git config --global core.autocrlf true
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: disbott/web/package-lock.json
+
+      - name: Install Python dependencies (hash-checked)
+        run: python -m pip install --require-hashes -r requirements.lock
+
+      - name: Run tests (includes the Node.js DOM test of the uploader script)
+        run: python -m pytest -v
+
+      - name: Build web UI
+        working-directory: disbott/web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Committed web UI build is up to date
+        shell: bash
+        run: |
+          git add -N disbott/web/dist
+          git diff --exit-code --stat -- disbott/web/dist || {
+            echo "::error::disbott/web/dist does not match a fresh build. Run 'npm run build' in disbott/web and commit the result."
+            exit 1
+          }
+
+  audit:
+    name: Security checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+
+      - name: Install audit tools
+        run: python -m pip install pip-audit bandit
+
+      - name: pip-audit (known vulnerabilities in pinned Python packages)
+        run: pip-audit --disable-pip --require-hashes -r requirements.lock
+
+      - name: bandit (Python security lint, medium and high)
+        run: bandit -r disbott -ll
+
+      - name: npm audit (web UI dependencies)
+        working-directory: disbott/web
+        run: npm audit --audit-level=moderate
+
+      - name: gitleaks (secrets in history)
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"

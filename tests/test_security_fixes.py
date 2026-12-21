@@ -1,0 +1,717 @@
+"""Regression tests for the 2026-12-19 security audit fixes (docs/SECURITY_AUDIT_2026-12-19.md)."""
+
+from __future__ import annotations
+
+import html as html_lib
+import json
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import time
+from typing import Any
+
+import pytest
+
+from disbott import vault
+from disbott.auth import AppAuthManager, reset_stored_secrets, stored_secrets_exist, verify_cli_auth_if_configured
+from disbott.bot.tracker import ArchiveTrackerStore
+from disbott.config import AppConfig, find_executable
+from disbott.dpapi import VaultLockedError, protect_secret
+from disbott.exceptions import AuthError, DisbottError
+from disbott.models import StagingChunk, StagingManifest
+from disbott.staging import cleanup_verified_staging, verify_staging_against_index
+from disbott.trust import owner_ids_from_application, parse_user_ids, rest_message_author_id
+from disbott.web_api import DisbottWebApi, _requires_unlock
+
+TRUSTED_ID = "555000000000000001"
+STRANGER_ID = "666000000000000002"
+PASSWORD = "AuditFix!2026"
+_WINDOWS = sys.platform == "win32"
+_REPO = Path(__file__).resolve().parents[1]
+
+
+def _api(tmp_path: Path) -> tuple[DisbottWebApi, list[dict[str, Any]]]:
+    events: list[dict[str, Any]] = []
+    api = DisbottWebApi(
+        tmp_path,
+        emit=events.append,
+        dialogs=None,  # type: ignore[arg-type]
+        open_path=lambda _p: None,
+        start_security_thread=False,
+    )
+    return api, events
+
+
+def _unlocked_api(tmp_path: Path) -> tuple[DisbottWebApi, list[dict[str, Any]]]:
+    api, events = _api(tmp_path)
+    res = api.auth_submit(PASSWORD, PASSWORD, 15)
+    assert res["ok"], res
+    return api, events
+
+
+def _staged(tmp_path: Path, name: str = "Arc") -> tuple[StagingManifest, Path, Path]:
+    staging_root = tmp_path / "staging"
+    job = staging_root / name
+    job.mkdir(parents=True)
+    (job / f"{name}.7z.001").write_bytes(b"data")
+    m = StagingManifest(
+        archive_name=name,
+        archive_filename=f"{name}.7z",
+        original_name="x.txt",
+        original_size=4,
+        original_sha256="a" * 64,
+        is_directory=False,
+        chunk_size_mb=950,
+        total_chunks=1,
+        bitwarden_item_name=f"{name}.7z",
+        bitwarden_item_id="bw-1",
+        staging_dir=str(job),
+        chunks=[StagingChunk(1, f"{name}.7z.001", 4, "b" * 64)],
+    )
+    m.save(job / f"{name}.staging.json")
+    return m, job, staging_root
+
+
+# ---------------------------------------------------------------- H1: trusted uploaders
+
+
+def test_parse_user_ids_and_owner_lookup() -> None:
+    assert parse_user_ids(f"{TRUSTED_ID}, {STRANGER_ID} {TRUSTED_ID}") == [TRUSTED_ID, STRANGER_ID]
+    assert parse_user_ids([]) == []
+    with pytest.raises(ValueError):
+        parse_user_ids("not-an-id")
+    assert owner_ids_from_application({"owner": {"id": TRUSTED_ID}}) == {TRUSTED_ID}
+    team_app = {
+        "owner": {"id": "999999999"},
+        "team": {
+            "members": [
+                {"user": {"id": TRUSTED_ID}, "membership_state": 2},
+                {"user": {"id": STRANGER_ID}, "membership_state": 1},  # invited, not accepted
+            ]
+        },
+    }
+    assert owner_ids_from_application(team_app) == {TRUSTED_ID}
+    assert rest_message_author_id({"author": {"id": TRUSTED_ID}}) == TRUSTED_ID
+    assert rest_message_author_id({"author": {"id": TRUSTED_ID, "bot": True}}) is None
+    assert rest_message_author_id({"author": {"id": TRUSTED_ID}, "webhook_id": "1"}) is None
+
+
+def test_bot_ignores_attachments_from_untrusted_authors(tmp_path: Path) -> None:
+    import asyncio
+    from datetime import datetime, timezone
+
+    from disbott.bot.discord_bot import DisbottTrackerBot
+
+    cfg = AppConfig(
+        base_dir=tmp_path, discord_guild_id="111", discord_channel_id="222", trusted_uploader_ids=[TRUSTED_ID]
+    )
+    bot = DisbottTrackerBot(cfg)
+
+    class _Att:
+        def __init__(self, name: str) -> None:
+            self.filename = name
+            self.size = 4
+            self.url = f"https://cdn.discordapp.com/attachments/333/1/{name}"
+            self.id = 1
+
+    class _Author:
+        def __init__(self, uid: str, bot: bool = False) -> None:
+            self.id = int(uid)
+            self.bot = bot
+
+    class _Obj:
+        def __init__(self, oid: int) -> None:
+            self.id = oid
+
+    class _Msg:
+        def __init__(self, mid: int, author: _Author, name: str) -> None:
+            self.id = mid
+            self.author = author
+            self.attachments = [_Att(name)]
+            self.guild = _Obj(111)
+            self.channel = _Obj(333)
+            self.created_at = datetime(2026, 12, 19, tzinfo=timezone.utc)
+            self.jump_url = f"https://discord.com/channels/111/333/{mid}"
+
+    async def run() -> tuple[set[str], set[str], set[str]]:
+        a = await bot._ingest_message_attachments(_Msg(1, _Author(STRANGER_ID), "Evil.7z.001"))  # type: ignore[arg-type]
+        b = await bot._ingest_message_attachments(_Msg(2, _Author(TRUSTED_ID, bot=True), "Bot.7z.001"))  # type: ignore[arg-type]
+        c = await bot._ingest_message_attachments(_Msg(3, _Author(TRUSTED_ID), "Good.7z.001"))  # type: ignore[arg-type]
+        return a, b, c
+
+    untrusted, from_bot, trusted = asyncio.run(run())
+    assert untrusted == set() and from_bot == set()
+    assert trusted
+    archives = bot.store.archives
+    assert set(archives) == {"good"}  # archive keys are normalised to lower case
+    rec = next(iter(next(iter(archives.values())).recorded_chunks.values()))
+    assert rec["author_id"] == TRUSTED_ID
+
+
+def test_scan_skips_and_removes_untrusted_messages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from disbott.bot.runner import BotRunner
+    from disbott.scan import scan_discord_channel
+
+    state_file = tmp_path / "tracker_state.json"
+    store = ArchiveTrackerStore(state_file)
+    store.register_total_chunks("Planted", 1, guild_id="111", channel_id="444")
+    store.record_uploaded_attachment(
+        filename="Planted.7z.001",
+        size=4,
+        message_id="7001",
+        channel_id="444",
+        guild_id="111",
+        attachment_url="https://cdn.discordapp.com/attachments/444/7001/Planted.7z.001",
+    )
+
+    def _att(cid: str, mid: str, name: str) -> dict[str, Any]:
+        return {"filename": name, "size": 4, "url": f"https://cdn.discordapp.com/attachments/{cid}/{mid}/{name}"}
+
+    msgs = {
+        "333": [{"id": "9001", "timestamp": "2026-12-19T00:00:00Z", "author": {"id": TRUSTED_ID}, "attachments": [_att("333", "9001", "Good.7z.001")]}],
+        "444": [{"id": "7001", "timestamp": "2026-12-19T00:00:00Z", "author": {"id": STRANGER_ID}, "attachments": [_att("444", "7001", "Planted.7z.001")]}],
+    }
+    monkeypatch.setattr("disbott.scan.DiscordRestClient.verify_channel_access", lambda _s, cid: {"id": cid, "type": 15, "guild_id": "111"})
+    monkeypatch.setattr("disbott.scan.DiscordRestClient.list_forum_threads", lambda _s, _g, _f: [{"id": "333"}, {"id": "444"}])
+    monkeypatch.setattr("disbott.scan.DiscordRestClient.iter_channel_messages", lambda _s, cid: iter(msgs.get(cid, [])))
+
+    res = scan_discord_channel("tok", "222", "111", bot_runner=BotRunner(), state_file=state_file, trusted_ids={TRUSTED_ID})
+    assert res.untrusted_messages == 1
+    after = ArchiveTrackerStore(state_file)
+    good = after.get_archive("Good")
+    assert good is not None
+    assert next(iter(good.recorded_chunks.values()))["author_id"] == TRUSTED_ID
+    planted = after.get_archive("Planted")
+    assert planted is None or not planted.recorded_chunks
+
+
+def test_scan_with_no_trusted_ids_records_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from disbott.bot.runner import BotRunner
+    from disbott.scan import scan_discord_channel
+
+    state_file = tmp_path / "tracker_state.json"
+    monkeypatch.setattr("disbott.scan.DiscordRestClient.verify_channel_access", lambda _s, cid: {"id": cid, "type": 15, "guild_id": "111"})
+    monkeypatch.setattr("disbott.scan.DiscordRestClient.list_forum_threads", lambda _s, _g, _f: [{"id": "333"}])
+    monkeypatch.setattr(
+        "disbott.scan.DiscordRestClient.iter_channel_messages",
+        lambda _s, cid: iter(
+            [{"id": "9001", "timestamp": "2026-12-19T00:00:00Z", "author": {"id": TRUSTED_ID},
+              "attachments": [{"filename": "A.7z.001", "size": 4, "url": "https://cdn.discordapp.com/attachments/333/9001/A.7z.001"}]}]
+        ),
+    )
+    scan_discord_channel("tok", "222", "111", bot_runner=BotRunner(), state_file=state_file, trusted_ids=())
+    assert ArchiveTrackerStore(state_file).archives == {}
+
+
+def _record(store: ArchiveTrackerStore, m: StagingManifest, *, author: str | None, size: int = 4) -> None:
+    store.register_staging_manifest(m, guild_id="111", channel_id="222")
+    store.record_uploaded_attachment(
+        filename=m.chunks[0].filename,
+        size=size,
+        message_id="9001",
+        channel_id="222",
+        guild_id="111",
+        attachment_url=f"https://cdn.discordapp.com/attachments/222/9001/{m.chunks[0].filename}",
+        author_id=author,
+    )
+
+
+def test_cleanup_requires_trusted_author_and_matching_local_sha(tmp_path: Path) -> None:
+    m, job, root = _staged(tmp_path)
+    store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
+    _record(store, m, author=TRUSTED_ID)
+    index = store.build_index_manifest("Arc")
+    assert index is not None and index.verified_complete
+
+    # No trusted IDs at all: blocked.
+    ok, problems = verify_staging_against_index(index, root, trusted_ids=())
+    assert not ok and any("trusted uploader" in p for p in problems)
+
+    # Chunk posted by someone else: blocked.
+    index.chunks[0].author_id = STRANGER_ID
+    ok, problems = verify_staging_against_index(index, root, trusted_ids={TRUSTED_ID})
+    assert not ok and any("not posted by a trusted uploader" in p for p in problems)
+
+    # Unknown author (records from before this fix): blocked, with a hint to rescan.
+    index.chunks[0].author_id = None
+    ok, problems = verify_staging_against_index(index, root, trusted_ids={TRUSTED_ID})
+    assert not ok and any("Scan Discord" in p for p in problems)
+
+    # Hash on Discord differs from the local .staging.json: blocked.
+    index.chunks[0].author_id = TRUSTED_ID
+    index.chunks[0].sha256 = "f" * 64
+    with pytest.raises(DisbottError):
+        cleanup_verified_staging(index, root, trusted_ids={TRUSTED_ID})
+    assert job.exists()
+
+    # Everything matches: cleaned.
+    index.chunks[0].sha256 = "b" * 64
+    assert cleanup_verified_staging(index, root, trusted_ids={TRUSTED_ID}) == job.resolve()
+    assert not job.exists()
+
+
+def test_cleanup_blocked_when_local_manifest_missing_or_other_bitwarden_item(tmp_path: Path) -> None:
+    m, job, root = _staged(tmp_path)
+    store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
+    _record(store, m, author=TRUSTED_ID)
+    index = store.build_index_manifest("Arc")
+    assert index is not None
+
+    index.bitwarden_item_id = "bw-someone-else"
+    ok, problems = verify_staging_against_index(index, root, trusted_ids={TRUSTED_ID})
+    assert not ok and any("different Bitwarden entry" in p for p in problems)
+
+    index.bitwarden_item_id = "bw-1"
+    (job / "Arc.staging.json").unlink()
+    ok, problems = verify_staging_against_index(index, root, trusted_ids={TRUSTED_ID})
+    assert not ok and any(".staging.json is missing" in p for p in problems)
+
+
+def test_slash_commands_fail_closed_without_guild_permissions(tmp_path: Path) -> None:
+    from disbott.bot.discord_bot import DisbottTrackerBot
+
+    bot = DisbottTrackerBot(
+        AppConfig(base_dir=tmp_path, discord_guild_id="111", discord_channel_id="222", trusted_uploader_ids=[TRUSTED_ID])
+    )
+
+    class _User:
+        def __init__(self, uid: str) -> None:
+            self.id = int(uid)  # a partial User object: no guild_permissions attribute
+
+    class _Channel:
+        parent_id = None
+
+    class _Interaction:
+        def __init__(self, uid: str) -> None:
+            self.guild_id = 111
+            self.channel_id = 222
+            self.channel = _Channel()
+            self.user = _User(uid)
+
+    assert bot._interaction_authorized(_Interaction(STRANGER_ID)) is not None  # type: ignore[arg-type]
+    assert bot._interaction_authorized(_Interaction(TRUSTED_ID)) is None  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------- H2: secrets bound to the app password
+
+
+@pytest.mark.skipif(not _WINDOWS, reason="vault sealing uses Windows DPAPI")
+def test_bot_token_is_sealed_with_the_app_password(tmp_path: Path) -> None:
+    mgr = AppAuthManager(tmp_path)
+    mgr.setup_password(PASSWORD)
+    assert vault.is_unlocked()
+    cfg = AppConfig(base_dir=tmp_path, discord_bot_token="secret.token.value")
+    cfg.save()
+    raw = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert raw["discord_bot_token_enc"].startswith("dpapi+k1:")
+    assert "secret.token.value" not in (tmp_path / "config.json").read_text(encoding="utf-8")
+
+    vault.lock()
+    locked = AppConfig.load(tmp_path)
+    assert locked.discord_bot_token == "" and locked.sealed_token
+    # Saving while locked keeps the sealed token instead of wiping it.
+    locked.chunk_size_mb = 500
+    locked.save()
+    assert json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))["discord_bot_token_enc"] == raw["discord_bot_token_enc"]
+
+    assert mgr.verify_password(PASSWORD)
+    mgr.open_vault(PASSWORD)
+    assert AppConfig.load(tmp_path).discord_bot_token == "secret.token.value"
+
+    # A password change re-wraps the same key: the token stays readable under the new password.
+    mgr.change_password(PASSWORD, "NewAuditPass!2027")
+    vault.lock()
+    assert AppConfig.load(tmp_path).discord_bot_token == ""
+    mgr.open_vault("NewAuditPass!2027")
+    assert AppConfig.load(tmp_path).discord_bot_token == "secret.token.value"
+
+
+@pytest.mark.skipif(not _WINDOWS, reason="vault sealing uses Windows DPAPI")
+def test_tracker_state_is_sealed_with_the_app_password(tmp_path: Path) -> None:
+    AppAuthManager(tmp_path).setup_password(PASSWORD)
+    state = tmp_path / "tracker_state.json"
+    ArchiveTrackerStore(state).register_total_chunks("Arc", 1)
+    assert json.loads(state.read_text(encoding="utf-8"))["protected"] == "dpapi+k1"
+    vault.lock()
+    with pytest.raises(VaultLockedError):
+        ArchiveTrackerStore(state)
+
+
+@pytest.mark.skipif(not _WINDOWS, reason="vault sealing uses Windows DPAPI")
+def test_unlock_migrates_legacy_dpapi_secrets_into_the_vault(tmp_path: Path) -> None:
+    # An install from before the vault: auth.json without a wrapped key, plain-DPAPI token and tracker.
+    mgr = AppAuthManager(tmp_path)
+    mgr.setup_password(PASSWORD)
+    rec = mgr.load_record()
+    assert rec is not None
+    rec.wrapped_dek = ""
+    rec.kek_salt_b64 = ""
+    mgr.save_record(rec)
+    vault.lock()
+    (tmp_path / "config.json").write_text(
+        json.dumps({"discord_bot_token_enc": protect_secret("legacy.token"), "trusted_uploader_ids": [TRUSTED_ID]}),
+        encoding="utf-8",
+    )
+    ArchiveTrackerStore(tmp_path / "bot_data" / "tracker_state.json").register_total_chunks("Old", 1)
+    assert json.loads((tmp_path / "bot_data" / "tracker_state.json").read_text(encoding="utf-8"))["protected"] == "dpapi"
+
+    api, _ = _api(tmp_path)
+    assert api.auth_submit(PASSWORD)["ok"]
+    assert api._config.discord_bot_token == "legacy.token"
+    raw_cfg = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert raw_cfg["discord_bot_token_enc"].startswith("dpapi+k1:")
+    assert json.loads((tmp_path / "bot_data" / "tracker_state.json").read_text(encoding="utf-8"))["protected"] == "dpapi+k1"
+    assert [a["name"] for a in api._archives_state()] == ["Old"]
+    api.lock()
+
+
+@pytest.mark.skipif(not _WINDOWS, reason="plaintext migration targets Windows")
+def test_plaintext_token_is_encrypted_on_next_save(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text(json.dumps({"discord_bot_token": "plain.token"}), encoding="utf-8")
+    cfg = AppConfig.load(tmp_path)
+    assert cfg.discord_bot_token == "plain.token" and cfg.needs_resave
+    assert any("plain text" in w for w in cfg.load_warnings)
+    cfg.save()
+    text = (tmp_path / "config.json").read_text(encoding="utf-8")
+    assert "plain.token" not in text and '"discord_bot_token"' not in text
+
+
+def test_setup_is_refused_while_old_secrets_exist_until_reset(tmp_path: Path) -> None:
+    # auth.json deleted, tracker state left behind.
+    state = tmp_path / "bot_data" / "tracker_state.json"
+    ArchiveTrackerStore(state).register_total_chunks("Arc", 1)
+    (tmp_path / "config.json").write_text(json.dumps({"discord_bot_token_enc": "dpapi:AAAA"}), encoding="utf-8")
+    assert stored_secrets_exist(tmp_path)
+
+    api, _ = _api(tmp_path)
+    assert api.get_state()["auth"]["secretsWithoutPassword"] is True
+    res = api.auth_submit(PASSWORD, PASSWORD, 15)
+    assert res["ok"] is False and res.get("needsReset") is True
+
+    assert api.reset_stored_secrets("nope")["ok"] is False
+    assert state.exists()
+    assert api.reset_stored_secrets("RESET")["ok"] is True
+    assert not state.exists()
+    assert json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))["discord_bot_token_enc"] == ""
+    assert not stored_secrets_exist(tmp_path)
+
+    assert api.auth_submit(PASSWORD, PASSWORD, 15)["ok"] is True
+    # Once a password exists the reset call is refused.
+    api.lock()
+    assert api.reset_stored_secrets("RESET")["ok"] is False
+
+
+def test_undecryptable_bot_token_does_not_stop_the_app(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text(json.dumps({"discord_bot_token_enc": "dpapi:AAAA"}), encoding="utf-8")
+    cfg = AppConfig.load(tmp_path)
+    assert cfg.discord_bot_token == "" and cfg.sealed_token == "dpapi:AAAA"
+    assert cfg.has_bot_token()
+    if _WINDOWS:
+        assert any("could not be decrypted" in w for w in cfg.load_warnings)
+
+
+def test_reset_stored_secrets_helper_reports_what_it_removed(tmp_path: Path) -> None:
+    ArchiveTrackerStore(tmp_path / "bot_data" / "tracker_state.json").register_total_chunks("Arc", 1)
+    (tmp_path / "config.json").write_text(json.dumps({"discord_bot_token_enc": "dpapi:AAAA", "chunk_size_mb": 500}), encoding="utf-8")
+    removed = reset_stored_secrets(tmp_path)
+    assert set(removed) == {"bot token", "tracker state"}
+    assert json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))["chunk_size_mb"] == 500
+
+
+def test_cli_gate_fails_closed_when_auth_json_is_missing(tmp_path: Path) -> None:
+    verify_cli_auth_if_configured(tmp_path)  # fresh install: nothing to protect
+    ArchiveTrackerStore(tmp_path / "bot_data" / "tracker_state.json").register_total_chunks("Arc", 1)
+    with pytest.raises(AuthError) as exc:
+        verify_cli_auth_if_configured(tmp_path)
+    assert exc.value.code == "ERR_AUTH_MISSING"
+
+
+def test_cli_gate_unlocks_the_vault_after_a_correct_password(tmp_path: Path) -> None:
+    AppAuthManager(tmp_path).setup_password(PASSWORD)
+    vault.lock()
+    with pytest.raises(AuthError):
+        verify_cli_auth_if_configured(tmp_path, prompt_fn=lambda _p: "wrong-password-1")
+    assert not vault.is_unlocked()
+    verify_cli_auth_if_configured(tmp_path, prompt_fn=lambda _p: PASSWORD)
+    assert vault.is_unlocked()
+
+
+def test_cli_config_has_no_bot_token_argument() -> None:
+    from disbott.cli import build_parser
+
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["config", "--bot-token", "abc"])
+    assert parser.parse_args(["config", "--bot-token-stdin"]).bot_token_stdin is True
+
+
+# ---------------------------------------------------------------- M1-M5, L1-L5, N1-N5
+
+
+@pytest.mark.skipif(not _WINDOWS, reason="Windows ACLs")
+def test_private_files_get_an_owner_only_acl(tmp_path: Path) -> None:
+    from disbott.dpapi import current_user_sid, ensure_private_dir
+    from disbott.models import save_json_atomic
+
+    target = tmp_path / "secret.json"
+    save_json_atomic(target, {"a": 1}, private=True)
+    folder = ensure_private_dir(tmp_path / "bot_data")
+    sid = current_user_sid()
+    icacls = Path(r"C:\Windows\System32\icacls.exe")
+    for path in (target, folder):
+        out = subprocess.run([str(icacls), str(path)], capture_output=True, text=True, check=True).stdout
+        aces = [ln for ln in out.splitlines()[:-2] if ":" in ln.replace(str(path), "", 1)]
+        assert len(aces) == 1, out
+        assert "Everyone" not in out and "BUILTIN\\Users" not in out and "Authenticated Users" not in out
+    sddl = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", f"(Get-Acl -LiteralPath '{target}').Sddl"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    assert "D:P" in sddl and sid in sddl
+
+
+def test_explicit_program_paths_outside_install_folders_are_ignored(tmp_path: Path) -> None:
+    fake = tmp_path / "evil" / "7z.exe"
+    fake.parent.mkdir()
+    fake.write_bytes(b"MZ")
+    assert find_executable("7z", str(fake), base_dir=tmp_path / "app") != fake
+    tools = tmp_path / "app" / "tools"
+    tools.mkdir(parents=True)
+    trusted = tools / "7z.exe"
+    trusted.write_bytes(b"MZ")
+    assert find_executable("7z", str(trusted), base_dir=tmp_path / "app") == trusted
+
+
+def test_program_paths_need_the_app_password_and_a_trusted_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    api, _ = _unlocked_api(tmp_path)
+    exe = tmp_path / "somewhere" / "bw.exe"
+    exe.parent.mkdir()
+    exe.write_bytes(b"MZ")
+
+    res = api.update_settings({"bitwardenPath": str(exe)})
+    assert res["ok"] is False
+    assert api._config.bw_path == ""
+
+    assert api.set_program_path("bitwardenPath", str(exe), "wrong-password-1")["ok"] is False
+    res = api.set_program_path("bitwardenPath", str(exe), PASSWORD)
+    assert res["ok"] is False and "standard install folder" in res["error"]
+    assert api._config.bw_path == ""
+
+    monkeypatch.setattr("disbott.web_api.is_trusted_program_location", lambda *_a: True)
+    assert api.set_program_path("bitwardenPath", str(exe), PASSWORD)["ok"] is True
+    assert AppConfig.load(tmp_path).bw_path == str(exe)
+    assert api.set_program_path("bitwardenPath", "", PASSWORD)["ok"] is True
+    assert AppConfig.load(tmp_path).bw_path == ""
+
+
+def test_trusted_uploader_ids_are_validated_in_settings(tmp_path: Path) -> None:
+    api, _ = _unlocked_api(tmp_path)
+    assert api.update_settings({"trustedUploaderIds": "not-a-number"})["ok"] is False
+    assert api.update_settings({"trustedUploaderIds": f"{TRUSTED_ID}, {STRANGER_ID}"})["ok"] is True
+    assert AppConfig.load(tmp_path).trusted_uploader_ids == [TRUSTED_ID, STRANGER_ID]
+    assert api.get_state()["settings"]["trustedUploaderIds"] == [TRUSTED_ID, STRANGER_ID]
+
+
+def test_console_paste_script_needs_advanced_mode(tmp_path: Path) -> None:
+    api, _ = _unlocked_api(tmp_path)
+    api._config.ui_mode = "simplified"
+    res = api.copy_paste_script()
+    assert res["ok"] is False and "Advanced" in res["error"]
+
+
+def test_unexpected_errors_reach_the_page_as_generic_text_with_a_reference(tmp_path: Path) -> None:
+    api, _ = _unlocked_api(tmp_path)
+
+    def boom(_self: Any) -> Any:
+        raise RuntimeError(r"C:\Users\someone\secret\path.txt exploded")
+
+    res = _requires_unlock(boom)(api)
+    assert res["ok"] is False
+    assert "secret" not in res["error"] and "C:\\" not in res["error"]
+    assert re.search(r"ref [0-9A-F]{6}", res["error"])
+
+
+def test_config_load_clamps_values_and_survives_a_corrupt_file(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text(
+        json.dumps({"chunk_size_mb": 999999, "compression_level": -4, "password_length": 3, "idle_lock_minutes": "x"}),
+        encoding="utf-8",
+    )
+    cfg = AppConfig.load(tmp_path)
+    assert (cfg.chunk_size_mb, cfg.compression_level, cfg.password_length, cfg.idle_lock_minutes) == (1000, 0, 12, 15)
+    assert cfg.load_warnings
+
+    (tmp_path / "config.json").write_text("{not json", encoding="utf-8")
+    warnings: list[str] = []
+    cfg = AppConfig.load(tmp_path, on_warning=warnings.append)
+    assert cfg.chunk_size_mb == 950 and warnings
+    assert not (tmp_path / "config.json").exists()
+    assert list(tmp_path.glob("config.json.corrupt-*"))
+
+
+def test_private_title_mode_is_on_by_default_but_explicit_choice_is_kept(tmp_path: Path) -> None:
+    assert AppConfig(base_dir=tmp_path).private_title_mode is True
+    assert AppConfig.load(tmp_path).private_title_mode is True
+    (tmp_path / "config.json").write_text(json.dumps({"private_title_mode": False}), encoding="utf-8")
+    assert AppConfig.load(tmp_path).private_title_mode is False
+
+
+def test_upload_bridge_caps_concurrent_connections(tmp_path: Path) -> None:
+    import requests
+
+    from disbott.uploader import _MAX_CONCURRENT_CONNECTIONS, LocalUploadServer
+
+    m, job, _root = _staged(tmp_path)
+    srv = LocalUploadServer(m, job / "Arc.staging.json")
+    port = srv.start()
+    idle: list[socket.socket] = []
+    try:
+        hdrs = {"Origin": "https://discord.com", "X-Disbott-Token": srv.token}
+        for _ in range(_MAX_CONCURRENT_CONNECTIONS):
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            idle.append(s)
+        time.sleep(0.3)
+        with pytest.raises(requests.exceptions.ConnectionError):
+            requests.get(f"http://127.0.0.1:{port}/manifest", headers=hdrs, timeout=5)
+        for s in idle:
+            s.close()
+        idle.clear()
+        deadline = time.time() + 5
+        while True:
+            try:
+                assert requests.get(f"http://127.0.0.1:{port}/manifest", headers=hdrs, timeout=5).status_code == 200
+                break
+            except requests.exceptions.ConnectionError:
+                assert time.time() < deadline
+                time.sleep(0.1)
+    finally:
+        for s in idle:
+            s.close()
+        srv.stop()
+
+
+@pytest.mark.skipif(not _WINDOWS, reason="NTFS junctions")
+def test_extraction_rejects_junctions(tmp_path: Path) -> None:
+    from disbott.sevenzip import _is_link_or_reparse_point, _reject_links_and_reparse_points
+
+    root = tmp_path / "out"
+    (root / "inner").mkdir(parents=True)
+    (root / "inner" / "ok.txt").write_text("x", encoding="utf-8")
+    _reject_links_and_reparse_points(root)  # clean tree passes
+
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    junction = root / "inner" / "j"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(target)], check=True, capture_output=True)
+    assert _is_link_or_reparse_point(junction)
+    with pytest.raises(DisbottError):
+        _reject_links_and_reparse_points(root)
+
+
+def test_restore_never_overwrites_an_existing_folder(tmp_path: Path) -> None:
+    from disbott.retrieval import _move_into_place
+
+    partial = tmp_path / ".Arc.partial-1"
+    partial.mkdir()
+    (partial / "new.txt").write_text("new", encoding="utf-8")
+    final = tmp_path / "Arc"
+    final.mkdir()
+    (final / "new.txt").write_text("old", encoding="utf-8")  # same name as the restored file
+    with pytest.raises(DisbottError) as exc:
+        _move_into_place(partial, final)
+    assert exc.value.code == "ERR_RESTORE_TARGET_EXISTS"
+    assert (final / "new.txt").read_text(encoding="utf-8") == "old"
+    assert (partial / "new.txt").is_file()  # the restored copy is kept for the user
+
+    fresh = tmp_path / "Fresh"
+    _move_into_place(partial, fresh)
+    assert (fresh / "new.txt").read_text(encoding="utf-8") == "new"
+
+
+def test_window_navigation_is_pinned_to_the_local_origin() -> None:
+    from disbott.web_gui import _pin_navigation, _same_origin
+
+    home = "http://127.0.0.1:21166/index.html"
+    assert _same_origin("http://127.0.0.1:21166/#/settings", home)
+    assert not _same_origin("http://127.0.0.1:9999/", home)
+    assert not _same_origin("https://example.com/", home)
+    assert not _same_origin("file:///C:/x.html", "file:///C:/y.html")
+
+    class _Event:
+        def __init__(self) -> None:
+            self.handlers: list[Any] = []
+
+        def __iadd__(self, fn: Any) -> "_Event":
+            self.handlers.append(fn)
+            return self
+
+    class _Args:
+        def __init__(self, uri: str) -> None:
+            self.Uri = uri
+            self.Cancel = False
+
+    class _Webview:
+        NavigationStarting = _Event()
+
+    class _Native:
+        webview = _Webview()
+
+    class _Window:
+        native = _Native()
+        real_url = home
+
+    _pin_navigation(_Window())
+    handler = _Webview.NavigationStarting.handlers[0]
+    for uri, cancelled in (("http://127.0.0.1:21166/index.html#/x", False), ("https://evil.example/", True), ("about:blank", False)):
+        args = _Args(uri)
+        handler(None, args)
+        assert args.Cancel is cancelled, uri
+
+
+def test_built_ui_ships_a_strict_content_security_policy() -> None:
+    html = (_REPO / "disbott" / "web" / "dist" / "index.html").read_text(encoding="utf-8")
+    m = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)"', html)
+    assert m, "dist/index.html has no CSP meta tag; rebuild the web UI"
+    policy = html_lib.unescape(m.group(1))
+    assert "script-src 'self'" in policy and "unsafe-eval" not in policy
+    assert "object-src 'none'" in policy and "base-uri 'none'" in policy
+    # No inline <script> bodies (they would be blocked by the policy anyway).
+    assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>\s*\S", html)
+
+
+def test_debug_mode_needs_both_flag_and_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    src = (_REPO / "run_gui.py").read_text(encoding="utf-8")
+    assert '"--debug" in sys.argv[1:]' in src and 'DISBOTT_WEB_DEBUG' in src
+
+
+# ---------------------------------------------------------------- A1: launchers use the per-user data folder
+
+
+def test_run_bot_checks_the_data_folder_not_the_checkout(tmp_path: Path) -> None:
+    """A stored token without auth.json in the data folder must stop run_bot.py (fail closed).
+
+    Runs a COPY of run_bot.py: the script migrates state out of its own folder, so running the real
+    one would move a developer's config.json into the temp folder.
+    """
+    import os
+    import shutil
+
+    checkout, home = tmp_path / "checkout", tmp_path / "home"
+    checkout.mkdir()
+    home.mkdir()
+    shutil.copy(_REPO / "run_bot.py", checkout / "run_bot.py")
+    (home / "config.json").write_text(json.dumps({"discord_bot_token_enc": "dpapi:AAAA"}), encoding="utf-8")
+    env = {**os.environ, "DISBOTT_HOME": str(home), "PYTHONPATH": str(_REPO), "PYTHONIOENCODING": "utf-8"}
+    proc = subprocess.run(
+        [sys.executable, str(checkout / "run_bot.py")], env=env, capture_output=True, text=True, timeout=60, check=False
+    )
+    assert proc.returncode == 1
+    assert "ERR_AUTH_MISSING" in proc.stderr
+
+
+def test_launchers_never_pass_the_checkout_as_the_state_folder() -> None:
+    for name in ("run_bot.py", "run_gui.py"):
+        src = (_REPO / name).read_text(encoding="utf-8")
+        assert "resolve_app_home(_ROOT)" in src
+        assert "AppConfig.load(_ROOT)" not in src and "launch_web_gui(_ROOT" not in src

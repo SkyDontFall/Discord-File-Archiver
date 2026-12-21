@@ -19,6 +19,8 @@ from disbott.discord_api import DiscordRestClient
 from disbott.models import StagingChunk, StagingManifest, load_json_dict, save_json_atomic
 from disbott.web_api import DisbottWebApi
 
+TRUSTED_ID = "555000000000000001"
+
 
 def _manifest(bw_id: str = "bw-1", total: int = 2) -> StagingManifest:
     return StagingManifest(
@@ -138,8 +140,8 @@ def test_scan_recovers_a_restorable_index_from_discord_alone(tmp_path: Path, mon
         discord_guild_id="111",
         discord_channel_id="222",
         discord_channel_url="https://discord.com/channels/111/222",
+        trusted_uploader_ids=[TRUSTED_ID],
     )
-    cfg.save()
     manifest = _manifest("bw-42", total=2)
     staging_bytes = json.dumps(manifest.to_dict()).encode()
 
@@ -147,9 +149,9 @@ def test_scan_recovers_a_restorable_index_from_discord_alone(tmp_path: Path, mon
         return {"filename": name, "size": size, "url": f"https://cdn.discordapp.com/attachments/333/9/{name}"}
 
     thread_msgs = [  # newest first, like Discord
-        {"id": "9003", "timestamp": "2026-12-03T12:03:00Z", "attachments": [_att("Docs.7z.002", 100)]},
-        {"id": "9002", "timestamp": "2026-12-03T12:02:00Z", "attachments": [_att("Docs.7z.001", 100)]},
-        {"id": "9001", "timestamp": "2026-12-03T12:01:00Z", "attachments": [_att("Docs.staging.json", len(staging_bytes))]},
+        {"id": "9003", "timestamp": "2026-12-03T12:03:00Z", "author": {"id": TRUSTED_ID}, "attachments": [_att("Docs.7z.002", 100)]},
+        {"id": "9002", "timestamp": "2026-12-03T12:02:00Z", "author": {"id": TRUSTED_ID}, "attachments": [_att("Docs.7z.001", 100)]},
+        {"id": "9001", "timestamp": "2026-12-03T12:01:00Z", "author": {"id": TRUSTED_ID}, "attachments": [_att("Docs.staging.json", len(staging_bytes))]},
     ]
     monkeypatch.setattr("disbott.discord_api.DiscordRestClient.verify_channel_access", lambda _s, cid: {"id": cid, "type": 15, "guild_id": "111"})
     monkeypatch.setattr("disbott.discord_api.DiscordRestClient.list_forum_threads", lambda _s, _g, _f: [{"id": "333"}])
@@ -167,6 +169,10 @@ def test_scan_recovers_a_restorable_index_from_discord_alone(tmp_path: Path, mon
     # Unlock without auto-starting the real bot: the scan must write the tracker directly.
     monkeypatch.setattr(api, "_ensure_bot_running", lambda **_kw: None)
     assert api.auth_submit("BentoPass!2026", "BentoPass!2026", 15)["ok"] is True
+    # Settings are entered after the app password exists (setup is refused while secrets are stored).
+    cfg.idle_lock_minutes = 15
+    cfg.save()
+    api._config = AppConfig.load(tmp_path)
     assert api.scan()["ok"] is True
     deadline = time.time() + 5
     while not any(e.get("type") == "toast" and e.get("title") == "Scan complete" for e in events):
@@ -174,9 +180,14 @@ def test_scan_recovers_a_restorable_index_from_discord_alone(tmp_path: Path, mon
         time.sleep(0.02)
     archives = api.get_state()["archives"]
     assert [a["name"] for a in archives] == ["Docs"] and archives[0]["chunks"] == 2
-    api.lock("test done")
 
     index = ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json").build_index_manifest("Docs")
+    api.lock("test done")
+    # Tracker state is sealed with the app password: unreadable once locked.
+    from disbott.dpapi import VaultLockedError
+
+    with pytest.raises(VaultLockedError):
+        ArchiveTrackerStore(cfg.resolved_bot_data_dir() / "tracker_state.json")
     assert index is not None
     assert index.verified_complete is True
     assert index.total_chunks == 2
@@ -226,6 +237,7 @@ def test_scan_detects_missing_threads_and_deleted_chunk_files(tmp_path: Path, mo
             {
                 "id": "9001",
                 "timestamp": "2026-12-06T00:00:00Z",
+                "author": {"id": TRUSTED_ID},
                 "attachments": [
                     {
                         "filename": "PartialArchive.7z.001",
@@ -239,7 +251,9 @@ def test_scan_detects_missing_threads_and_deleted_chunk_files(tmp_path: Path, mo
         else [],
     )
 
-    res = scan_discord_channel("tok", "222", "111", bot_runner=BotRunner(), state_file=state_file)
+    res = scan_discord_channel(
+        "tok", "222", "111", bot_runner=BotRunner(), state_file=state_file, trusted_ids={TRUSTED_ID}
+    )
     assert res.missing_thread_archives == ["GoneArchive"]
     assert len(res.partially_deleted) == 1
     assert res.partially_deleted[0]["name"] == "PartialArchive"
@@ -295,6 +309,7 @@ def test_sync_archive_with_discord_discovers_live_forum_thread_and_handles_delet
                 {
                     "id": "m2",
                     "timestamp": "2026-12-06T12:01:00Z",
+                    "author": {"id": TRUSTED_ID},
                     "attachments": [
                         {
                             "filename": "Pentum_Live.7z.001",
@@ -306,6 +321,7 @@ def test_sync_archive_with_discord_discovers_live_forum_thread_and_handles_delet
                 {
                     "id": "m1",
                     "timestamp": "2026-12-06T12:00:00Z",
+                    "author": {"id": TRUSTED_ID},
                     "attachments": [
                         {
                             "filename": "Pentum_Live.staging.json",
@@ -326,6 +342,7 @@ def test_sync_archive_with_discord_discovers_live_forum_thread_and_handles_delet
         channel_id="222",
         guild_id="111",
         state_file=state_file,
+        trusted_ids={TRUSTED_ID},
     )
     assert res.thread_id == "555"
     assert res.staging_live is True
@@ -346,6 +363,7 @@ def test_sync_archive_with_discord_discovers_live_forum_thread_and_handles_delet
         channel_id="222",
         guild_id="111",
         state_file=state_file,
+        trusted_ids={TRUSTED_ID},
     )
     assert res2.staging_live is False
     assert res2.confirmed_filenames == set()

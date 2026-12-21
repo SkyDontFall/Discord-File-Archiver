@@ -111,21 +111,19 @@ def test_local_upload_server_cors_host_rebinding_and_body_cap(tmp_path: Path) ->
     port = srv.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        hdrs = {"Origin": "https://discord.com"}
+        hdrs = {"Origin": "https://discord.com", "X-Disbott-Token": srv.token}
 
         # DNS rebinding Host header and localhost alias must be rejected
         rebind = requests.get(
             f"{base}/manifest",
-            params={"token": srv.token},
-            headers={"Host": "evil.attacker", "Origin": "https://discord.com"},
+            headers={"Host": "evil.attacker", "Origin": "https://discord.com", "X-Disbott-Token": srv.token},
             timeout=5,
         )
         assert rebind.status_code == 403
 
         localhost_hdr = requests.get(
             f"{base}/manifest",
-            params={"token": srv.token},
-            headers={"Host": f"localhost:{port}", "Origin": "https://discord.com"},
+            headers={"Host": f"localhost:{port}", "Origin": "https://discord.com", "X-Disbott-Token": srv.token},
             timeout=5,
         )
         assert localhost_hdr.status_code == 403
@@ -139,14 +137,13 @@ def test_local_upload_server_cors_host_rebinding_and_body_cap(tmp_path: Path) ->
         assert bad_opt.status_code == 403
         assert bad_opt.headers.get("Access-Control-Allow-Origin") is None
 
-        missing_origin = requests.get(f"{base}/manifest", params={"token": srv.token}, timeout=5)
+        missing_origin = requests.get(f"{base}/manifest", headers={"X-Disbott-Token": srv.token}, timeout=5)
         assert missing_origin.status_code == 403
 
         # Oversized status body is rejected with 413
         huge_payload = "x" * (70 * 1024)
         big_post = requests.post(
             f"{base}/status",
-            params={"token": srv.token},
             headers=hdrs,
             data=huge_payload,
             timeout=5,
