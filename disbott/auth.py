@@ -12,13 +12,14 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import shutil
 import subprocess
 import sys
 import time
 from typing import Any, Callable
 
 from . import vault
-from .dpapi import protect_bytes, protect_secret, unprotect_bytes, unprotect_secret
+from .dpapi import is_vault_sealed, protect_bytes, protect_secret, unprotect_bytes, unprotect_secret
 from .exceptions import AuthError, AuthLockedError, DisbottError
 from .logging_utils import register_secret
 from .models import save_json_atomic
@@ -433,15 +434,21 @@ class AppAuthManager:
         return False
 
 
+_CORRUPT_CONFIG_GLOB = "config.json.corrupt-*"
+_SEALED_DATA_FILES = (("tracker_state.json", "tracker state"), ("private_titles.json", "private title map"))
+
+
 def stored_secrets_exist(base_dir: Path) -> bool:
     """True when config.json holds a bot token or the tracker state file exists (read without decrypting)."""
     cfg_path = base_dir / "config.json"
     bot_data = "bot_data"
+    if any(base_dir.glob(_CORRUPT_CONFIG_GLOB)):
+        return True
     if cfg_path.is_file():
         try:
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         except Exception:
-            raw = {}
+            return True  # unreadable: it may well hold a token
         if isinstance(raw, dict):
             if str(raw.get("discord_bot_token_enc") or "").strip() or str(raw.get("discord_bot_token") or "").strip():
                 return True
@@ -449,11 +456,32 @@ def stored_secrets_exist(base_dir: Path) -> bool:
     data_dir = Path(bot_data)
     if not data_dir.is_absolute():
         data_dir = base_dir / data_dir
-    return (data_dir / "tracker_state.json").is_file()
+    return any((data_dir / name).is_file() for name, _label in _SEALED_DATA_FILES)
+
+
+def bind_file_to_vault(path: Path) -> bool:
+    """Re-encrypt a DPAPI state file so it also needs the app password. True when it was changed.
+
+    The new value is decrypted again before the old file is replaced, so a failure keeps the old one.
+    """
+    key = vault.current_key()
+    if key is None or sys.platform != "win32" or not path.is_file():
+        return False
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    field = next((f for f in ("dpapi_state", "dpapi_titles") if isinstance(raw, dict) and raw.get(f)), None)
+    if field is None or is_vault_sealed(str(raw[field])):
+        return False
+    plain = unprotect_secret(str(raw[field]), require_dpapi_on_windows=True)
+    sealed = protect_secret(plain, use_vault=True, vault_key=key)
+    if unprotect_secret(sealed, vault_key=key) != plain:
+        raise AuthError(f"{path.name} could not be re-encrypted safely.", code="ERR_VAULT_MIGRATION")
+    raw["protected"], raw[field] = "dpapi+k1", sealed
+    save_json_atomic(path, raw, private=True)
+    return True
 
 
 def reset_stored_secrets(base_dir: Path) -> list[str]:
-    """Wipe the stored bot token and tracker state so a new app password can be set up.
+    """Wipe everything the old app password protected so a new one can be set up.
 
     Used when ``auth.json`` is missing but secrets exist (audit H2): rather than letting anyone pick a
     new password and read the old secrets, the old secrets are destroyed first. The tracker can be
@@ -472,17 +500,29 @@ def reset_stored_secrets(base_dir: Path) -> list[str]:
             had_token = bool(raw.get("discord_bot_token_enc") or raw.get("discord_bot_token"))
             raw.pop("discord_bot_token", None)
             raw["discord_bot_token_enc"] = ""
+            raw.pop("approved_programs_enc", None)
             save_json_atomic(cfg_path, raw, private=True)
             if had_token:
                 removed.append("bot token")
+        else:
+            cfg_path.unlink()
+            removed.append("unreadable config.json")
     data_dir = Path(bot_data)
     if not data_dir.is_absolute():
         data_dir = base_dir / data_dir
-    for name, label in (("tracker_state.json", "tracker state"), ("private_titles.json", "private title map")):
+    for name, label in _SEALED_DATA_FILES:
         target = data_dir / name
         if target.is_file():
             target.unlink()
             removed.append(label)
+    # Damaged copies can still hold a token, and the browser profile holds a signed-in Discord session.
+    for damaged in base_dir.glob(_CORRUPT_CONFIG_GLOB):
+        damaged.unlink()
+        removed.append(damaged.name)
+    profile = base_dir / "browser_profile"
+    if profile.is_dir():
+        shutil.rmtree(profile)
+        removed.append("Discord browser session")
     auth_path = base_dir / "auth.json"
     if auth_path.is_file():
         auth_path.unlink()

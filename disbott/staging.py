@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from functools import partial
 import json
 import logging
 from pathlib import Path
@@ -13,9 +14,10 @@ import sys
 import threading
 from typing import TYPE_CHECKING, Callable, Iterable, Sequence
 
+from . import vault
 from .bitwarden import BitwardenClient, format_bitwarden_item_name
 from .config import AppConfig
-from .dpapi import protect_secret, unprotect_secret
+from .dpapi import is_vault_sealed, protect_secret, unprotect_secret
 from .exceptions import (
     ArchiveIntegrityError,
     DisbottError,
@@ -108,15 +110,19 @@ def choose_unique_archive_name(
     return candidate, reason
 
 
-def _record_private_title_mapping(bot_data_dir: Path, archive_name: str, real_name: str) -> None:
-    """Persist local DPAPI-protected obfuscated-to-real archive title mapping."""
+def _record_private_title_mapping(
+    bot_data_dir: Path, archive_name: str, real_name: str, *, vault_key: bytes | None = None
+) -> None:
+    """Persist the obfuscated-to-real archive title mapping, bound to the app password when one is set."""
     map_path = bot_data_dir / "private_titles.json"
     mapping: dict[str, str] = {}
     if map_path.is_file():
         try:
             raw = json.loads(map_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and "dpapi_titles" in raw:
-                mapping = json.loads(unprotect_secret(str(raw["dpapi_titles"]), require_dpapi_on_windows=True))
+                mapping = json.loads(
+                    unprotect_secret(str(raw["dpapi_titles"]), require_dpapi_on_windows=True, vault_key=vault_key)
+                )
             elif isinstance(raw, dict) and sys.platform != "win32":
                 mapping = {str(k): str(v) for k, v in raw.items()}
         except Exception as exc:
@@ -125,7 +131,8 @@ def _record_private_title_mapping(bot_data_dir: Path, archive_name: str, real_na
             return
     mapping[archive_name] = real_name
     if sys.platform == "win32":
-        payload = {"protected": "dpapi", "dpapi_titles": protect_secret(json.dumps(mapping, ensure_ascii=False))}
+        sealed = protect_secret(json.dumps(mapping, ensure_ascii=False), use_vault=True, vault_key=vault_key)
+        payload = {"protected": "dpapi+k1" if is_vault_sealed(sealed) else "dpapi", "dpapi_titles": sealed}
     else:
         payload = mapping
     save_json_atomic(map_path, payload, private=True)
@@ -193,11 +200,12 @@ def prepare_and_stage(
     display_name = derive_multi_folder_display_name(sources)
     default_stem = sources[0].stem if (len(sources) == 1 and sources[0].is_file()) else display_name
 
-    sz = sz_client or SevenZipClient(config.resolve_sevenzip())
-    bw = bw_client or BitwardenClient(config.resolve_bitwarden())
+    sz = sz_client or SevenZipClient(config.require_sevenzip())
+    bw = bw_client or BitwardenClient(config.require_bitwarden(), verify=partial(config.ensure_program_allowed, "bitwarden"))
     raise_if_cancelled(cancel_event, "Staging")
     bw.ensure_unlocked()
 
+    vault_key = vault.current_key()  # the app may lock itself while a large source is being encrypted
     use_private_title = config.private_title_mode if private_title_mode is None else bool(private_title_mode)
     if use_private_title:
         base_name = f"vault_{secrets.token_hex(6)}"
@@ -363,7 +371,7 @@ def prepare_and_stage(
     )
     manifest.save(manifest_path)
     if use_private_title:
-        _record_private_title_mapping(config.resolved_bot_data_dir(), base_name, display_name)
+        _record_private_title_mapping(config.resolved_bot_data_dir(), base_name, display_name, vault_key=vault_key)
 
     final_notes = (
         f"Disbott Encrypted Archive (VERIFIED)\n"

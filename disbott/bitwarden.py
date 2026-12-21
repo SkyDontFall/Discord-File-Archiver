@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any
+from typing import Any, Callable
 
 from .config import DEFAULT_BITWARDEN_ITEM_FORMAT
 from .exceptions import BitwardenAuthError, BitwardenError, BitwardenSyncError, MissingDependencyError
@@ -102,7 +102,13 @@ class BitwardenStatus:
 class BitwardenClient:
     """Wrapper around official Bitwarden CLI (bw.exe) for secret generation and storage."""
 
-    def __init__(self, exe_path: Path | None, session_key: str | None = None) -> None:
+    def __init__(
+        self,
+        exe_path: Path | None,
+        session_key: str | None = None,
+        *,
+        verify: Callable[[Path], None] | None = None,
+    ) -> None:
         if exe_path is None or not exe_path.is_file():
             raise MissingDependencyError(
                 "Bitwarden CLI (bw.exe) was not found.",
@@ -112,6 +118,8 @@ class BitwardenClient:
                 ),
             )
         self.exe_path = exe_path
+        # Called before every command: this object lives as long as the session, the file on disk may not.
+        self._verify = verify
         self.session_key = session_key or os.environ.get("BW_SESSION") or None
         if self.session_key:
             register_secret(self.session_key)
@@ -124,6 +132,8 @@ class BitwardenClient:
         extra_env: dict[str, str] | None = None,
         timeout: int = 45,
     ) -> subprocess.CompletedProcess[str]:
+        if self._verify is not None:
+            self._verify(self.exe_path)
         env = os.environ.copy()
         if self.session_key:
             env["BW_SESSION"] = self.session_key

@@ -30,7 +30,7 @@ from .models import StagingManifest, validate_safe_filename
 
 _LOG = logging.getLogger("disbott.uploader")
 # Enough for the page script (one file stream + status posts + bot-confirm polls) with headroom.
-_MAX_CONCURRENT_CONNECTIONS = 16
+_MAX_CONCURRENT_CONNECTIONS = 8
 _STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MiB
 _MAX_STATUS_BODY_BYTES = 64 * 1024  # 64 KiB
 _ALLOWED_CORS_ORIGINS = frozenset({
@@ -427,7 +427,8 @@ class LocalUploadServer:
                 # Header only (audit M4): a token in the URL ends up in browser history, proxy logs and
                 # console error messages. ``parsed_query`` is ignored on purpose.
                 h_tok = self.headers.get("X-Disbott-Token", "")
-                if h_tok and secrets.compare_digest(h_tok, parent.token):
+                # As bytes: compare_digest raises TypeError for text with non-ASCII characters.
+                if h_tok and secrets.compare_digest(h_tok.encode("utf-8"), parent.token.encode("utf-8")):
                     parent.last_contact_at = time.monotonic()
                     parent._reset_idle_timer()
                     return True

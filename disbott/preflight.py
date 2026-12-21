@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 import shutil
 
@@ -61,7 +62,7 @@ def run_preflight_checks(
 
     # 1. 7-Zip
     try:
-        sz = SevenZipClient(config.resolve_sevenzip())
+        sz = SevenZipClient(config.require_sevenzip())
         ver = sz.get_version()
         results.append(CheckResult("7-Zip CLI", True, f"{ver} ({sz.exe_path})"))
     except DisbottError as exc:
@@ -69,7 +70,7 @@ def run_preflight_checks(
 
     # 2. Bitwarden
     try:
-        bw = bw_client or BitwardenClient(config.resolve_bitwarden())
+        bw = bw_client or BitwardenClient(config.require_bitwarden(), verify=partial(config.ensure_program_allowed, "bitwarden"))
         st = bw.status()
         if require_bw_unlocked and st.status != "unlocked":
             results.append(

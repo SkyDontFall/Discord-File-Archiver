@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from functools import partial
 import logging
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import shutil
 import threading
 from typing import Callable
 
+from . import vault
 from .bitwarden import BitwardenClient
 from .config import AppConfig
 from .discord_api import DiscordRestClient
@@ -153,8 +155,8 @@ def retrieve_and_restore(
         check_disk_space(restore_root, remaining_download_bytes, safety_factor=1.05)
         check_disk_space(extracted_dir, extract_bytes, safety_factor=1.05)
 
-    sz = sz_client or SevenZipClient(config.resolve_sevenzip())
-    bw = bw_client or BitwardenClient(config.resolve_bitwarden())
+    sz = sz_client or SevenZipClient(config.require_sevenzip())
+    bw = bw_client or BitwardenClient(config.require_bitwarden(), verify=partial(config.ensure_program_allowed, "bitwarden"))
     raise_if_cancelled(cancel_event, "Restore")
     bw.ensure_unlocked()
 
@@ -162,7 +164,8 @@ def retrieve_and_restore(
     if dc is None and config.discord_bot_token:
         dc = DiscordRestClient(config.discord_bot_token)
 
-    state = RetrievalState.load_or_create(state_path, index.archive_name)
+    vault_key = vault.current_key()  # the app may lock itself during a long restore
+    state = RetrievalState.load_or_create(state_path, index.archive_name, vault_key=vault_key)
 
     emit_overall("links", 2.0, "Checking Bitwarden secret")
     emit(f"Bitwarden: Looking up secret for '{index.archive_filename}'...")
@@ -230,7 +233,7 @@ def retrieve_and_restore(
             "path": str(saved_path),
             "sha256": verified_hash,
         }
-        state.save(state_path)
+        state.save(state_path, vault_key=vault_key)
 
     first_volume = chunks_dir / sorted_chunks[0].filename
     emit(f"7-Zip: Testing encrypted archive integrity on {first_volume.name}...")
@@ -309,7 +312,7 @@ def retrieve_and_restore(
             state.verified_output = True
 
     _move_into_place(partial_dir, extracted_dir)
-    state.save(state_path)
+    state.save(state_path, vault_key=vault_key)
     emit_overall("done", 100.0, "Done")
     emit(f"Restoration complete! Files extracted to {extracted_dir}")
     return extracted_dir

@@ -20,7 +20,7 @@ export function AppSidebar() {
   const botTone: Tone = health.bot === "online" ? "ok" : health.bot === "offline" ? "bad" : "busy"
   const botLabel = { online: "Online", offline: "Offline", starting: "Starting…", stopping: "Stopping…" }[health.bot]
   const bwTone: Tone = health.bitwarden === "unlocked" ? "ok" : health.bitwarden === "locked" ? "warn" : "bad"
-  const bwLabel = { unlocked: "Unlocked", locked: "Locked", missing: "Not found" }[health.bitwarden]
+  const bwLabel = { unlocked: "Unlocked", locked: "Locked", missing: "Not found", blocked: "Needs approval" }[health.bitwarden]
 
   return (
     <aside className="flex w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar">
@@ -75,18 +75,26 @@ export function AppSidebar() {
           hint={
             health.bitwarden === "missing"
               ? "Install the Bitwarden CLI (winget install Bitwarden.CLI) or set its path in Settings"
+              : health.bitwarden === "blocked"
+                ? "Disbott will not run this Bitwarden CLI. See Settings → Tools (Advanced mode)"
               : health.bitwarden === "unlocked"
                 ? "Click to sync or forget the session"
                 : "Click to unlock with a BW_SESSION key"
           }
-          onClick={health.bitwarden === "missing" ? undefined : () => openBitwarden()}
+          onClick={health.bitwarden === "missing" || health.bitwarden === "blocked" ? undefined : () => openBitwarden()}
         />
         <StatusRow
           icon={ArchiveIcon}
           label="7-Zip"
-          value={health.sevenZip === "ok" ? "Ready" : "Not found"}
+          value={{ ok: "Ready", missing: "Not found", blocked: "Needs approval" }[health.sevenZip]}
           tone={health.sevenZip === "ok" ? "ok" : "bad"}
-          hint={health.sevenZip === "ok" ? undefined : "Install 7-Zip or set its path in Settings"}
+          hint={
+            {
+              ok: undefined,
+              missing: "Install 7-Zip or set its path in Settings",
+              blocked: "Disbott will not run this 7-Zip. See Settings → Tools (Advanced mode)",
+            }[health.sevenZip]
+          }
         />
         <div className="mt-2 flex flex-col gap-0.5">
           <Button variant="ghost" size="sm" className="justify-start gap-2.5 px-2.5 text-muted-foreground" onClick={() => void run("open_discord_web")}>
