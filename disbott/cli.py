@@ -396,9 +396,20 @@ def _cmd_inspect(config: AppConfig, args: argparse.Namespace) -> int:
     trusted = trusted_ids_for_config(config)
     ok, problems = verify_staging_against_index(index, config.resolved_staging_dir(), trusted_ids=trusted)
     if ok:
-        _CONSOLE.print("[green]✔ Index is 100% complete and matches local staging.[/green]")
+        _CONSOLE.print("[green]✔ Index is complete and matches the local staging manifest.[/green]")
         if args.clean_staging:
-            removed = cleanup_verified_staging(index, config.resolved_staging_dir(), trusted_ids=trusted)
+            _CONSOLE.print("Downloading every chunk from Discord to compare its content before deleting anything...")
+            removed = _run_cancellable(
+                lambda cancel_event: cleanup_verified_staging(
+                    index,
+                    config.resolved_staging_dir(),
+                    trusted_ids=trusted,
+                    discord=DiscordRestClient(config.discord_bot_token),
+                    forum_id=config.discord_channel_id,
+                    status_cb=lambda msg: _CONSOLE.print(f"[cyan]-[/cyan] {msg}"),
+                    cancel_event=cancel_event,
+                )
+            )
             _CONSOLE.print(f"[green]✔ Safely removed local staging folder: {removed}[/green]")
     else:
         _CONSOLE.print("[yellow]⚠️ Verification issues detected:[/yellow]")
@@ -522,7 +533,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ins = sub.add_parser("inspect", help="Inspect an exported .index.json file and verify staging completeness.")
     p_ins.add_argument("index_file", help="Path to <archive>.index.json exported by the Discord bot.")
-    p_ins.add_argument("--clean-staging", action="store_true", help="Delete local staging if 100%% verified.")
+    p_ins.add_argument("--clean-staging", action="store_true", help="Download and hash every chunk from Discord, then delete local staging if all match.")
 
     p_res = sub.add_parser("restore", help="Download chunks from Discord index, fetch Bitwarden secret, and decrypt.")
     p_res.add_argument("index_file", help="Path to <archive>.index.json exported by the Discord bot.")

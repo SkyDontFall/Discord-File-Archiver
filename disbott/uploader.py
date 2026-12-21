@@ -291,7 +291,7 @@ class LocalUploadServer:
             entry = store.get_archive(self.manifest.archive_name)
             if entry is None:
                 return False, set(), {}, "", ""
-            staging_registered = bool(entry.expected_chunks and entry.total_chunks)
+            staging_registered = bool(entry.expected_chunks and entry.total_chunks and entry.manifest_on_discord)
             confirmed = {
                 str(rec["filename"])
                 for rec in entry.recorded_chunks.values()
@@ -356,7 +356,8 @@ class LocalUploadServer:
             return
         new_id = self.manifest.bitwarden_item_id
         old_id = entry.bitwarden_item_id
-        if new_id and old_id and new_id != old_id:
+        other_item = bool(new_id and old_id and new_id != old_id)
+        if other_item or (entry.recorded_chunks and not ArchiveTrackerStore.is_same_backup(entry, self.manifest)):
             raise BrowserUploadError(
                 f"An earlier backup named '{self.manifest.archive_name}' was already uploaded with a different "
                 "password. Uploading this one would be skipped as a duplicate.",

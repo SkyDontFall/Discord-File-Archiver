@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 import threading
@@ -58,6 +59,98 @@ def _open_validated_stream(url: str, *, headers: dict[str, str], timeout: float)
     raise DiscordAPIError("Too many redirects while downloading chunk.", retryable=False)
 
 
+def _raise_for_download_status(resp: requests.Response, name: str) -> None:
+    """Map CDN error statuses to typed (retryable or fatal) errors."""
+    if resp.status_code == 429:
+        retry_after = float(resp.headers.get("Retry-After", 5.0))
+        raise DiscordRateLimitError(
+            f"Rate limited downloading {name}",
+            status_code=429,
+            retry_after=retry_after,
+            retryable=True,
+        )
+    if resp.status_code >= 500:
+        raise DiscordAPIError(
+            f"Server error HTTP {resp.status_code} downloading {name}",
+            status_code=resp.status_code,
+            retryable=True,
+        )
+    if resp.status_code in (401, 403, 404):
+        raise DiscordAPIError(
+            f"Download failed with HTTP {resp.status_code} for {name}.",
+            status_code=resp.status_code,
+            retryable=False,
+            remediation=(
+                "CDN URL may have expired. Configure a Discord Bot Token in Settings "
+                "so Disbott can automatically refresh attachment URLs from the message ID."
+            ),
+        )
+
+
+def hash_remote_file(
+    url_provider: Callable[[], str],
+    *,
+    name: str,
+    expected_size: int,
+    progress_cb: Callable[[int], None] | None = None,
+    timeout: float = 120.0,
+    retry_policy: RetryPolicy | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str:
+    """SHA-256 of a Discord attachment, streamed without writing it to disk.
+
+    A dropped connection resumes with an HTTP Range request, so earlier bytes are not fetched twice.
+    """
+    digest = hashlib.sha256()
+    received = 0
+
+    def attempt() -> None:
+        nonlocal digest, received
+        raise_if_cancelled(cancel_event, "Verification")
+        headers = {"User-Agent": "Disbott/1.0"}
+        if received:
+            headers["Range"] = f"bytes={received}-"
+        try:
+            with _open_validated_stream(url_provider(), headers=headers, timeout=timeout) as resp:
+                _raise_for_download_status(resp, name)
+                resumed = resp.status_code == 206 and str(resp.headers.get("Content-Range", "")).startswith(
+                    f"bytes {received}-"
+                )
+                if received and not resumed:
+                    digest, received = hashlib.sha256(), 0
+                    if resp.status_code != 200:
+                        raise DiscordAPIError(f"Could not resume reading {name}; starting it again.", retryable=True)
+                resp.raise_for_status()
+                for block in resp.iter_content(chunk_size=_DOWNLOAD_BUFFER):
+                    raise_if_cancelled(cancel_event, "Verification")
+                    if not block:
+                        continue
+                    received += len(block)
+                    if received > expected_size:
+                        raise ChunkVerificationError(f"{name} is larger on Discord than the local file.", retryable=False)
+                    digest.update(block)
+                    if progress_cb is not None:
+                        progress_cb(received)
+        except requests.RequestException as exc:
+            raise DiscordAPIError(
+                f"Network error reading {name}: {exc}",
+                retryable=True,
+                remediation="Check the internet connection, then verify again.",
+            ) from exc
+        if received != expected_size:
+            raise ChunkVerificationError(
+                f"{name} ended early on Discord ({received} of {expected_size} bytes).", retryable=True
+            )
+
+    execute_with_retry(
+        attempt,
+        policy=retry_policy or RetryPolicy(max_attempts=5, base_delay=3.0),
+        operation_name=f"Verify {name}",
+        sleep_fn=lambda d: cancellable_sleep(d, cancel_event, "Verification"),
+    )
+    return digest.hexdigest()
+
+
 def download_chunk_with_resume(
     url_provider: Callable[[], str],
     dest_path: Path,
@@ -109,14 +202,6 @@ def download_chunk_with_resume(
 
         try:
             with _open_validated_stream(url, headers=headers, timeout=timeout) as resp:
-                if resp.status_code == 429:
-                    retry_after = float(resp.headers.get("Retry-After", 5.0))
-                    raise DiscordRateLimitError(
-                        f"Rate limited downloading {dest_path.name}",
-                        status_code=429,
-                        retry_after=retry_after,
-                        retryable=True,
-                    )
                 if resp.status_code == 416:
                     # Range not satisfiable: reset partial file and retry from byte 0
                     part_path.unlink(missing_ok=True)
@@ -125,22 +210,7 @@ def download_chunk_with_resume(
                         status_code=416,
                         retryable=True,
                     )
-                if resp.status_code >= 500:
-                    raise DiscordAPIError(
-                        f"Server error HTTP {resp.status_code} downloading {dest_path.name}",
-                        status_code=resp.status_code,
-                        retryable=True,
-                    )
-                if resp.status_code in (401, 403, 404):
-                    raise DiscordAPIError(
-                        f"Download failed with HTTP {resp.status_code} for {dest_path.name}.",
-                        status_code=resp.status_code,
-                        retryable=False,
-                        remediation=(
-                            "CDN URL may have expired. Configure a Discord Bot Token in Settings "
-                            "so Disbott can automatically refresh attachment URLs from the message ID."
-                        ),
-                    )
+                _raise_for_download_status(resp, dest_path.name)
                 resp.raise_for_status()
 
                 resuming = resp.status_code == 206 and existing_bytes > 0

@@ -47,7 +47,7 @@ from .discord_api import (
     validate_discord_permalink_url,
 )
 from .dpapi import VaultLockedError
-from .exceptions import DisbottError, OperationCancelledError
+from .exceptions import DisbottError, DiscordNotFoundError, OperationCancelledError
 from .guides import BOT_SETUP_GUIDE, CONSOLE_PASTE_GUIDE, DISCORD_DEV_PORTAL_URL
 from .hashing import compute_directory_size
 from .logging_utils import configure_logging, scrub_text
@@ -77,6 +77,7 @@ Result = dict[str, Any]
 _LOG = logging.getLogger("disbott.web_api")
 _SECURITY_TICK_S = 5.0
 _CLIPBOARD_CLEAR_S = 60.0
+_MAX_PURGE_THREAD_MESSAGES = 5000
 
 
 class Dialogs(Protocol):
@@ -219,6 +220,9 @@ class DisbottWebApi:
         self._upload_thread: threading.Thread | None = None
         self._stage_cancel: threading.Event | None = None
         self._stage_thread: threading.Thread | None = None
+        self._verify_progress = 0.0
+        self._verify_cancel: threading.Event | None = None
+        self._verify_thread: threading.Thread | None = None
 
         # Restore
         self._index: IndexManifest | None = None
@@ -409,27 +413,8 @@ class DisbottWebApi:
         pending: list[dict[str, Any]] = []
         if self._step == "source" and not self._busy:
             try:
-                store = self._tracker_store()
-                staging_root = self._config.resolved_staging_dir()
-                for m, p in discover_staging_manifests(staging_root):
-                    if store is not None:
-                        index = store.build_index_manifest(m.archive_name)
-                        if (
-                            index is not None
-                            and index.verified_complete
-                            and (
-                                not m.bitwarden_item_id
-                                or not index.bitwarden_item_id
-                                or index.bitwarden_item_id == m.bitwarden_item_id
-                            )
-                        ):
-                            try:
-                                cleanup_verified_staging(
-                                    index, staging_root, trusted_ids=self._trusted_ids(allow_network=False)
-                                )
-                                continue
-                            except Exception:
-                                pass
+                # Drawing the page never deletes anything: only verify_and_clean() does (audit H1).
+                for m, p in discover_staging_manifests(self._config.resolved_staging_dir()):
                     pending.append(
                         {
                             "path": str(p),
@@ -486,6 +471,9 @@ class DisbottWebApi:
             "stageProgress": self._stage_progress,
             "stageLabel": self._stage_label,
             "uploadProgress": self._upload_progress,
+            "verifying": self._verify_cancel is not None,
+            "cancellingVerify": self._verify_cancel is not None and self._verify_cancel.is_set(),
+            "verifyProgress": self._verify_progress,
             "chunkSizeMb": self._config.chunk_size_mb,
             "chunks": [
                 {"name": c.name, "sizeBytes": c.size, "sha256": c.sha256, "state": c.state, "progress": c.progress}
@@ -788,7 +776,11 @@ class DisbottWebApi:
 
     def _cancel_jobs_for_shutdown(self, timeout: float = 15.0) -> None:
         """Cancel staging/restore on window close so 7z.exe is killed (not orphaned) and staging rolls back."""
-        jobs = [(self._stage_cancel, self._stage_thread), (self._restore_cancel, self._restore_thread)]
+        jobs = [
+            (self._stage_cancel, self._stage_thread),
+            (self._restore_cancel, self._restore_thread),
+            (self._verify_cancel, self._verify_thread),
+        ]
         for ev, _t in jobs:
             if ev is not None:
                 ev.set()
@@ -1022,11 +1014,7 @@ class DisbottWebApi:
         if self._skip_uploaded:
             store = self._tracker_store()
             entry = store.get_archive(manifest.archive_name) if store is not None else None
-            if entry is not None and (
-                not manifest.bitwarden_item_id
-                or not entry.bitwarden_item_id
-                or manifest.bitwarden_item_id == entry.bitwarden_item_id
-            ):
+            if entry is not None and ArchiveTrackerStore.is_same_backup(entry, manifest):
                 confirmed = {
                     str(rec["filename"])
                     for rec in entry.recorded_chunks.values()
@@ -1184,6 +1172,8 @@ class DisbottWebApi:
     def start_upload(self, *, skip_uploaded: bool | None = None) -> Result:
         if self._server is not None or self._browser.is_running:
             return _fail("An upload is already running.")
+        if self._verify_cancel is not None:
+            return _fail("Wait for the content check to finish, or cancel it first.")
         if self._manifest is None or self._manifest_path is None or not self._manifest_path.is_file():
             return _fail("Nothing is staged. Encrypt a file or folder first.")
         target_url = self._config.resolved_discord_url()
@@ -1195,6 +1185,12 @@ class DisbottWebApi:
             return _fail(bot_err, needs="settings")
         manifest, manifest_path = self._manifest, self._manifest_path
         effective_skip = self._skip_uploaded if skip_uploaded is None else bool(skip_uploaded)
+        # The manifest staged on this PC decides what the chunks must look like, not one from Discord.
+        if self._with_store(lambda st: st.register_local_manifest(manifest)) == "conflict":
+            return _fail(
+                f"A different backup named '{manifest.archive_name}' was already uploaded. "
+                "Encrypt the source again so it gets a unique archive name, then upload that."
+            )
 
         def on_progress(pct: float) -> None:
             self._upload_progress = pct
@@ -1322,9 +1318,11 @@ class DisbottWebApi:
             if err:
                 self._toast("error", "Upload did not finish", err)
             elif all_sent:
-                cleaned = self._try_auto_verify_and_clean()
-                if not cleaned:
-                    self._toast("success", "Upload complete", "Every chunk was posted. Verify to clean up local files.")
+                self._toast(
+                    "success",
+                    "Upload complete",
+                    "Every chunk was posted. Verify the content on Discord to remove the local files.",
+                )
             self._push("backup", "health", "archives")
 
         self._upload_thread = self._thread(work, "disbott-upload")
@@ -1364,54 +1362,107 @@ class DisbottWebApi:
         self._push("backup", "health")
         return self.start_upload(skip_uploaded=False)
 
-    def _try_auto_verify_and_clean(self) -> bool:
-        """Verify against tracker and delete local staging if all chunks are already confirmed."""
-        m = self._manifest
-        if m is None:
-            return False
-        store = self._tracker_store()
-        index = store.build_index_manifest(m.archive_name) if store else None
-        if index is None:
-            return False
-        try:
-            removed = cleanup_verified_staging(
-                index, self._config.resolved_staging_dir(), trusted_ids=self._trusted_ids()
-            )
-        except DisbottError as exc:
-            self._log(
-                "Kept the local staging files: " + scrub_text(exc.message),
-                level="warn",
-                source="stage",
-            )
-            return False
-        self._log(
-            f"Verified all chunks on Discord and removed {removed.name}.",
-            level="success",
-            source="stage",
-            detail=f"Removed {removed}",
-        )
-        self._toast("success", "Backup finished", f"{m.original_name} is safely on Discord.")
-        self._reset_backup()
-        return True
-
     @_requires_unlock
     def verify_and_clean(self) -> Result:
-        """Check every chunk against the tracker, then delete the local staging folder."""
+        """Prove every chunk on Discord matches the local files, then delete the staging folder.
+
+        This downloads the whole backup to hash it (audit H1), so it runs in the background, can be
+        cancelled, and only ever starts when the user asks for it.
+        """
         m = self._manifest
         if m is None:
             return _fail("Nothing is staged.")
+        if self._busy:
+            return _fail("Wait for the current step to finish first.")
+        if not self._config.discord_bot_token or not self._config.discord_channel_id:
+            return _fail("Add your forum link and bot token in Settings first.", needs="settings")
         store = self._tracker_store()
         index = store.build_index_manifest(m.archive_name) if store else None
         if index is None:
             return _fail(
                 "The tracker bot hasn't recorded this archive yet. Start the bot (or run Scan Discord) and try again."
             )
-        removed = cleanup_verified_staging(index, self._config.resolved_staging_dir(), trusted_ids=self._trusted_ids())
-        self._log(f"Verified all chunks on Discord and removed {removed.name}.", level="success", source="stage", detail=f"Removed {removed}")
-        self._toast("success", "Backup finished", f"{m.original_name} is safely on Discord.")
-        self._reset_backup()
-        self._push("backup", "archives")
+        discord = DiscordRestClient(self._config.discord_bot_token)
+        forum_id = self._config.discord_channel_id
+        staging_root = self._config.resolved_staging_dir()
+        # The check can outlast the idle lock, which forgets the vault key and stops the bot. Keep the
+        # key so the result can still be saved, sealed as before.
+        vault_key = vault.current_key()
+        cancel_event = threading.Event()
+        self._verify_cancel = cancel_event
+        self._verify_progress = 0.0
+        self._busy = True
+        self._log(
+            f"Downloading {m.total_chunks} chunk(s) from Discord to compare them with the local files…",
+            source="stage",
+        )
+        self._push("backup")
+
+        def on_progress(pct: float) -> None:
+            if pct - self._verify_progress >= 0.5 or pct >= 100.0:
+                self._verify_progress = pct
+                self._push("backup")
+
+        def on_proven(hashes: dict[int, str]) -> None:
+            try:
+                self._with_store(lambda st: st.record_proven_hashes(m.archive_name, hashes), vault_key=vault_key)
+            except Exception as exc:  # bookkeeping only: the proof itself already succeeded
+                self._log(f"Could not save the verified hashes: {scrub_text(str(exc))}", level="warning", source="stage")
+
+        def work() -> None:
+            removed: Path | None = None
+            try:
+                removed = cleanup_verified_staging(
+                    index,
+                    staging_root,
+                    trusted_ids=self._trusted_ids(),
+                    discord=discord,
+                    forum_id=forum_id,
+                    status_cb=lambda msg: self._log(msg, source="stage"),
+                    progress_cb=on_progress,
+                    cancel_event=cancel_event,
+                    on_proven=on_proven,
+                )
+            except OperationCancelledError:
+                self._log("Verification cancelled. The local files were kept.", level="warn", source="stage")
+                self._toast("info", "Verification cancelled", "The local files were kept.")
+            finally:
+                with self._lock:
+                    self._busy = False
+                    self._verify_cancel = None
+                    self._verify_progress = 0.0
+                    if removed is not None and self._manifest is m:
+                        self._reset_backup()
+                self._push("backup", "archives")
+            if removed is not None:
+                self._log(
+                    f"Every chunk on Discord matches; removed {removed.name}.",
+                    level="success",
+                    source="stage",
+                    detail=f"Removed {removed}",
+                )
+                self._toast("success", "Backup finished", f"{m.original_name} is safely on Discord.")
+
+        self._verify_thread = self._thread(work, "disbott-verify")
         return _ok()
+
+    @_requires_unlock
+    def cancel_verify(self) -> Result:
+        """Stop the running content check; the local files stay."""
+        ev = self._verify_cancel
+        if ev is None:
+            return _fail("No verification is running.")
+        ev.set()
+        self._push("backup")
+        return _ok()
+
+    def _with_store(self, fn: Callable[[ArchiveTrackerStore], Any], *, vault_key: bytes | None = None) -> Any:
+        """Run ``fn`` on the tracker store: through the bot when it runs (single writer), else directly."""
+        via_bot, result = self._bot.call_with_store(fn)
+        if via_bot:
+            return result
+        state_file = self._config.resolved_bot_data_dir() / "tracker_state.json"
+        return fn(ArchiveTrackerStore(state_file, vault_key=vault_key))
 
     @_requires_unlock
     def open_staging_folder(self) -> Result:
@@ -1695,8 +1746,9 @@ class DisbottWebApi:
         The message and thread IDs come from tracker state, which other forum members could once
         influence (audit H1), so every target is re-checked on Discord before deleting (audit N2):
         a message is deleted only if a trusted uploader posted it, it still holds the recorded file,
-        and it sits in a thread of the configured forum; the thread only if it belongs to that forum
-        and a trusted uploader started it. The page is asked to confirm with the real counts.
+        and it sits in a thread of the configured forum; the thread only if it belongs to that forum,
+        a trusted uploader started it and nobody else (apart from this bot) has posted in it. A network
+        error stops the whole purge. The page is asked to confirm with the real counts.
         """
         self._drop_scan_reconcile(name)
         token = self._config.discord_bot_token
@@ -1730,7 +1782,7 @@ class DisbottWebApi:
                     try:
                         ch = dc.verify_channel_access(cid)
                         thread_ok[cid] = cid != forum_id and str(ch.get("parent_id") or "") == forum_id
-                    except Exception:
+                    except DiscordNotFoundError:
                         thread_ok[cid] = False
                 return thread_ok[cid]
 
@@ -1746,8 +1798,8 @@ class DisbottWebApi:
                     continue
                 try:
                     msg = dc.get_message(cid, mid)
-                except Exception:
-                    continue  # already gone (or unreadable): nothing to delete
+                except DiscordNotFoundError:
+                    continue  # already gone: nothing to delete
                 author = rest_message_author_id(msg)
                 names = {_normalize_archive_key(str(a.get("filename", ""))) for a in msg.get("attachments", [])}
                 if author not in trusted or _normalize_archive_key(str(rec.get("filename", ""))) not in names:
@@ -1760,16 +1812,18 @@ class DisbottWebApi:
                 try:
                     th = dc.verify_channel_access(thread_id)
                     delete_thread = (
-                        str(th.get("parent_id") or "") == forum_id and str(th.get("owner_id") or "") in trusted
+                        str(th.get("parent_id") or "") == forum_id
+                        and str(th.get("owner_id") or "") in trusted
+                        and self._only_ours(dc, thread_id, trusted)
                     )
                     if not delete_thread:
                         skipped += 1
-                except Exception:
+                except DiscordNotFoundError:
                     delete_thread = False
 
             summary = f"{len(to_delete)} file message(s)" + (" and the forum post" if delete_thread else "")
             if skipped:
-                summary += f". {skipped} item(s) will be left alone (not posted by a trusted uploader, or outside your forum)"
+                summary += f". {skipped} item(s) will be left alone (other people's posts, or outside your forum)"
             if not self._ask(
                 "Delete this backup from Discord?",
                 f"This deletes {summary}, then removes '{name}' from Disbott's tracker. This cannot be undone.",
@@ -1779,20 +1833,27 @@ class DisbottWebApi:
                 self._log(f"Cancelled deleting '{name}' from Discord.", source="bot")
                 return
 
-            deleted_msgs = 0
+            deleted_msgs = failed = 0
             for cid, mid in to_delete:
                 try:
                     if dc.delete_message(cid, mid):
                         deleted_msgs += 1
                 except Exception as exc:
+                    failed += 1
                     self._log(f"Could not delete message {mid} in {cid}: {scrub_text(str(exc))}", level="warning", source="bot")
 
             deleted_thread = False
-            if delete_thread:
+            if delete_thread and not failed:
                 try:
                     deleted_thread = dc.delete_channel_or_thread(thread_id)
                 except Exception as exc:
+                    failed += 1
                     self._log(f"Could not delete thread {thread_id}: {scrub_text(str(exc))}", level="warning", source="bot")
+
+            if failed:
+                # Keep the entry: it is the only record of where the remaining files are.
+                self._toast("error", "Backup not fully deleted", f"{failed} item(s) could not be deleted. Try again.")
+                return
 
             via_bot, _ = self._bot.call_with_store(lambda st: st.delete_archive(name))
             if not via_bot:
@@ -1811,6 +1872,17 @@ class DisbottWebApi:
 
         self._thread(work, "disbott-purge-archive")
         return _ok()
+
+    @staticmethod
+    def _only_ours(dc: DiscordRestClient, thread_id: str, trusted: frozenset[str]) -> bool:
+        """True when every message in the thread is from a trusted uploader or this bot."""
+        bot_id = str(dc.get_bot_user().get("id") or "")
+        seen = 0
+        for msg in dc.iter_channel_messages(thread_id, max_messages=_MAX_PURGE_THREAD_MESSAGES):
+            seen += 1
+            if str((msg.get("author") or {}).get("id") or "") != bot_id and rest_message_author_id(msg) not in trusted:
+                return False
+        return seen < _MAX_PURGE_THREAD_MESSAGES  # too long to check completely: leave it alone
 
     @_requires_unlock
     def open_thread(self, name: str) -> Result:

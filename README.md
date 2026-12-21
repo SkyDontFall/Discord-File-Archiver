@@ -95,7 +95,7 @@ Double-click `Launch_Disbott.bat` or run:
 ```
 
 The app opens in a native window (pywebview + Edge WebView2, built into Windows 10/11) with four pages:
-1. **Backup** — Pick a file or folder, then Encrypt & stage → Upload to Discord → Verify & clean up.
+1. **Backup** — Pick a file or folder, then Encrypt & stage → Upload to Discord → Verify & clean up. The last step downloads every chunk from Discord and compares its SHA-256 with your local files before it removes them, so it takes about as long as a restore. Nothing is deleted until you start it.
 2. **Restore** — Pick a tracked backup (or import `<archive>.index.json`) and download, verify and decrypt it.
 3. **Archives** — Every backup the tracker bot has seen; Scan Discord rebuilds the list on a new PC.
 4. **Settings** — Bot token, Forum channel link, chunk size, Bitwarden item naming, auto-lock, and pre-flight checks.
@@ -158,7 +158,7 @@ npm run build   # rebuild disbott/web/dist for the desktop app
 # 5. Run the passive Tracker Bot (in a separate terminal or via GUI)
 .\.venv\Scripts\python.exe run_bot.py
 
-# 6. Inspect exported index & clean local staging once 100% verified
+# 6. Inspect exported index; download and hash every chunk, then clean local staging
 .\.venv\Scripts\python.exe -m disbott inspect "$env:LOCALAPPDATA\Disbott\bot_data\indexes\MyBackup.index.json" --clean-staging
 
 # 7. Retrieve, verify SHA-256, and decrypt back to disk

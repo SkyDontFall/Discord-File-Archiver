@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from .bot.runner import BotRunner
-from .bot.tracker import ArchiveTrackerStore, _normalize_archive_key, parse_chunk_filename
+from .bot.tracker import ArchiveTrackerStore, _normalize_archive_key, parse_chunk_filename, same_backup
 from .discord_api import DiscordRestClient
 from .exceptions import DiscordNotFoundError
 from .logging_utils import scrub_text
@@ -150,10 +150,10 @@ def sync_archive_with_discord(
                     except Exception as exc:
                         emit(f"[Bot] Skipped unreadable {fname}: {scrub_text(str(exc))}")
                         continue
-                    if (
-                        manifest.bitwarden_item_id
-                        and remote_m.bitwarden_item_id
-                        and manifest.bitwarden_item_id != remote_m.bitwarden_item_id
+                    if not same_backup(
+                        remote_m,
+                        bitwarden_item_id=manifest.bitwarden_item_id,
+                        chunk_hashes={c.index: c.sha256 for c in manifest.chunks},
                     ):
                         conflicting_cids.add(target_cid)
                         continue
@@ -209,10 +209,10 @@ def sync_archive_with_discord(
             if entry is None or not entry.expected_chunks:
                 store.register_staging_manifest(manifest, guild_id=resolved_gid, channel_id=primary_tid)
                 entry = store.get_archive(manifest.archive_name)
-            elif not entry.channel_id:
-                entry.channel_id = primary_tid
-                if resolved_gid and not entry.guild_id:
-                    entry.guild_id = resolved_gid
+            else:
+                entry.manifest_on_discord = True
+                entry.channel_id = entry.channel_id or primary_tid
+                entry.guild_id = entry.guild_id or resolved_gid
                 store.save()
         elif filtered_chunks:
             primary_tid = str(filtered_chunks[-1]["channel_id"])
@@ -224,8 +224,13 @@ def sync_archive_with_discord(
                     or manifest.bitwarden_item_id == entry.bitwarden_item_id
                 )
             ):
-                store.register_staging_manifest(manifest, guild_id=resolved_gid, channel_id=primary_tid)
+                store.register_staging_manifest(
+                    manifest, guild_id=resolved_gid, channel_id=primary_tid, on_discord=False
+                )
                 entry = store.get_archive(manifest.archive_name)
+        if not live_staging and entry is not None and entry.manifest_on_discord:
+            entry.manifest_on_discord = False  # the manifest message is gone: it must be posted again
+            store.save()
 
         for rec in reversed(filtered_chunks):
             parsed = parse_chunk_filename(str(rec["filename"]))
@@ -237,7 +242,7 @@ def sync_archive_with_discord(
                 or not existing_rec.get("author_id")
             ):
                 discovered_cnt += 1
-                store.record_uploaded_attachment(**rec)  # type: ignore[arg-type]
+                store.record_uploaded_attachment(**rec, trusted_ids=trusted)  # type: ignore[arg-type]
                 entry = store.get_archive(manifest.archive_name)
 
         confirmed: set[str] = set()
@@ -312,7 +317,7 @@ def scan_discord_channel(
 
     # 1) Read everything from Discord first (network, no tracker lock held).
     result = ScanResult()
-    manifests: list[tuple[StagingManifest, str]] = []
+    manifests: list[tuple[StagingManifest, str, str]] = []
     chunk_records: list[dict[str, object]] = []
     seen_msg_ids: set[tuple[str, str]] = set()
     untrusted_msg_ids: set[tuple[str, str]] = set()
@@ -340,7 +345,8 @@ def scan_discord_channel(
                 if fname.lower().endswith(".staging.json") and int(att.get("size", 0) or 0) <= _MAX_MANIFEST_BYTES:
                     try:
                         raw = dc.fetch_attachment_bytes(str(att["url"]))
-                        manifests.append((StagingManifest.from_dict(json.loads(raw.decode("utf-8"))), target_cid))
+                        remote_m = StagingManifest.from_dict(json.loads(raw.decode("utf-8")))
+                        manifests.append((remote_m, target_cid, author_id))
                     except Exception as exc:  # one unreadable manifest must not abort the scan
                         emit(f"[Bot] Skipped unreadable {fname}: {scrub_text(str(exc))}")
                 elif parse_chunk_filename(fname) is not None:
@@ -425,14 +431,20 @@ def scan_discord_channel(
             store.remove_channel_chunks(tid)
 
         # Oldest first, so the original backup wins a name if two ever collide
-        for manifest, thread_cid in reversed(manifests):
-            outcome = store.ingest_staging_manifest(manifest, guild_id=resolved_gid, channel_id=thread_cid)
+        for manifest, thread_cid, manifest_author in reversed(manifests):
+            outcome = store.ingest_staging_manifest(
+                manifest,
+                author_id=manifest_author,
+                trusted_ids=trusted,
+                guild_id=resolved_gid,
+                channel_id=thread_cid,
+            )
             if outcome == "conflict":
                 result.conflicts.append(manifest.archive_name)
             elif outcome == "registered":
                 touched.add(manifest.archive_name)
         for rec in reversed(chunk_records):
-            res = store.record_uploaded_attachment(**rec)  # type: ignore[arg-type]
+            res = store.record_uploaded_attachment(**rec, trusted_ids=trusted)  # type: ignore[arg-type]
             if res is not None:
                 touched.add(res[0].archive_name)
 

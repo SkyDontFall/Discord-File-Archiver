@@ -199,7 +199,7 @@ def retrieve_and_restore(
             url_provider,
             dest_file,
             expected_size=chunk.size if chunk.size > 0 else None,
-            expected_sha256=chunk.sha256,
+            expected_sha256=chunk.wanted_sha256,
             progress_cb=_on_dl_bytes if overall_progress_cb is not None else None,
             cancel_event=cancel_event,
         )

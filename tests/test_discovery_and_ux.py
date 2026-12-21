@@ -21,6 +21,8 @@ from disbott.discord_api import (
 )
 from disbott.web_api import DisbottWebApi
 
+TRUSTED_ID = "555000000000000001"
+
 
 class _DiscoveryHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
@@ -147,6 +149,8 @@ def test_web_ux_helpers_forum_link_and_index_loaders(tmp_path: Path) -> None:
         channel_id="222",
         guild_id="111",
         attachment_url="https://cdn.example/Film.7z.001",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     idx_path = store.export_index_file("Film", bot_data / "indexes")
     assert idx_path is not None

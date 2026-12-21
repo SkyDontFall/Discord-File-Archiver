@@ -18,6 +18,8 @@ from disbott.staging import choose_unique_archive_name, prepare_and_stage
 from disbott.uploader import LocalUploadServer
 from test_end_to_end_pipeline import FakeBitwarden
 
+TRUSTED_ID = "555000000000000001"
+
 _SEVENZIP = find_sevenzip()
 _NOW = datetime(2026, 12, 3, 19, 42)
 
@@ -96,6 +98,8 @@ def test_uploader_refuses_a_different_archive_under_a_tracked_name(tmp_path: Pat
     store.record_uploaded_attachment(
         filename="demo.7z.001", size=old.chunks[0].size, message_id="m1",
         channel_id="2", guild_id="1", attachment_url="https://cdn.example/1",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
 
     new, new_path = _staging(tmp_path, "bw-week2")

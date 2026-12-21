@@ -58,6 +58,10 @@ export interface BackupState {
   stageProgress: number
   stageLabel?: string
   uploadProgress: number
+  /** True while chunks are downloaded and hashed before the local files are removed (`cancel_verify`). */
+  verifying?: boolean
+  cancellingVerify?: boolean
+  verifyProgress?: number
   chunkSizeMb: number
   chunks: Chunk[]
   stagingDir: string | null

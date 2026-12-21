@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html as html_lib
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -28,6 +30,7 @@ from disbott.web_api import DisbottWebApi, _requires_unlock
 TRUSTED_ID = "555000000000000001"
 STRANGER_ID = "666000000000000002"
 PASSWORD = "AuditFix!2026"
+DATA_SHA = hashlib.sha256(b"data").hexdigest()  # the content of every staged test chunk
 _WINDOWS = sys.platform == "win32"
 _REPO = Path(__file__).resolve().parents[1]
 
@@ -68,7 +71,7 @@ def _staged(tmp_path: Path, name: str = "Arc") -> tuple[StagingManifest, Path, P
         bitwarden_item_name=f"{name}.7z",
         bitwarden_item_id="bw-1",
         staging_dir=str(job),
-        chunks=[StagingChunk(1, f"{name}.7z.001", 4, "b" * 64)],
+        chunks=[StagingChunk(1, f"{name}.7z.001", 4, DATA_SHA)],
     )
     m.save(job / f"{name}.staging.json")
     return m, job, staging_root
@@ -164,6 +167,8 @@ def test_scan_skips_and_removes_untrusted_messages(tmp_path: Path, monkeypatch: 
         channel_id="444",
         guild_id="111",
         attachment_url="https://cdn.discordapp.com/attachments/444/7001/Planted.7z.001",
+        author_id=STRANGER_ID,
+        trusted_ids={STRANGER_ID},  # as if recorded before the allowlist existed
     )
 
     def _att(cid: str, mid: str, name: str) -> dict[str, Any]:
@@ -215,10 +220,11 @@ def _record(store: ArchiveTrackerStore, m: StagingManifest, *, author: str | Non
         guild_id="111",
         attachment_url=f"https://cdn.discordapp.com/attachments/222/9001/{m.chunks[0].filename}",
         author_id=author,
+        trusted_ids={TRUSTED_ID},
     )
 
 
-def test_cleanup_requires_trusted_author_and_matching_local_sha(tmp_path: Path) -> None:
+def test_cleanup_requires_trusted_author_and_matching_local_sha(tmp_path: Path, fake_discord: Any) -> None:
     m, job, root = _staged(tmp_path)
     store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
     _record(store, m, author=TRUSTED_ID)
@@ -239,17 +245,185 @@ def test_cleanup_requires_trusted_author_and_matching_local_sha(tmp_path: Path) 
     ok, problems = verify_staging_against_index(index, root, trusted_ids={TRUSTED_ID})
     assert not ok and any("Scan Discord" in p for p in problems)
 
-    # Hash on Discord differs from the local .staging.json: blocked.
+    # The tracker expects other content than the local .staging.json: blocked before any download.
+    fake_discord.add_file("222", "9001", "Arc.7z.001", b"data")
     index.chunks[0].author_id = TRUSTED_ID
-    index.chunks[0].sha256 = "f" * 64
+    index.chunks[0].expected_sha256 = "f" * 64
     with pytest.raises(DisbottError):
-        cleanup_verified_staging(index, root, trusted_ids={TRUSTED_ID})
+        _clean(index, root, fake_discord)
+    assert job.exists() and fake_discord.downloads == []
+
+    # Everything matches, including the bytes on Discord: cleaned.
+    index.chunks[0].expected_sha256 = DATA_SHA
+    proven: dict[int, str] = {}
+    assert _clean(index, root, fake_discord, on_proven=proven.update) == job.resolve()
+    assert not job.exists()
+    assert proven == {1: DATA_SHA}
+
+
+def _clean(index: Any, root: Path, fake: Any, **kw: Any) -> Path:
+    return cleanup_verified_staging(
+        index, root, trusted_ids={TRUSTED_ID}, discord=fake, forum_id=fake.forum_id, **kw
+    )
+
+
+def _complete_backup(tmp_path: Path) -> tuple[Any, Path, Path]:
+    """A staged backup whose tracker record is complete, as after a normal upload."""
+    m, job, root = _staged(tmp_path)
+    store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
+    _record(store, m, author=TRUSTED_ID)
+    index = store.build_index_manifest("Arc")
+    assert index is not None and index.verified_complete
+    return index, job, root
+
+
+def test_junk_with_the_right_name_and_size_never_unlocks_cleanup(tmp_path: Path, fake_discord: Any) -> None:
+    """H1: the tracker only knows names and sizes, so the bytes themselves decide."""
+    index, job, root = _complete_backup(tmp_path)
+    assert index.chunks[0].sha256 is None  # nothing was hashed yet, and the index says so
+    assert index.chunks[0].expected_sha256 == DATA_SHA
+    fake_discord.add_file("222", "9001", "Arc.7z.001", b"junk")
+    with pytest.raises(DisbottError, match="not the file staged on this PC"):
+        _clean(index, root, fake_discord)
+    assert (job / "Arc.7z.001").read_bytes() == b"data"
+
+
+def test_cleanup_rechecks_the_live_message(tmp_path: Path, fake_discord: Any) -> None:
+    index, job, root = _complete_backup(tmp_path)
+
+    def blocked(reason: str) -> None:
+        with pytest.raises(DisbottError, match=reason) as err:
+            _clean(index, root, fake_discord)
+        assert err.value.code == "ERR_STAGING_CLEANUP_BLOCKED"
+        assert job.exists() and fake_discord.downloads == []
+
+    blocked("no longer exists")
+    fake_discord.add_file("222", "9001", "Arc.7z.001", b"data", author=STRANGER_ID)
+    blocked("not posted by a trusted uploader")
+    fake_discord.add_file("222", "9001", "Other.7z.001", b"data")
+    blocked("does not contain that file")
+    fake_discord.add_file("222", "9001", "Arc.7z.001", b"dat")
+    blocked("3 bytes on Discord")
+    fake_discord.add_file("777", "9001", "Arc.7z.001", b"data")
+    fake_discord.channels["777"]["parent_id"] = "999"
+    index.chunks[0].channel_id = "777"
+    blocked("not in the configured forum")
+
+
+def test_network_errors_and_cancel_keep_the_local_files(tmp_path: Path, fake_discord: Any) -> None:
+    import requests
+
+    from disbott.exceptions import OperationCancelledError
+
+    index, job, root = _complete_backup(tmp_path)
+    fake_discord.add_file("222", "9001", "Arc.7z.001", b"data")
+    fake_discord.offline = True
+    with pytest.raises(requests.ConnectionError):
+        _clean(index, root, fake_discord)
     assert job.exists()
 
-    # Everything matches: cleaned.
-    index.chunks[0].sha256 = "b" * 64
-    assert cleanup_verified_staging(index, root, trusted_ids={TRUSTED_ID}) == job.resolve()
+    fake_discord.offline = False
+    fake_discord.drop_after = [0] * 5  # every attempt breaks
+    with pytest.raises(DisbottError):
+        _clean(index, root, fake_discord)
+    assert job.exists()
+
+    cancel = threading.Event()
+    fake_discord.drop_after = []
+    fake_discord.on_download = cancel.set
+    with pytest.raises(OperationCancelledError):
+        _clean(index, root, fake_discord, cancel_event=cancel)
+    assert job.exists()
+
+
+def test_content_check_resumes_after_a_dropped_connection(tmp_path: Path, fake_discord: Any) -> None:
+    index, job, root = _complete_backup(tmp_path)
+    fake_discord.add_file("222", "9001", "Arc.7z.001", b"data")
+    fake_discord.drop_after = [3]
+    _clean(index, root, fake_discord)
+    assert fake_discord.downloads == ["full", "bytes=3-"]
     assert not job.exists()
+
+
+def test_tracker_store_rejects_untrusted_authors_itself(tmp_path: Path) -> None:
+    """H1: the allowlist is enforced in the store, so no ingest path can forget it."""
+    m, _job, _root = _staged(tmp_path)
+    store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
+    for author, trusted in ((STRANGER_ID, {TRUSTED_ID}), (None, {TRUSTED_ID}), (TRUSTED_ID, set())):
+        assert store.ingest_staging_manifest(m, author_id=author, trusted_ids=trusted) == "untrusted"
+        res = store.record_uploaded_attachment(
+            filename="Arc.7z.001", size=4, message_id="1", channel_id="222", guild_id="111",
+            attachment_url="u", author_id=author, trusted_ids=trusted,
+        )
+        assert res is None
+    assert store.archives == {}
+
+
+def test_local_manifest_wins_over_one_posted_on_discord(tmp_path: Path) -> None:
+    m, _job, _root = _staged(tmp_path)
+    fake = StagingManifest.from_dict(m.to_dict())
+    fake.chunks[0].sha256 = "e" * 64
+    fake.bitwarden_item_id = None  # leaving the ID out must not hide the different content
+
+    # Local first: the posted one conflicts and changes nothing.
+    store = ArchiveTrackerStore(tmp_path / "a.json")
+    assert store.register_local_manifest(m) == "registered"
+    entry = store.get_archive("Arc")
+    assert entry is not None and entry.manifest_on_discord is False  # so the uploader still posts it
+    assert store.ingest_staging_manifest(fake, author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID}) == "conflict"
+    assert store.ingest_staging_manifest(m, author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID}) == "registered"
+    assert store.ingest_staging_manifest(m, author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID}) == "duplicate"
+    entry = store.get_archive("Arc")
+    assert entry is not None and entry.manifest_on_discord is True
+    assert entry.expected_chunks["1"]["sha256"] == DATA_SHA
+
+    # Posted first, no chunks yet: the local manifest replaces it.
+    store = ArchiveTrackerStore(tmp_path / "b.json")
+    store.ingest_staging_manifest(fake, author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID}, channel_id="777")
+    assert store.register_local_manifest(m) == "registered"
+    entry = store.get_archive("Arc")
+    assert entry is not None and entry.channel_id == "" and entry.manifest_on_discord is False
+    assert entry.expected_chunks["1"]["sha256"] == DATA_SHA
+
+    # A different backup that already has chunks is never overwritten.
+    store = ArchiveTrackerStore(tmp_path / "c.json")
+    _record(store, fake, author=TRUSTED_ID)
+    assert store.register_local_manifest(m) == "conflict"
+
+
+def test_old_tracker_records_are_not_treated_as_hashed(tmp_path: Path) -> None:
+    m, _job, _root = _staged(tmp_path)
+    state = tmp_path / "tracker_state.json"
+    store = ArchiveTrackerStore(state)
+    _record(store, m, author=TRUSTED_ID)
+    raw = json.loads(state.read_text(encoding="utf-8"))
+
+    def strip(node: Any) -> None:  # back to the format written before this fix
+        if isinstance(node, dict):
+            node.pop("manifest_on_discord", None)
+            if "expected_sha256" in node:
+                node["sha256"] = node.pop("expected_sha256")
+            for v in node.values():
+                strip(v)
+        elif isinstance(node, list):
+            for v in node:
+                strip(v)
+
+    strip(raw)
+    state.write_text(json.dumps(raw), encoding="utf-8")
+    entry = ArchiveTrackerStore(state).get_archive("Arc")
+    assert entry is not None and entry.manifest_on_discord is True
+    rec = entry.recorded_chunks["1"]
+    assert rec["sha256"] is None and rec["expected_sha256"] == DATA_SHA
+
+
+def test_chunk_without_a_manifest_is_unverified(tmp_path: Path) -> None:
+    store = ArchiveTrackerStore(tmp_path / "tracker_state.json")
+    res = store.record_uploaded_attachment(
+        filename="Loose.7z.001", size=4, message_id="1", channel_id="222", guild_id="111",
+        attachment_url="u", author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID},
+    )
+    assert res is not None and res[1].status == "UNVERIFIED"
 
 
 def test_cleanup_blocked_when_local_manifest_missing_or_other_bitwarden_item(tmp_path: Path) -> None:

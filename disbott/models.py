@@ -236,11 +236,20 @@ class IndexChunk:
     guild_id: str
     message_url: str
     attachment_url: str
+    # Hash of the bytes on Discord, set only after Disbott downloaded and hashed them. Index files
+    # written before ``expected_sha256`` existed carry the manifest's hash here instead.
     sha256: str | None = None
     uploaded_at: str = field(default_factory=utc_now_iso)
     duplicate_message_urls: list[str] = field(default_factory=list)
-    status: str = "VERIFIED"  # VERIFIED | SIZE_MISMATCH | MISSING
+    # VERIFIED: the size matches the manifest. UNVERIFIED: no manifest to compare with.
+    status: str = "VERIFIED"  # VERIFIED | UNVERIFIED | SIZE_MISMATCH | MISSING
     author_id: str | None = None  # Discord user who posted the chunk (None in older indexes)
+    expected_sha256: str | None = None  # what the staging manifest says the chunk should be
+
+    @property
+    def wanted_sha256(self) -> str | None:
+        """The hash a download of this chunk must have (None when no manifest gave one)."""
+        return self.expected_sha256 or self.sha256
 
 
 def _optional_non_negative_int(value: Any) -> int | None:

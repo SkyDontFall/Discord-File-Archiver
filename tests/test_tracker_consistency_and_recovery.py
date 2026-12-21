@@ -60,9 +60,9 @@ def test_atomic_save_retries_while_windows_holds_the_file(tmp_path: Path, monkey
 
 def test_ingest_staging_manifest_outcomes(tmp_path: Path) -> None:
     store = ArchiveTrackerStore(tmp_path / "s.json")
-    assert store.ingest_staging_manifest(_manifest("bw-1")) == "registered"
-    assert store.ingest_staging_manifest(_manifest("bw-1")) == "duplicate"
-    assert store.ingest_staging_manifest(_manifest("bw-OTHER")) == "conflict"
+    assert store.ingest_staging_manifest(_manifest("bw-1"), author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID}) == "registered"
+    assert store.ingest_staging_manifest(_manifest("bw-1"), author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID}) == "duplicate"
+    assert store.ingest_staging_manifest(_manifest("bw-OTHER"), author_id=TRUSTED_ID, trusted_ids={TRUSTED_ID}) == "conflict"
     assert store.archives["docs"].bitwarden_item_id == "bw-1"
 
 
@@ -211,6 +211,8 @@ def test_scan_detects_missing_threads_and_deleted_chunk_files(tmp_path: Path, mo
         channel_id="333",
         guild_id="111",
         attachment_url="https://cdn.discordapp.com/attachments/333/8001/GoneArchive.7z.001",
+        author_id=TRUSTED_ID,
+        trusted_ids={TRUSTED_ID},
     )
     # Archive B lives in thread 444 (survives, but .002 message was deleted)
     store.register_total_chunks("PartialArchive", 2, guild_id="111", channel_id="444")
@@ -222,6 +224,8 @@ def test_scan_detects_missing_threads_and_deleted_chunk_files(tmp_path: Path, mo
             channel_id="444",
             guild_id="111",
             attachment_url=f"https://cdn.discordapp.com/attachments/444/{mid}/PartialArchive.7z.00{idx}",
+            author_id=TRUSTED_ID,
+            trusted_ids={TRUSTED_ID},
         )
 
     def _verify(_self: Any, cid: str) -> dict[str, Any]:
