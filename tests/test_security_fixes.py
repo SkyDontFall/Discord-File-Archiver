@@ -639,8 +639,10 @@ def test_private_files_get_an_owner_only_acl(tmp_path: Path) -> None:
         aces = [ln for ln in out.splitlines()[:-2] if ":" in ln.replace(str(path), "", 1)]
         assert len(aces) == 1, out
         assert "Everyone" not in out and "BUILTIN\\Users" not in out and "Authenticated Users" not in out
+    # .NET instead of Get-Acl: started from PowerShell 7 (as in CI), Windows PowerShell finds the newer
+    # version of the module Get-Acl lives in and cannot load it.
     sddl = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", f"(Get-Acl -LiteralPath '{target}').Sddl"],
+        ["powershell", "-NoProfile", "-Command", f"[System.IO.File]::GetAccessControl('{target}').Sddl"],
         capture_output=True, text=True, check=True,
     ).stdout
     assert "D:P" in sddl and sid in sddl
