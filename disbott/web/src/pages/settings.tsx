@@ -175,10 +175,10 @@ export function SettingsPage() {
         {advanced && (
           <Section title="Tools" description="Where Disbott finds its helper programs, and upload timing.">
             <Row label="7-Zip" hint={s.resolvedSevenZip ? `Using ${s.resolvedSevenZip}` : "Not found. Install 7-Zip or point to 7z.exe."}>
-              <ProgramPath value={s.sevenZipPath} trusted={s.sevenZipPathTrusted !== false} onChange={() => setDialog("sevenZipPath")} />
+              <ProgramPath value={s.sevenZipPath} trusted={s.sevenZipPathTrusted !== false} note={s.sevenZipNote} blocked={s.sevenZipBlocked} onChange={() => setDialog("sevenZipPath")} />
             </Row>
             <Row label="Bitwarden CLI" hint={s.resolvedBitwarden ? `Using ${s.resolvedBitwarden}` : "Not found. Install with winget install Bitwarden.CLI."}>
-              <ProgramPath value={s.bitwardenPath} trusted={s.bitwardenPathTrusted !== false} onChange={() => setDialog("bitwardenPath")} />
+              <ProgramPath value={s.bitwardenPath} trusted={s.bitwardenPathTrusted !== false} note={s.bitwardenNote} blocked={s.bitwardenBlocked} onChange={() => setDialog("bitwardenPath")} />
             </Row>
             <Row label="Paste delay" hint="Pause between chunk uploads in Discord Web (this session only).">
               <div className="flex items-center gap-2">
@@ -198,6 +198,7 @@ export function SettingsPage() {
       <ProgramPathDialog
         kind={dialog === "sevenZipPath" || dialog === "bitwardenPath" ? dialog : null}
         current={dialog === "bitwardenPath" ? s.bitwardenPath : s.sevenZipPath}
+        needsApproval={!!(dialog === "bitwardenPath" ? s.bitwardenNeedsApproval : s.sevenZipNeedsApproval)}
         onClose={() => setDialog(null)}
       />
     </>
@@ -262,7 +263,19 @@ function PathInput({ value, settingKey, onCommit, placeholder }: { value: string
 }
 
 /** Read-only program path with a Change button: changing it needs the app password (audit M2). */
-function ProgramPath({ value, trusted, onChange }: { value: string; trusted: boolean; onChange: () => void }) {
+function ProgramPath({
+  value,
+  trusted,
+  note,
+  blocked,
+  onChange,
+}: {
+  value: string
+  trusted: boolean
+  note?: string
+  blocked?: boolean
+  onChange: () => void
+}) {
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex gap-2">
@@ -276,20 +289,41 @@ function ProgramPath({ value, trusted, onChange }: { value: string; trusted: boo
           <TriangleAlertIcon className="size-3.5" /> This path is outside the standard install folders, so it is ignored.
         </p>
       )}
+      {note && (
+        <p className={cn("flex items-start gap-1.5 text-xs", blocked ? "text-destructive" : "text-warning")}>
+          <TriangleAlertIcon className="mt-px size-3.5 shrink-0" /> {note}
+        </p>
+      )}
     </div>
   )
 }
 
-function ProgramPathDialog({ kind, current, onClose }: { kind: "sevenZipPath" | "bitwardenPath" | null; current: string; onClose: () => void }) {
+function ProgramPathDialog({
+  kind,
+  current,
+  needsApproval,
+  onClose,
+}: {
+  kind: "sevenZipPath" | "bitwardenPath" | null
+  current: string
+  needsApproval: boolean
+  onClose: () => void
+}) {
   const { query } = useDisbott()
   const [path, setPath] = useState(current)
   const [password, setPassword] = useState("")
   const [error, setError] = useState("")
+  const [approve, setApprove] = useState(false)
+  // The path the backend refused because it is unsigned: approval is offered for that path only.
+  const [refused, setRefused] = useState<string | null>(null)
   useEffect(() => {
     if (kind) setPath(current)
   }, [kind, current])
+  const canApprove = path === refused || (needsApproval && path === current)
   const close = () => {
     setPassword("")
+    setApprove(false)
+    setRefused(null)
     setError("")
     onClose()
   }
@@ -301,12 +335,15 @@ function ProgramPathDialog({ kind, current, onClose }: { kind: "sevenZipPath" | 
           className="contents"
           onSubmit={async (e) => {
             e.preventDefault()
-            const res = await query<Result>("set_program_path", kind, path, password)
+            const res = await query<Result>("set_program_path", kind, path, password, canApprove && approve)
             setPassword("")
             if (res.ok) {
               toast.success(`${label} path saved`)
               close()
-            } else setError(res.error ?? "Could not save the path.")
+            } else {
+              setError(res.error ?? "Could not save the path.")
+              if (res.needsApproval) setRefused(path)
+            }
           }}
         >
           <DialogHeader>
@@ -314,7 +351,7 @@ function ProgramPathDialog({ kind, current, onClose }: { kind: "sevenZipPath" | 
             <DialogDescription>
               This program receives your archive passwords{kind === "bitwardenPath" ? " and Bitwarden session" : ""}, so changing it needs your app
               password. Only programs in standard install folders (Program Files, %LOCALAPPDATA%\Programs, WinGet, npm, or Disbott's tools folder)
-              are accepted. Leave the path empty to detect it automatically.
+              are accepted, and a program its publisher did not sign needs your approval. Leave the path empty to detect it automatically.
             </DialogDescription>
           </DialogHeader>
           <div className="flex gap-2">
@@ -330,6 +367,15 @@ function ProgramPathDialog({ kind, current, onClose }: { kind: "sevenZipPath" | 
               Browse…
             </Button>
           </div>
+          {canApprove && (
+            <Label className="items-start gap-3 text-sm font-normal">
+              <Switch checked={approve} onCheckedChange={setApprove} />
+              <span>
+                Run it although it is not signed by its publisher. Only do this if you installed it yourself from the official source. This covers
+                exactly this file; an update needs a new approval.
+              </span>
+            </Label>
+          )}
           <Input type="password" placeholder="App password" value={password} onChange={(e) => setPassword(e.target.value)} />
           {error && <p className="text-sm text-destructive">{error}</p>}
           <DialogFooter>

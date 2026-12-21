@@ -108,7 +108,8 @@ If pywebview or the built UI (`disbott/web/dist`) is missing, `run_gui.py` shows
 
 - **App password.** Set on first start. It unlocks the stored bot token and tracker state. If `auth.json`
   is deleted while a token or tracker state is still stored, the lock screen will not let you set a new
-  password until you choose **Reset stored secrets**: this wipes the token and tracker state (run **Scan
+  password until you choose **Reset stored secrets**: this wipes the token, tracker state, private titles and
+  the Discord sign-in of the upload browser (run **Scan
   Discord** afterwards to rebuild the tracker, and enter the token again).
 - **Trusted uploader IDs** (Settings → Discord). Discord user IDs whose uploads count. If empty, the owner
   of the bot application is trusted (**Use bot owner** shows who that is). Uploads from anyone else are
@@ -118,7 +119,12 @@ If pywebview or the built UI (`disbott/web/dist`) is missing, `run_gui.py` shows
 - **7-Zip / Bitwarden CLI paths** (Settings → Tools, Advanced mode). Changing them asks for the app
   password, and the program must be in a standard install folder (Program Files,
   `%LOCALAPPDATA%\Programs`, WinGet, npm, Chocolatey, Scoop) or in Disbott's own `tools\` folder. A path
-  outside those folders in `config.json` is ignored.
+  outside those folders in `config.json` is ignored. The signature is checked before the program runs:
+  a broken signature is always refused, and an unsigned program outside Program Files (npm's `bw.cmd`,
+  Scoop, `tools\`) runs only after you approve that exact file there or with
+  `disbott config --approve-program bitwarden`. For `bw.cmd` this covers the script, not the Node files
+  it starts; `winget install Bitwarden.CLI` gives you the signed program. The official 7-Zip is not
+  signed, so Settings always shows a note about it.
 - **Developer tools** in the window are off. They only turn on with `run_gui.py --debug` **and** the
   environment variable `DISBOTT_WEB_DEBUG=1`, because DevTools can call every bridge function.
 

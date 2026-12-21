@@ -12,6 +12,7 @@ import shutil
 import sys
 from typing import Any, Callable
 
+from . import signatures, vault
 from .dpapi import VaultLockedError, ensure_private_dir, is_vault_sealed, protect_secret, unprotect_secret
 from .exceptions import DisbottError
 from .logging_utils import register_secret
@@ -280,6 +281,10 @@ class AppConfig:
     idle_lock_minutes: int = 15
     lock_on_minimize: bool = False
     lock_on_session_lock: bool = True
+    # Programs the user approved although they are not signed by their publisher (path + SHA-256 per
+    # program). Only a value sealed with the app-password vault counts, so editing config.json cannot
+    # approve anything.
+    approved_programs_enc: str = field(default="", repr=False)
     # Not saved as-is: the encrypted token read from disk while the app-password vault was locked,
     # written back unchanged so saving settings while locked never drops or downgrades it.
     sealed_token: str = field(default="", repr=False, compare=False)
@@ -312,11 +317,79 @@ class AppConfig:
         p = Path(raw)
         return p if p.is_absolute() else (self.base_dir / p)
 
+    def find_program(self, kind: str) -> Path | None:
+        """Where the program is, whether or not it may run."""
+        if kind == signatures.SEVENZIP:
+            return find_sevenzip(self.sevenzip_path or None, base_dir=self.base_dir)
+        return find_bitwarden(self.bw_path or None, base_dir=self.base_dir)
+
+    def check_program(self, kind: str, *, cached: bool = False) -> signatures.ProgramTrust | None:
+        """The signature verdict for the program Disbott would use (None when it is not installed)."""
+        path = self.find_program(kind)
+        if path is None:
+            return None
+        return signatures.check_program(kind, path, approvals=self.approved_programs(), cached=cached)
+
     def resolve_sevenzip(self) -> Path | None:
-        return find_sevenzip(self.sevenzip_path or None, base_dir=self.base_dir)
+        """7-Zip, if it is installed and may run. For display; jobs use ``require_sevenzip``."""
+        return self._usable(signatures.SEVENZIP)
 
     def resolve_bitwarden(self) -> Path | None:
-        return find_bitwarden(self.bw_path or None, base_dir=self.base_dir)
+        """The Bitwarden CLI, if it is installed and may run. For display; jobs use ``require_bitwarden``."""
+        return self._usable(signatures.BITWARDEN)
+
+    def _usable(self, kind: str) -> Path | None:
+        trust = self.check_program(kind, cached=True)
+        return trust.path if trust is not None and trust.allowed else None
+
+    def require_sevenzip(self) -> Path | None:
+        """7-Zip for immediate use: checked again now. Raises when it may not run, None when missing."""
+        return self._require(signatures.SEVENZIP)
+
+    def require_bitwarden(self) -> Path | None:
+        """The Bitwarden CLI for immediate use: checked again now. Raises when it may not run."""
+        return self._require(signatures.BITWARDEN)
+
+    def _require(self, kind: str) -> Path | None:
+        path = self.find_program(kind)
+        if path is not None:
+            self.ensure_program_allowed(kind, path)
+        return path
+
+    def ensure_program_allowed(self, kind: str, path: Path) -> None:
+        """Check ``path`` without any cache and raise if it may not run (audit M2)."""
+        trust = signatures.check_program(kind, path, approvals=self.approved_programs())
+        if trust.allowed:
+            return
+        raise DisbottError(
+            trust.note,
+            code="ERR_PROGRAM_NOT_APPROVED" if trust.needs_approval else "ERR_PROGRAM_SIGNATURE",
+            remediation=(
+                "Install the signed version (winget install Bitwarden.CLI, or 7-Zip in Program Files), or approve this "
+                "file in Settings > Tools (Advanced mode) or with 'disbott config --approve-program'."
+                if trust.needs_approval
+                else "Reinstall the program from its official source."
+            ),
+        )
+
+    def approved_programs(self) -> dict[str, dict[str, str]]:
+        if not is_vault_sealed(self.approved_programs_enc):
+            return {}
+        try:
+            raw = json.loads(unprotect_secret(self.approved_programs_enc))
+        except (DisbottError, ValueError):  # locked, or from another user or password
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def approve_program(self, kind: str, path: Path) -> None:
+        """Remember exactly this file as approved. The caller has just checked the app password."""
+        if vault.current_key() is None:
+            raise DisbottError(
+                "Set a Disbott app password first: approvals are protected by it.", code="ERR_AUTH_REQUIRED"
+            )
+        approved = self.approved_programs()
+        approved[kind] = {"path": str(path), "sha256": signatures.program_sha256(path)}
+        self.approved_programs_enc = protect_secret(json.dumps(approved), use_vault=True)
 
     def config_file_path(self) -> Path:
         return self.base_dir / "config.json"
@@ -389,6 +462,7 @@ class AppConfig:
 
         cfg.sevenzip_path = text("sevenzip_path", "")
         cfg.bw_path = text("bw_path", "")
+        cfg.approved_programs_enc = text("approved_programs_enc", "")
         cfg.staging_dir = text("staging_dir", "staging") or "staging"
         cfg.restore_dir = text("restore_dir", "restore") or "restore"
         cfg.bot_data_dir = text("bot_data_dir", "bot_data") or "bot_data"

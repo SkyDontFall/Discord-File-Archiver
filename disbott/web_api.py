@@ -15,7 +15,7 @@ Secrets (bot token, BW_SESSION, app password) are accepted from the page but nev
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import functools
 import itertools
@@ -32,8 +32,8 @@ import traceback
 from typing import Any, Callable, Protocol
 import webbrowser
 
-from . import clipboard, vault
-from .auth import AppAuthManager, reset_stored_secrets, stored_secrets_exist
+from . import clipboard, signatures, vault
+from .auth import AppAuthManager, bind_file_to_vault, reset_stored_secrets, stored_secrets_exist
 from .bitwarden import BITWARDEN_FORMAT_PLACEHOLDERS, BitwardenClient, format_bitwarden_item_name
 from .bot.runner import BotRunner
 from .bot.tracker import ArchiveTrackerStore, _normalize_archive_key
@@ -357,7 +357,7 @@ class DisbottWebApi:
     def _health_state(self) -> dict[str, Any]:
         bot_state = {"RUNNING": "online", "STARTING": "starting", "STOPPING": "stopping"}.get(self._bot.state, "offline")
         if self._config.resolve_bitwarden() is None:
-            bw = "missing"
+            bw = self._why_unusable(signatures.BITWARDEN)
         else:
             bw = "unlocked" if self._bw_active() else "locked"
         cid = self._config.discord_channel_id
@@ -365,10 +365,26 @@ class DisbottWebApi:
             "bot": bot_state,
             "botError": self._bot.last_error,
             "bitwarden": bw,
-            "sevenZip": "ok" if self._config.resolve_sevenzip() is not None else "missing",
+            "sevenZip": (
+                "ok" if self._config.resolve_sevenzip() is not None else self._why_unusable(signatures.SEVENZIP)
+            ),
             "forum": (f"#{self._forum_name}" if self._forum_name else f"Forum {cid}") if cid else None,
             "uploadPort": self._upload_port(),
             "uploading": self._server is not None or self._browser.is_running,
+        }
+
+    def _why_unusable(self, kind: str) -> str:
+        trust = self._config.check_program(kind, cached=True)
+        return "blocked" if trust is not None and not trust.allowed else "missing"
+
+    def _program_state(self, prefix: str, kind: str) -> dict[str, Any]:
+        trust = self._config.check_program(kind, cached=True)
+        return {
+            f"resolved{prefix[0].upper()}{prefix[1:]}": str(trust.path) if trust else "",
+            # Shown for as long as it applies: an unsigned program is a standing risk (audit M2).
+            f"{prefix}Note": trust.note if trust else "",
+            f"{prefix}Blocked": bool(trust and not trust.allowed),
+            f"{prefix}NeedsApproval": bool(trust and trust.needs_approval),
         }
 
     def _upload_port(self) -> int | None:
@@ -400,8 +416,8 @@ class DisbottWebApi:
             "privateTitleDefault": c.private_title_mode,
             "sevenZipPath": c.sevenzip_path,
             "bitwardenPath": c.bw_path,
-            "resolvedSevenZip": str(c.resolve_sevenzip() or ""),
-            "resolvedBitwarden": str(c.resolve_bitwarden() or ""),
+            **self._program_state("sevenZip", signatures.SEVENZIP),
+            **self._program_state("bitwarden", signatures.BITWARDEN),
             # A configured path outside the standard install folders is ignored (audit M2).
             "sevenZipPathTrusted": (not c.sevenzip_path) or is_trusted_program_location(Path(c.sevenzip_path), c.base_dir),
             "bitwardenPathTrusted": (not c.bw_path) or is_trusted_program_location(Path(c.bw_path), c.base_dir),
@@ -670,15 +686,16 @@ class DisbottWebApi:
                 self._log("Bound the stored bot token to your app password.", detail="config.json re-encrypted.")
         except Exception as exc:
             _LOG.warning("Could not re-encrypt config.json: %s", scrub_text(str(exc)))
-        state_file = self._config.resolved_bot_data_dir() / "tracker_state.json"
-        if state_file.is_file() and not self._bot.is_active:
+        data_dir = self._config.resolved_bot_data_dir()
+        files = [data_dir / "private_titles.json", *self._config.resolved_restore_dir().glob("*/*.retrieval_state.json")]
+        if not self._bot.is_active:  # the running bot rewrites its own file, already sealed
+            files.insert(0, data_dir / "tracker_state.json")
+        for path in files:
             try:
-                raw = json.loads(state_file.read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and raw.get("protected") != "dpapi+k1" and sys.platform == "win32":
-                    ArchiveTrackerStore(state_file).save()
-                    self._log("Bound the tracker state to your app password.", detail="tracker_state.json re-encrypted.")
+                if bind_file_to_vault(path):
+                    self._log(f"Bound {path.name} to your app password.")
             except Exception as exc:
-                _LOG.warning("Could not re-encrypt tracker_state.json: %s", scrub_text(str(exc)))
+                _LOG.warning("Could not re-encrypt %s: %s", path.name, scrub_text(str(exc)))
 
     def _complete_unlock(self) -> None:
         self._config = AppConfig.load(self._base_dir, on_warning=lambda w: self._log(w, level="warn"))
@@ -808,7 +825,7 @@ class DisbottWebApi:
     # ================================================================== Bitwarden
     def _bw_client(self) -> BitwardenClient:
         if self._bw is None:
-            self._bw = BitwardenClient(self._config.resolve_bitwarden())
+            self._bw = BitwardenClient(self._config.require_bitwarden(), verify=functools.partial(self._config.ensure_program_allowed, "bitwarden"))
         return self._bw
 
     def _bw_ready(self) -> Result | None:
@@ -2124,8 +2141,13 @@ class DisbottWebApi:
         return _fail(" ".join(errors)) if errors else _ok()
 
     @_requires_unlock
-    def set_program_path(self, kind: str, path: str, password: str) -> Result:
-        """Change the 7-Zip or Bitwarden CLI path after re-checking the app password (audit M2)."""
+    def set_program_path(self, kind: str, path: str, password: str, approve: bool = False) -> Result:
+        """Change the 7-Zip or Bitwarden CLI path after re-checking the app password (audit M2).
+
+        A program that is not signed by its publisher is refused with ``needsApproval`` unless
+        ``approve`` is set, which allows exactly this file. An empty path means automatic detection;
+        with ``approve`` it approves the program found that way.
+        """
         try:
             attr = {"sevenZipPath": "sevenzip_path", "bitwardenPath": "bw_path"}.get(str(kind))
             if attr is None:
@@ -2144,6 +2166,17 @@ class DisbottWebApi:
                         "%LOCALAPPDATA%\\Programs, WinGet, npm, or Disbott's tools folder). "
                         "Install it there, or copy it into Disbott's tools folder."
                     )
+            program = signatures.SEVENZIP if attr == "sevenzip_path" else signatures.BITWARDEN
+            target = Path(cleaned) if cleaned else None
+            if target is None and approve:
+                target = replace(self._config, **{attr: ""}).find_program(program)
+            if target is not None:
+                trust = signatures.check_program(program, target, approvals=self._config.approved_programs())
+                if trust.needs_approval and approve is True:
+                    self._config.approve_program(program, target)
+                    self._log(f"Approved {target} although it is not signed by its publisher.", level="warn")
+                elif not trust.allowed:
+                    return _fail(trust.note, needsApproval=trust.needs_approval)
             setattr(self._config, attr, cleaned)
             if attr == "bw_path":
                 self._bw = None

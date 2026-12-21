@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from disbott import signatures
 from disbott.bitwarden import BITWARDEN_FORMAT_PLACEHOLDERS, BitwardenClient, format_bitwarden_item_name
 from disbott.cli import _unlock_bw_interactively
 from disbott.config import AppConfig, DEFAULT_BITWARDEN_ITEM_FORMAT
@@ -116,6 +117,8 @@ def test_cli_prompts_for_bw_session_not_master_password(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr("disbott.cli.getpass", fake_getpass)
+    signed = signatures.Signature("valid", "Bitwarden Inc.")
+    monkeypatch.setattr(signatures, "read_signature", lambda _p, cached=False: signed)
     monkeypatch.delenv("BW_SESSION", raising=False)
 
     bw = _unlock_bw_interactively(cfg)

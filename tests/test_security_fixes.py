@@ -681,10 +681,184 @@ def test_program_paths_need_the_app_password_and_a_trusted_folder(tmp_path: Path
     assert api._config.bw_path == ""
 
     monkeypatch.setattr("disbott.web_api.is_trusted_program_location", lambda *_a: True)
-    assert api.set_program_path("bitwardenPath", str(exe), PASSWORD)["ok"] is True
+    if _WINDOWS:  # not signed: needs an explicit approval on top
+        res = api.set_program_path("bitwardenPath", str(exe), PASSWORD)
+        assert res["ok"] is False and res["needsApproval"] is True
+        assert api._config.bw_path == ""
+    assert api.set_program_path("bitwardenPath", str(exe), PASSWORD, True)["ok"] is True
     assert AppConfig.load(tmp_path).bw_path == str(exe)
     assert api.set_program_path("bitwardenPath", "", PASSWORD)["ok"] is True
     assert AppConfig.load(tmp_path).bw_path == ""
+
+
+def _signed(monkeypatch: pytest.MonkeyPatch, status: str, publisher: str = "", admin_only: bool = False) -> None:
+    from disbott import signatures
+
+    monkeypatch.setattr(signatures, "read_signature", lambda _p, cached=False: signatures.Signature(status, publisher))
+    monkeypatch.setattr(signatures, "_is_admin_only", lambda _p: admin_only)
+
+
+def test_program_signature_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from disbott.signatures import check_program
+
+    exe = tmp_path / "bw.exe"
+    exe.write_bytes(b"MZ")
+
+    def verdict(kind: str = "bitwarden", approvals: Any = None) -> tuple[bool, bool, bool]:
+        trust = check_program(kind, exe, approvals=approvals or {})
+        return trust.allowed, trust.needs_approval, bool(trust.note)
+
+    _signed(monkeypatch, "valid", "Bitwarden Inc.")
+    assert verdict() == (True, False, False)
+    assert verdict("sevenzip") == (False, True, True)  # validly signed, but by somebody else
+    _signed(monkeypatch, "unsigned", admin_only=True)
+    assert verdict("sevenzip") == (True, False, True)  # the official 7-Zip: allowed, with a standing note
+    _signed(monkeypatch, "invalid", admin_only=True)
+    good = {"bitwarden": {"path": str(exe), "sha256": hashlib.sha256(b"MZ").hexdigest()}}
+    assert verdict(approvals=good) == (False, False, True)  # a broken signature cannot be approved away
+    _signed(monkeypatch, "unsigned")
+    assert verdict() == (False, True, True)
+    assert verdict(approvals=good) == (True, False, True)
+    exe.write_bytes(b"MX")  # swapped after the approval
+    assert verdict(approvals=good) == (False, True, True)
+
+
+@pytest.mark.skipif(not _WINDOWS, reason="Authenticode is Windows-only")
+def test_real_signature_check_detects_a_changed_file(tmp_path: Path) -> None:
+    from disbott.signatures import read_signature
+
+    python = Path(sys.executable)
+    sig = read_signature(python)
+    if sig.status != "valid":
+        pytest.skip("this Python is not signed")
+    assert sig.publisher == "Python Software Foundation"
+    data = bytearray(python.read_bytes())
+    data[5000] ^= 1
+    changed = tmp_path / "python.exe"
+    changed.write_bytes(data)
+    assert read_signature(changed).status == "invalid"
+    script = tmp_path / "bw.cmd"
+    script.write_text("@echo off", encoding="ascii")
+    assert read_signature(script).status == "unsigned"
+
+
+@pytest.mark.skipif(not _WINDOWS, reason="signature policy is Windows-only")
+def test_approvals_only_count_when_sealed_by_the_app_password(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    api, _ = _unlocked_api(tmp_path)
+    cfg = api._config
+    exe = tmp_path / "tools" / "bw.cmd"
+    exe.parent.mkdir()
+    exe.write_text("@echo off", encoding="ascii")
+    monkeypatch.setattr("disbott.config.find_bitwarden", lambda *_a, **_kw: exe)
+    assert cfg.resolve_bitwarden() is None
+    assert api.get_state()["health"]["bitwarden"] == "blocked"
+    with pytest.raises(DisbottError) as err:
+        cfg.require_bitwarden()
+    assert err.value.code == "ERR_PROGRAM_NOT_APPROVED"
+
+    # Editing config.json (DPAPI without the vault key) approves nothing.
+    forged = json.dumps({"bitwarden": {"path": str(exe), "sha256": hashlib.sha256(exe.read_bytes()).hexdigest()}})
+    cfg.approved_programs_enc = protect_secret(forged)
+    assert cfg.resolve_bitwarden() is None
+
+    # An empty path with approve covers the automatically detected program.
+    assert api.set_program_path("bitwardenPath", "", PASSWORD, True)["ok"] is True
+    assert AppConfig.load(tmp_path).require_bitwarden() == exe
+    assert "You approved exactly this file" in api.get_state()["settings"]["bitwardenNote"]
+    vault.lock()
+    assert AppConfig.load(tmp_path).resolve_bitwarden() is None  # no approvals while locked
+
+
+def test_bitwarden_client_checks_the_program_before_every_command(tmp_path: Path) -> None:
+    from disbott.bitwarden import BitwardenClient
+
+    exe = tmp_path / "bw.exe"
+    exe.write_bytes(b"MZ")
+    seen: list[Path] = []
+
+    def refuse(path: Path) -> None:
+        seen.append(path)
+        raise DisbottError("swapped", code="ERR_PROGRAM_SIGNATURE")
+
+    client = BitwardenClient(exe, verify=refuse)
+    with pytest.raises(DisbottError, match="swapped"):
+        client._run_bw(["status"])
+    assert seen == [exe]
+
+
+@pytest.mark.skipif(not _WINDOWS, reason="DPAPI is Windows-only")
+def test_private_titles_and_restore_journal_need_the_app_password(tmp_path: Path) -> None:
+    """H2 part 2: old files are bound to the password on unlock, new ones are written that way."""
+    from disbott.models import RetrievalState
+    from disbott.staging import _record_private_title_mapping
+
+    titles = tmp_path / "bot_data" / "private_titles.json"
+    titles.parent.mkdir()
+    journal = tmp_path / "restore" / "Arc" / "Arc.retrieval_state.json"
+    journal.parent.mkdir(parents=True)
+    _record_private_title_mapping(titles.parent, "vault_1", "Secret.docx")  # no password yet: DPAPI only
+    RetrievalState("Arc", extracted=True).save(journal)
+    assert "dpapi+k1" not in titles.read_text() + journal.read_text()
+    titles.rename(tmp_path / "keep")  # so that first-run setup is allowed
+    api, _ = _unlocked_api(tmp_path)
+    api.lock()
+    (tmp_path / "keep").rename(titles)
+    assert api.auth_submit(PASSWORD, "", 15)["ok"] is True
+
+    for path, field in ((titles, "dpapi_titles"), (journal, "dpapi_state")):
+        raw = json.loads(path.read_text())
+        assert raw["protected"] == "dpapi+k1" and raw[field].startswith("dpapi+k1:")
+    key = vault.current_key()
+    api.lock()
+    with pytest.raises(VaultLockedError):
+        RetrievalState.load_or_create(journal, "Arc")
+    # A job that started before the lock keeps its key, and does not downgrade the files.
+    assert RetrievalState.load_or_create(journal, "Arc", vault_key=key).extracted is True
+    _record_private_title_mapping(titles.parent, "vault_2", "Other.docx", vault_key=key)
+    raw = json.loads(titles.read_text())
+    from disbott.dpapi import unprotect_secret
+
+    assert json.loads(unprotect_secret(raw["dpapi_titles"], vault_key=key)) == {"vault_1": "Secret.docx", "vault_2": "Other.docx"}
+    # After a password reset the journal is unreadable; the restore starts a new one.
+    assert RetrievalState.load_or_create(journal, "Arc", vault_key=b"x" * 32).extracted is False
+
+
+def test_reset_covers_titles_damaged_configs_and_the_browser_session(tmp_path: Path) -> None:
+    assert stored_secrets_exist(tmp_path) is False
+    titles = tmp_path / "bot_data" / "private_titles.json"
+    titles.parent.mkdir()
+    damaged = tmp_path / "config.json.corrupt-20261222-120000"
+    broken = tmp_path / "config.json"
+    for path in (titles, damaged, broken):
+        path.write_text("{ not json", encoding="utf-8")
+        assert stored_secrets_exist(tmp_path) is True, path.name
+        path.unlink()
+    for path in (titles, damaged, broken):
+        path.write_text("{ not json", encoding="utf-8")
+    session = tmp_path / "browser_profile" / "Default" / "Cookies"
+    session.parent.mkdir(parents=True)
+    session.write_bytes(b"session")
+    removed = reset_stored_secrets(tmp_path)
+    assert "Discord browser session" in removed and damaged.name in removed
+    assert not session.exists() and not damaged.exists() and not broken.exists() and not titles.exists()
+    assert stored_secrets_exist(tmp_path) is False
+
+
+def test_upload_bridge_rejects_a_non_ascii_token_cleanly(tmp_path: Path) -> None:
+    from disbott.uploader import LocalUploadServer
+
+    m, job, _root = _staged(tmp_path)
+    server = LocalUploadServer(m, job / "Arc.staging.json")
+    port = server.start()
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(
+                f"GET /manifest HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://discord.com\r\n"
+                "X-Disbott-Token: t\u00f6ken\r\n\r\n".encode("latin-1")
+            )
+            assert b" 403 " in sock.recv(200)
+    finally:
+        server.stop()
 
 
 def test_trusted_uploader_ids_are_validated_in_settings(tmp_path: Path) -> None:

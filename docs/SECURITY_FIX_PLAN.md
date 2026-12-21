@@ -10,13 +10,12 @@ is now one PR; the gaps it left are separate PRs on top. Details per finding: th
 
 | Findings | State |
 |---|---|
-| L1-L6, M1, M3, M4, M5, N1, N3, N4, N5, A1, A2, H2 part 1 | Done |
+| L1-L6, M1-M5, N1, N3-N5, A1, A2, H2 (both parts) | Done |
 | H1, N2 | Done. The full download and hash check is mandatory (decision 1 below) |
-| M2 | Partly: location allowlist and password re-check are in, signature checks are not |
-| H2 part 2 | Partly: bot token and tracker state are in the vault, private titles and restore state are not |
 
 Where the code differs from the text below: the vault uses DPAPI with a password-wrapped key as extra entropy instead of
-AES-GCM (phase 7), and the strict CSP works in WebView2 without `'unsafe-eval'` (phase 4).
+AES-GCM (phase 7), and the strict CSP works in WebView2 without `'unsafe-eval'` (phase 4). An unsigned program in Program Files needs no override
+(phase 4, M2): the official 7-Zip is unsigned, and only an administrator can replace it there.
 
 ## What changed from the audit
 

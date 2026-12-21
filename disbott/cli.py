@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 from getpass import getpass
 from pathlib import Path
 import subprocess
@@ -15,6 +16,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from . import signatures
 from .auth import AppAuthManager, verify_cli_auth_if_configured
 from .bitwarden import BitwardenClient
 from .bot.discord_bot import run_bot
@@ -42,7 +44,7 @@ _CONSOLE = Console()
 
 
 def _unlock_bw_interactively(config: AppConfig) -> BitwardenClient:
-    bw = BitwardenClient(config.resolve_bitwarden())
+    bw = BitwardenClient(config.require_bitwarden(), verify=partial(config.ensure_program_allowed, "bitwarden"))
     st = bw.status()
     if st.status == "unauthenticated":
         raise DisbottError(
@@ -148,6 +150,18 @@ def _cmd_config(config: AppConfig, args: argparse.Namespace) -> int:
         config.private_title_mode = bool(args.private_title)
     if args.chunk_mb is not None:
         config.chunk_size_mb = args.chunk_mb
+    if getattr(args, "approve_program", None):
+        kind = {"7zip": signatures.SEVENZIP, "bitwarden": signatures.BITWARDEN}[args.approve_program]
+        trust = config.check_program(kind)
+        if trust is None:
+            raise DisbottError(f"{signatures.PROGRAM_LABELS[kind]} was not found.", code="ERR_CONFIG")
+        if trust.needs_approval:
+            config.approve_program(kind, trust.path)
+            _CONSOLE.print(f"[yellow]Approved {trust.path}. Any change to this file needs a new approval.[/yellow]")
+        elif trust.allowed:
+            _CONSOLE.print(f"{trust.path} needs no approval. {trust.note}")
+        else:
+            raise DisbottError(trust.note, code="ERR_PROGRAM_SIGNATURE")
     if args.staging_dir is not None:
         config.staging_dir = args.staging_dir
     if args.restore_dir is not None:
@@ -515,6 +529,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--channel-url", help="Discord channel/forum/thread URL to extract Guild ID and Channel ID.")
     p_cfg.add_argument("--private-title", action=argparse.BooleanOptionalAction, default=None, help="Obfuscate Forum post & archive names.")
     p_cfg.add_argument("--chunk-mb", type=int, help="Split chunk size in MB (default 950).")
+    p_cfg.add_argument(
+        "--approve-program",
+        choices=["7zip", "bitwarden"],
+        help="Allow an unsigned 7-Zip or Bitwarden CLI outside Program Files (this exact file only).",
+    )
     p_cfg.add_argument("--staging-dir", help="Local staging directory.")
     p_cfg.add_argument("--restore-dir", help="Local restore directory.")
 
