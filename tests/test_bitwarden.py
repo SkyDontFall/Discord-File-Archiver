@@ -95,11 +95,13 @@ def test_bitwarden_session_key_generate_create_and_lookup(tmp_path: Path, monkey
 
 
 def test_cli_prompts_for_bw_session_not_master_password(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_bw = tmp_path / "bw.exe"
+    fake_bw = tmp_path / "tools" / "bw.exe"  # a trusted folder, so no installed bw.exe is needed or used
+    fake_bw.parent.mkdir()
     fake_bw.write_bytes(b"")
-    cfg = AppConfig(bw_path=str(fake_bw))
+    cfg = AppConfig(base_dir=tmp_path, bw_path=str(fake_bw))
 
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert cmd[0] == str(fake_bw)
         if cmd[1:] == ["status"]:
             sess = kwargs["env"].get("BW_SESSION")
             state = "unlocked" if sess == "CLI_SESSION_OK" else "locked"
