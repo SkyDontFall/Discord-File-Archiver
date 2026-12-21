@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import threading
 from typing import Any
 
@@ -260,6 +261,20 @@ def test_full_staging_bot_tracking_and_retrieval_roundtrip(
         )
         restored_file = extracted_dir / "important_dataset.bin"
         assert restored_file.read_bytes() == raw_payload
+
+        # The copy of the index on Discord has no source hash; the Bitwarden notes still catch bad content.
+        public_index = tmp_path / "from_discord.index.json"
+        public_index.write_bytes(loaded_idx.public_bytes())
+        assert IndexManifest.load(public_index).original_sha256 is None
+        notes = bw.items["bw-1"]["notes"]
+        bw.items["bw-1"]["notes"] = notes.replace(str(staging_manifest.original_sha256), "0" * 64)
+        with pytest.raises(DisbottError) as mismatch:
+            retrieve_and_restore(
+                public_index, cfg, output_dir=tmp_path / "again",
+                bw_client=bw, sz_client=sz, discord_client=dc,  # type: ignore[arg-type]
+            )
+        assert mismatch.value.code == "ERR_RESTORED_HASH_MISMATCH"
+        bw.items["bw-1"]["notes"] = notes
 
         # Test staging cleanup gate: refuses if incomplete, succeeds when complete
         bad_idx = IndexManifest.load(index_path)
@@ -528,8 +543,7 @@ def test_staging_and_restore_progress_callbacks_cover_all_phases(
                 progress_cb(100)
 
         def extract_archive(self, _vol, output_dir: Path, _pw, progress_cb=None, **_kw):
-            output_dir.mkdir(parents=True, exist_ok=True)
-            (output_dir / "src_folder").mkdir(exist_ok=True)
+            shutil.copytree(src_dir, output_dir / "src_folder", dirs_exist_ok=True)
             if progress_cb:
                 progress_cb(50)
                 progress_cb(100)

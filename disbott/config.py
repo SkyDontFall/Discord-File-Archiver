@@ -410,9 +410,9 @@ class AppConfig:
         except ValueError as exc:
             warnings.append(f"config.json: trusted_uploader_ids ignored ({exc}).")
             cfg.trusted_uploader_ids = []
-        # Configs saved before this setting existed keep their explicit choice; only a missing key
-        # gets the new private default.
-        cfg.private_title_mode = bool(raw.get("private_title_mode", True))
+        # Private by default for new installs only: a config from before this setting existed keeps
+        # posting under the names its owner already uses.
+        cfg.private_title_mode = bool(raw.get("private_title_mode", False))
         raw_ui_mode = text("ui_mode", "simplified").strip().lower()
         cfg.ui_mode = "advanced" if raw_ui_mode == "advanced" else "simplified"
         cfg.idle_lock_minutes = _clamped_int(raw, "idle_lock_minutes", 15, 1, 1440, warnings)

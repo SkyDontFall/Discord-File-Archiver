@@ -152,7 +152,7 @@ class StagingManifest:
     archive_name: str
     archive_filename: str
     original_name: str
-    original_size: int
+    original_size: int | None  # None when read from Discord in Private Title mode (see public_bytes)
     original_sha256: str | None
     is_directory: bool
     chunk_size_mb: int
@@ -196,7 +196,7 @@ class StagingManifest:
                 archive_name=archive_name,
                 archive_filename=archive_filename,
                 original_name=original_name,
-                original_size=int(data["original_size"]),
+                original_size=_optional_non_negative_int(data.get("original_size")),
                 original_sha256=data.get("original_sha256"),
                 is_directory=bool(data.get("is_directory", False)),
                 chunk_size_mb=int(data["chunk_size_mb"]),
@@ -215,6 +215,18 @@ class StagingManifest:
                 f"Invalid staging manifest structure: {exc}",
                 code="ERR_MANIFEST_INVALID",
             ) from exc
+
+    def public_bytes(self) -> bytes:
+        """The ``.staging.json`` that is posted on Discord (audit L2/A2).
+
+        The hash of a well-known file proves what a backup contains, so it is never posted; in Private
+        Title mode neither is the exact source size. The local file and the Bitwarden notes keep both.
+        """
+        payload = self.to_dict(strip_local_paths=True)
+        payload["original_sha256"] = None
+        if self.private_title:
+            payload["original_size"] = None
+        return json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
 
     def save(self, path: Path) -> None:
         save_json_atomic(path, self.to_dict(strip_local_paths=True))
@@ -286,6 +298,17 @@ class IndexManifest:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def public_bytes(self) -> bytes:
+        """The index file as attached on Discord: same rule as ``StagingManifest.public_bytes``.
+
+        Restore reads the hash and size from the Bitwarden notes instead.
+        """
+        payload = self.to_dict()
+        payload["original_sha256"] = None
+        if self.bitwarden_item_name == self.archive_filename:  # how Private Title backups are recorded
+            payload["original_size"] = None
+        return json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "IndexManifest":

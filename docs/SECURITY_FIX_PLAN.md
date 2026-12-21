@@ -10,9 +10,8 @@ is now one PR; the gaps it left are separate PRs on top. Details per finding: th
 
 | Findings | State |
 |---|---|
-| L1, L3, L4, L5, L6, M1, M3, M4, M5, N1, N3, N4, N5, A1, H2 part 1 | Done |
+| L1-L6, M1, M3, M4, M5, N1, N3, N4, N5, A1, A2, H2 part 1 | Done |
 | H1, N2 | Done. The full download and hash check is mandatory (decision 1 below) |
-| L2, A2 | Open: the uploaded manifest and the bot's index still carry the source hash and size |
 | M2 | Partly: location allowlist and password re-check are in, signature checks are not |
 | H2 part 2 | Partly: bot token and tracker state are in the vault, private titles and restore state are not |
 

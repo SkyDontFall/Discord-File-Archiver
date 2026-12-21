@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -153,3 +154,36 @@ def test_restore_disk_check_uses_uncompressed_size(tmp_path: Path, monkeypatch: 
     with pytest.raises(DiskSpaceError):
         retrieve_and_restore(index_path, cfg, bw_client=FakeBitwarden())  # type: ignore[arg-type]
     assert checked == [1000 + 50_000_000_000]
+
+
+def test_restore_disk_check_uses_the_size_from_bitwarden_when_the_index_has_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Private backups do not publish their size, so an index from Discord cannot say it."""
+    index = IndexManifest(
+        archive_name="demo", archive_filename="demo.7z", bitwarden_item_name="demo.7z", total_chunks=1,
+        verified_complete=True, guild_id="1", channel_id="2",
+        chunks=[IndexChunk(index=1, filename="demo.7z.001", size=1000, message_id="m", channel_id="2",
+                           guild_id="1", message_url="", attachment_url="https://cdn.example/1")],
+    )
+    index_path = tmp_path / "demo.index.json"
+    index.save(index_path)
+
+    class _Bw:
+        def ensure_unlocked(self) -> None:
+            return None
+
+        def get_archive_credentials(self, *_a: Any, **_kw: Any) -> tuple[dict[str, Any], str]:
+            return {"notes": "Source Size: 50000000000 bytes (46.57 GiB)\n"}, "pw"
+
+    checked: list[int] = []
+
+    def _fake_check(_path: Path, required: int, safety_factor: float = 1.25) -> None:
+        checked.append(required)
+        if len(checked) == 2:
+            raise DiskSpaceError("stop here")
+
+    monkeypatch.setattr("disbott.retrieval.check_disk_space", _fake_check)
+    with pytest.raises(DiskSpaceError):
+        retrieve_and_restore(index_path, AppConfig(base_dir=tmp_path), bw_client=_Bw())  # type: ignore[arg-type]
+    assert checked == [2000, 1000 + 50_000_000_000]

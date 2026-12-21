@@ -460,7 +460,7 @@ class DisbottWebApi:
             "parentFolder": str(self._parent_folder) if self._parent_folder else None,
             "subfolders": subfolders,
             "sourceKind": source_kind,
-            "sourceSizeBytes": self._source_size or (m.original_size if m else 0),
+            "sourceSizeBytes": self._source_size or (m.original_size if m else 0) or 0,
             "archiveName": self._archive_name,
             "privateTitle": self._private_title,
             "autoUpload": self._auto_upload,
